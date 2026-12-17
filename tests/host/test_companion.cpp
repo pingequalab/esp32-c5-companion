@@ -225,6 +225,12 @@ void test_evil_workbench_full_compat() {
   assert(hal.usb_lines_.size() == 1);
   assert(hal.usb_lines_[0].find(C5C_IDENT_PREFIX "|brand=") == 0);
   assert(hal.usb_lines_[0].find("|mac=44:BD:8D:DB:49:14|") != std::string::npos);
+#if C5C_BRAND_SCOUT_CAP
+  assert(hal.usb_lines_[0].find("|hwRev=v1.0|") != std::string::npos);
+  assert(hal.usb_lines_[0].find("V1.7") == std::string::npos);
+#else
+  assert(hal.usb_lines_[0].find("|hwRev=generic|") != std::string::npos);
+#endif
   // Ensure IDENT tail is never truncated
   const std::string expected_tail = std::string("|support=") + C5C_SUPPORT_URL + "\n";
   assert(hal.usb_lines_[0].size() >= expected_tail.size());
@@ -235,7 +241,19 @@ void test_evil_workbench_full_compat() {
   assert(hal.usb_lines_[0].find("pingequa.com") == std::string::npos);
   assert(hal.usb_lines_[0].find("SCOUTC5") == std::string::npos);
   assert(hal.usb_lines_[0].find("scoutc5") == std::string::npos);
+  assert(hal.usb_lines_[0].find("Scout Cap") == std::string::npos);
+  assert(hal.usb_lines_[0].find("V1.7") == std::string::npos);
 #endif
+
+  // Passive RF compliance runtime guard: DEAUTH ON and SNIFF ON must be refused
+  hal.clearOutputs();
+  sendStr(eng, Origin::Usb, "DEAUTH ON\n");
+  assert(hal.usb_lines_.size() == 1);
+  assert(hal.usb_lines_[0] == "ERR UNSUPPORTED passive_companion_only\n");
+  hal.clearOutputs();
+  sendStr(eng, Origin::Usb, "SNIFF ON\n");
+  assert(hal.usb_lines_.size() == 1);
+  assert(hal.usb_lines_[0] == "ERR UNSUPPORTED passive_companion_only\n");
 
   hal.clearOutputs();
   sendStr(eng, Origin::Usb, "STOP\n");

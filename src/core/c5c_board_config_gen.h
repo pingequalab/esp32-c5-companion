@@ -103,7 +103,7 @@
   #define C5C_PRODUCT_NAME      "Scout Cap"
   #define C5C_DEVICE_ID         "scout-cap"
   #define C5C_HARDWARE_NAME     "ESP32-C5HF4-4MB"
-  #define C5C_HW_REV            "V1.7"
+  #define C5C_HW_REV            "v1.0"
   #define C5C_FLASH_URL         "https://flash.pingequa.com/devices/scout-cap"
   #define C5C_SUPPORT_URL       "https://www.pingequa.com"
   #define C5C_APP_DESC_NAME     "PINGEQUA-scout-cap"

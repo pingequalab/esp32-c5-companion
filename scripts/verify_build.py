@@ -270,6 +270,15 @@ def verify_target(gate: Gate, board: dict[str, Any]) -> None:
     )
     gate.check(b"stamp-c5" not in app, f"{target}: forbids legacy stamp-c5 QM board token")
     gate.check(b"scoutc5.org" not in app, f"{target}: forbids unowned scoutc5.org URL")
+    gate.check(
+        b"V1.7" not in app and b"v1.7" not in app,
+        f"{target}: forbids internal V1.7 schematic draft token in app.bin",
+    )
+    hw_rev_tok = b"\x00" + hw["hw_rev"].encode("ascii") + b"\x00"
+    gate.check(
+        hw_rev_tok in app,
+        f"{target}: compiled app.bin embeds NUL-delimited hw_rev {hw['hw_rev']!r}",
+    )
 
     expected_qm_caps = board["qm_capabilities"].encode("ascii")
     if pins["led_kind"] == "none":
@@ -281,6 +290,11 @@ def verify_target(gate: Gate, board: dict[str, Any]) -> None:
         )
 
     if board["brand_scout_cap"]:
+        gate.check(
+            hw["hw_rev"] == "v1.0",
+            f"{target}: factory hardware revision locked to v1.0",
+            f"got {hw['hw_rev']!r}",
+        )
         gate.check(ident["app_desc_name"].encode("ascii") in app, f"{target}: factory app_desc stamped")
         gate.check(ident["brand_name"].encode("ascii") in app, f"{target}: factory brand present")
         gate.check(ident["pong_key"].encode("ascii") in app, f"{target}: factory workbench/jig key present")
