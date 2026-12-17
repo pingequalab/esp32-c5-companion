@@ -520,7 +520,7 @@ void test_porkchop_janus_hog() {
 
   hal.clearOutputs();
   sendStr(eng, Origin::Uart, "pork_caps\n");
-  assert(containsExact(hal.uart_lines_, "pork_caps|proto=1|file_get=0|fw=c5-companion\n"));
+  assert(containsExact(hal.uart_lines_, "pork_caps|proto=1|file_get=0|gps=0|fw=c5-companion\n"));
 
   hal.clearOutputs();
   sendStr(eng, Origin::Uart, "scan_networks\n");
@@ -989,12 +989,18 @@ void test_async_nonblocking_scan_and_millisecond_interrupt() {
     eng.tick();
     assert(!containsPrefix(hal.usb_lines_, "@DONE\t"));
 
-    // 2c. Porkchop scan_networks: mid-scan ping responds, then stop aborts
+    // 2c. Porkchop scan_networks: mid-scan ping & show_scan_results ("Scan still in progress..."), then stop aborts
     hal.clearOutputs();
     sendStr(eng, Origin::Usb, "scan_networks\n");
     assert(eng.radio().isSweepInProgress());
     sendStr(eng, Origin::Usb, "ping\n");
     assert(containsExact(hal.usb_lines_, "pong\n"));
+    hal.clearOutputs();
+    sendStr(eng, Origin::Usb, "show_scan_results\n");
+    assert(containsExact(hal.usb_lines_, "Scan still in progress...\n"));
+    assert(!containsExact(hal.usb_lines_, "Scan results printed\n"));
+    assert(eng.radio().isSweepInProgress());
+    hal.clearOutputs();
     sendStr(eng, Origin::Usb, "stop\n");
     assert(containsExact(hal.usb_lines_, "Stop command received\n"));
     assert(!eng.radio().isSweepInProgress());
@@ -1002,6 +1008,58 @@ void test_async_nonblocking_scan_and_millisecond_interrupt() {
     assert(eng.arbiter().currentOwner() == ProtocolId::None);
     eng.tick();
     assert(!containsExact(hal.usb_lines_, "WiFi scan completed\n"));
+    // After abort, scan_pending_ must be cleared so show_scan_results returns cleanly
+    hal.clearOutputs();
+    sendStr(eng, Origin::Usb, "show_scan_results\n");
+    assert(!containsExact(hal.usb_lines_, "Scan still in progress...\n"));
+    assert(containsExact(hal.usb_lines_, "Scan results printed\n"));
+
+    // 2c-uart. Porkchop UART1 async full lifecycle: mid-scan busy (Phase 1 & 2) -> onTick() complete -> CSV printed
+    hal.clearOutputs();
+    sendStr(eng, Origin::Uart, "scan_networks\n");
+    assert(eng.radio().isSweepInProgress());
+    sendStr(eng, Origin::Uart, "show_scan_results\n");
+    assert(containsExact(hal.uart_lines_, "Scan still in progress...\n"));
+    assert(!containsExact(hal.uart_lines_, "Scan results printed\n"));
+    // Phase 1 (active) finishes -> transitions to Phase 2 (passive), still in progress
+    hal.clearOutputs();
+    hal.now_ms_ += 200;
+    hal.completeAsyncScanNow(true);
+    eng.tick();
+    assert(eng.radio().isSweepInProgress());
+    sendStr(eng, Origin::Uart, "show_scan_results\n");
+    assert(containsExact(hal.uart_lines_, "Scan still in progress...\n"));
+    assert(!containsExact(hal.uart_lines_, "Scan results printed\n"));
+    // Phase 2 (passive) finishes -> onTick() emits "WiFi scan completed" and clears scan_pending_
+    hal.clearOutputs();
+    hal.now_ms_ += 240;
+    hal.completeAsyncScanNow(true);
+    eng.tick();
+    assert(!eng.radio().isSweepInProgress());
+    assert(containsExact(hal.uart_lines_, "WiFi scan completed\n"));
+    hal.clearOutputs();
+    sendStr(eng, Origin::Uart, "show_scan_results\n");
+    assert(!containsExact(hal.uart_lines_, "Scan still in progress...\n"));
+    assert(containsPrefix(hal.uart_lines_, "\"1\",\"AbortMe\""));
+    assert(containsExact(hal.uart_lines_, "Scan results printed\n"));
+
+    // 2c-bg. If another protocol (e.g. Evil background sweep or C5+ scan) starts sweeping after
+    // Porkchop released its lease, Porkchop's show_scan_results must still print cached CSV results.
+    hal.clearOutputs();
+    sendStr(eng, Origin::Usb, "C5+SCAN\n");
+    assert(eng.radio().isSweepInProgress());
+    assert(!eng.radio().isSweepOwnedBy(ProtocolId::Porkchop));
+    sendStr(eng, Origin::Uart, "show_scan_results\n");
+    assert(!containsExact(hal.uart_lines_, "Scan still in progress...\n"));
+    assert(containsExact(hal.uart_lines_, "Scan results printed\n"));
+    // Complete C5+ scan cleanly so downstream abort counters remain untouched.
+    hal.now_ms_ += 200;
+    hal.completeAsyncScanNow(true);
+    eng.tick();
+    hal.now_ms_ += 240;
+    hal.completeAsyncScanNow(true);
+    eng.tick();
+    assert(!eng.radio().isSweepInProgress());
 
     // 2d. Marauder scanall interrupted by stopscan
     hal.clearOutputs();

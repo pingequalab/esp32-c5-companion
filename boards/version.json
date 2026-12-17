@@ -1,5 +1,5 @@
 {
-  "fw_version": "0.1.0",
+  "fw_version": "0.2.0",
   "nvs_schema_ver": 2,
   "default_target": "cardputer-adv-ext-cap",
   "targets_order": [

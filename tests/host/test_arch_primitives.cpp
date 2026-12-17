@@ -467,7 +467,7 @@ void test_format_helpers_and_generated_board_macros() {
          eff.request_baud_rate == 0U);
 
   // Target-specific macro invariants
-  assert(strcmp(C5C_FW_VERSION, "0.1.0") == 0);
+  assert(strcmp(C5C_FW_VERSION, "0.2.0") == 0);
   assert(C5C_NVS_SCHEMA_VER == 2);
 #if defined(C5C_TARGET_CARDPUTER_ADV_EXT_CAP_SCOUTCAP)
   assert(strcmp(C5C_TARGET_NAME, "cardputer-adv-ext-cap-scoutcap") == 0);

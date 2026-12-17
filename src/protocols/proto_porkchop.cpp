@@ -157,7 +157,7 @@ void ProtoPorkchop::handleLine(const LineContext& ctx, DispatchEffect& effect) {
     return;
   }
   if (fmt::strEq(ctx.line, ctx.len, "pork_caps")) {
-    sendLine(ctx.port, "pork_caps|proto=1|file_get=0|fw=c5-companion");
+    sendLine(ctx.port, "pork_caps|proto=1|file_get=0|gps=0|fw=c5-companion");
     return;
   }
   if (fmt::strEq(ctx.line, ctx.len, "scan_networks")) {
@@ -185,6 +185,11 @@ void ProtoPorkchop::handleLine(const LineContext& ctx, DispatchEffect& effect) {
     return;
   }
   if (fmt::strEq(ctx.line, ctx.len, "show_scan_results")) {
+    if (scan_pending_ ||
+        (radio_.isSweepInProgress() && radio_.isSweepOwnedBy(ProtocolId::Porkchop))) {
+      sendLine(ctx.port, "Scan still in progress...");
+      return;
+    }
     emitScanResultsCsv(ctx.port);
     return;
   }

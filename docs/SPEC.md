@@ -3,7 +3,7 @@
 > **License: CC0 1.0 Universal (Public Domain Dedication)**
 > Anyone may freely implement, modify, extend, or embed this protocol in any firmware or host software (MIT, Apache-2.0, GPL-3.0, AGPL-3.0, or commercial) without restriction or attribution requirement.
 >
-> **Reference Implementation**: ESP32-C5 Companion v0.1.0 (`src/protocols/proto_c5p.{h,cpp}`). Wire format v1.0.
+> **Reference Implementation**: ESP32-C5 Companion v0.2.0 (`src/protocols/proto_c5p.{h,cpp}`). Wire format v1.0.
 
 ## 1. Transport & Line Discipline
 

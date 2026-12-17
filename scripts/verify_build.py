@@ -262,7 +262,7 @@ def verify_target(gate: Gate, board: dict[str, Any]) -> None:
     expected_marker = f"board={board['board_slug']}|fw={fw_version}".encode("ascii")
     gate.check(b"PartitionScheme=huge_app" in app, f"{target}: huge_app marker present")
     gate.check(expected_marker in app, f"{target}: build marker {expected_marker!r} present")
-    gate.check(b"pork_caps|proto=1|file_get=0|fw=c5-companion" in app, f"{target}: neutral pork_caps marker")
+    gate.check(b"pork_caps|proto=1|file_get=0|gps=0|fw=c5-companion" in app, f"{target}: neutral pork_caps marker")
     gate.check(b"@OK\tC5P\t1.0\tESP32-C5\t2G,5G" in app, f"{target}: neutral C5+ marker")
     gate.check(
         b"ERR UNSUPPORTED passive_companion_only" in app,
