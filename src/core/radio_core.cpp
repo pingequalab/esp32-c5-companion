@@ -1,0 +1,973 @@
+#include "radio_core.h"
+
+#include <stdio.h>
+#include <string.h>
+
+namespace c5c {
+
+namespace {
+
+// 5 GHz regulatory masks built strictly from wifi_5g_channel_bit_t (BIT(1)..BIT(28)):
+// UNII-1: 36,40,44,48         -> bits 1..4   = 0x0000001EU
+// UNII-2A (DFS): 52,56,60,64  -> bits 5..8   = 0x000001E0U
+// UNII-2C (DFS): 100..144     -> bits 9..20  = 0x001FFE00U
+// UNII-2C no-144: 100..140    -> bits 9..19  = 0x000FFE00U
+// UNII-3: 149,153,157,161,165 -> bits 21..25 = 0x03E00000U
+// UNII-4: 169,173,177         -> bits 26..28 = 0x1C000000U
+static constexpr uint32_t kMaskUnii1        = 0x0000001EU;
+static constexpr uint32_t kMaskUnii2aDfs    = 0x000001E0U;
+static constexpr uint32_t kMaskUnii2cDfs    = 0x001FFE00U;
+static constexpr uint32_t kMaskUnii2cNo144  = 0x000FFE00U;
+static constexpr uint32_t kMaskUnii3        = 0x03E00000U;
+static constexpr uint32_t kMaskUnii4Passive = 0x1C000000U;
+
+static constexpr uint32_t kMaskWorldSafe5g = kMaskUnii1 | kMaskUnii2aDfs;
+static constexpr uint32_t kMaskUs5g        = kMaskUnii1 | kMaskUnii2aDfs | kMaskUnii2cDfs | kMaskUnii3;
+static constexpr uint32_t kMaskEu5g        = kMaskUnii1 | kMaskUnii2aDfs | kMaskUnii2cNo144;
+static constexpr uint32_t kMaskCn5g        = kMaskUnii1 | kMaskUnii2aDfs | kMaskUnii3;
+static constexpr uint32_t kMaskJp5g        = kMaskUnii1 | kMaskUnii2aDfs | kMaskUnii2cDfs;
+
+// All 45 countries enumerated in Quartermaster PROTOCOL.md line 52 (ESP-IDF 5.5 set)
+static const CountryRule kCountryRules[] = {
+    {"01", 1, 11, kMaskWorldSafe5g},  // Worldwide safe (1-11, 36-64)
+    {"AT", 1, 13, kMaskEu5g},
+    {"AU", 1, 13, kMaskUs5g},
+    {"BE", 1, 13, kMaskEu5g},
+    {"BG", 1, 13, kMaskEu5g},
+    {"BR", 1, 13, kMaskUs5g},
+    {"CA", 1, 11, kMaskUs5g},
+    {"CH", 1, 13, kMaskEu5g},
+    {"CN", 1, 13, kMaskCn5g},
+    {"CY", 1, 13, kMaskEu5g},
+    {"CZ", 1, 13, kMaskEu5g},
+    {"DE", 1, 13, kMaskEu5g},
+    {"DK", 1, 13, kMaskEu5g},
+    {"EE", 1, 13, kMaskEu5g},
+    {"ES", 1, 13, kMaskEu5g},
+    {"FI", 1, 13, kMaskEu5g},
+    {"FR", 1, 13, kMaskEu5g},
+    {"GB", 1, 13, kMaskEu5g},
+    {"GR", 1, 13, kMaskEu5g},
+    {"HK", 1, 13, kMaskUs5g},
+    {"HR", 1, 13, kMaskEu5g},
+    {"HU", 1, 13, kMaskEu5g},
+    {"IE", 1, 13, kMaskEu5g},
+    {"IN", 1, 13, kMaskCn5g},
+    {"IS", 1, 13, kMaskEu5g},
+    {"IT", 1, 13, kMaskEu5g},
+    {"JP", 1, 14, kMaskJp5g},
+    {"KR", 1, 13, kMaskUs5g},
+    {"LI", 1, 13, kMaskEu5g},
+    {"LT", 1, 13, kMaskEu5g},
+    {"LU", 1, 13, kMaskEu5g},
+    {"LV", 1, 13, kMaskEu5g},
+    {"MT", 1, 13, kMaskEu5g},
+    {"MX", 1, 11, kMaskUs5g},
+    {"NL", 1, 13, kMaskEu5g},
+    {"NO", 1, 13, kMaskEu5g},
+    {"NZ", 1, 13, kMaskUs5g},
+    {"PL", 1, 13, kMaskEu5g},
+    {"PT", 1, 13, kMaskEu5g},
+    {"RO", 1, 13, kMaskEu5g},
+    {"SE", 1, 13, kMaskEu5g},
+    {"SI", 1, 13, kMaskEu5g},
+    {"SK", 1, 13, kMaskEu5g},
+    {"TW", 1, 11, kMaskUs5g},
+    {"US", 1, 11, kMaskUs5g},
+};
+
+// Passive-only channel bitmasks (hard regulatory safety fence):
+// 2.4 GHz: ch 12, 13, 14 -> bits 12..14
+static constexpr uint16_t kPassive2gMask =
+    static_cast<uint16_t>((1U << 12) | (1U << 13) | (1U << 14));
+// 5 GHz: DFS ch 52..144 (bits 5..20) + UNII-4 ch 169..177 (bits 26..28)
+static constexpr uint32_t kPassive5gMask =
+    kMaskUnii2aDfs | kMaskUnii2cDfs | kMaskUnii4Passive;
+
+uint16_t country2gMask(const CountryRule& rule) {
+  uint16_t m = 0;
+  for (uint8_t ch = rule.schan_2g;
+       ch < static_cast<uint8_t>(rule.schan_2g + rule.nchan_2g) && ch <= 14;
+       ++ch) {
+    m |= static_cast<uint16_t>(1U << ch);
+  }
+  return m;
+}
+
+}  // namespace
+
+uint16_t channelToFrequencyMhz(uint8_t ch) {
+  if (ch >= 1 && ch <= 13) {
+    return static_cast<uint16_t>(2407U + static_cast<uint16_t>(ch) * 5U);
+  }
+  if (ch == 14) {
+    return 2484U;
+  }
+  if (ch >= 36 && ch <= 177) {
+    return static_cast<uint16_t>(5000U + static_cast<uint16_t>(ch) * 5U);
+  }
+  return 0U;
+}
+
+bool isChannel2g(uint8_t ch) {
+  return ch >= 1 && ch <= 14;
+}
+
+bool isChannel5g(uint8_t ch) {
+  return channel5gToBitIndex(ch) != 0;
+}
+
+bool isPassiveOnlyChannel(uint8_t ch) {
+  if (ch >= 12 && ch <= 14) return true;
+  if (ch >= 52 && ch <= 144) return true;
+  if (ch >= 169 && ch <= 177) return true;
+  return false;
+}
+
+uint8_t channel5gToBitIndex(uint8_t ch) {
+  for (uint8_t i = 0; i < kChannel5gCount; ++i) {
+    if (kChannels5g[i] == ch) {
+      return static_cast<uint8_t>(i + 1U);
+    }
+  }
+  return 0;
+}
+
+uint8_t bitIndexToChannel5g(uint8_t bit_idx) {
+  if (bit_idx < 1 || bit_idx > kChannel5gCount) {
+    return 0;
+  }
+  return kChannels5g[bit_idx - 1U];
+}
+
+uint32_t channel5gMaskForChannel(uint8_t ch) {
+  const uint8_t bit = channel5gToBitIndex(ch);
+  return bit ? (1UL << bit) : 0UL;
+}
+
+const CountryRule* findCountryRule(const char* cc) {
+  if (!cc || cc[0] == '\0' || cc[1] == '\0' || cc[2] != '\0') {
+    return nullptr;
+  }
+  for (size_t i = 0; i < countryRuleCount(); ++i) {
+    if (kCountryRules[i].cc[0] == cc[0] && kCountryRules[i].cc[1] == cc[1]) {
+      return &kCountryRules[i];
+    }
+  }
+  return nullptr;
+}
+
+size_t countryRuleCount() {
+  return sizeof(kCountryRules) / sizeof(kCountryRules[0]);
+}
+
+const char* authToEvilName(AuthMode auth) {
+  switch (auth) {
+    case AuthMode::Open:           return "OPEN";
+    case AuthMode::Wep:            return "WEP";
+    case AuthMode::WpaPsk:         return "WPA";
+    case AuthMode::Wpa2Psk:        return "WPA2";
+    case AuthMode::WpaWpa2Psk:     return "WPA/WPA2";
+    case AuthMode::Wpa2Enterprise: return "WPA2-ENT";
+    case AuthMode::Wpa3Psk:        return "WPA3";
+    case AuthMode::Wpa2Wpa3Psk:    return "WPA2/WPA3";
+    case AuthMode::WapiPsk:        return "WAPI";
+    case AuthMode::Owe:            return "OWE";
+    case AuthMode::Wpa3Ent192:     return "WPA3-ENT";
+    default:                       return "UNKNOWN";
+  }
+}
+
+const char* authToPorkchopName(AuthMode auth) {
+  // Exact strings verified in 0ct0sec/M5PORKCHOP janus_hog.cpp
+  switch (auth) {
+    case AuthMode::Open:           return "OPEN";
+    case AuthMode::Wep:            return "WEP";
+    case AuthMode::WpaPsk:         return "WPA_PSK";
+    case AuthMode::Wpa2Psk:        return "WPA2_PSK";
+    case AuthMode::WpaWpa2Psk:     return "WPA_WPA2_PSK";
+    case AuthMode::Wpa2Enterprise: return "WPA2_ENTERPRISE";
+    case AuthMode::Wpa3Psk:        return "WPA3_PSK";
+    case AuthMode::Wpa2Wpa3Psk:    return "WPA2_WPA3_PSK";
+    case AuthMode::WapiPsk:        return "WAPI_PSK";
+    default:                       return "WPA2_PSK";
+  }
+}
+
+const char* authToC5pName(AuthMode auth) {
+  switch (auth) {
+    case AuthMode::Open:           return "OPEN";
+    case AuthMode::Wep:            return "WEP";
+    case AuthMode::WpaPsk:         return "WPA";
+    case AuthMode::Wpa2Psk:        return "WPA2";
+    case AuthMode::WpaWpa2Psk:     return "WPA_WPA2";
+    case AuthMode::Wpa2Enterprise: return "WPA2_ENT";
+    case AuthMode::Wpa3Psk:        return "WPA3";
+    case AuthMode::Wpa2Wpa3Psk:    return "WPA2_WPA3";
+    case AuthMode::WapiPsk:        return "WAPI";
+    case AuthMode::Owe:            return "OWE";
+    default:                       return "UNKNOWN";
+  }
+}
+
+void formatMacUpper(const uint8_t bssid[6], char out[18]) {
+  snprintf(out, 18, "%02X:%02X:%02X:%02X:%02X:%02X",
+           bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5]);
+}
+
+void formatNodeIdLower(const uint8_t mac[6], char out[13]) {
+  snprintf(out, 13, "%02x%02x%02x%02x%02x%02x",
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
+const char* rfRecalStateName(RfRecalState state) {
+  switch (state) {
+    case RfRecalState::None:          return "none";
+    case RfRecalState::Recovered:     return "recovered";
+    case RfRecalState::PendingReboot: return "pending_reboot";
+    case RfRecalState::EraseError:    return "erase_err";
+    default:                          return "none";
+  }
+}
+
+// ---------------------------------------------------------------------------
+// RadioCore
+// ---------------------------------------------------------------------------
+
+RadioCore::RadioCore(IRadioHal& radio, ISystemHal& sys)
+    : radio_(radio),
+      sys_(sys),
+      country_(kCountryRules[0]),
+      next_generation_(1U),
+      total_sweeps_(0),
+      last_sweep_ms_(0),
+      networks_added_total_(0),
+      espnow_paused_(false),
+      promiscuous_active_(false),
+      radio_enabled_(true),
+      country_dirty_(false),
+      ever_observed_ap_(false),
+      rf_recal_attempted_(false),
+      rf_recal_state_(RfRecalState::None),
+      sweep_state_(SweepState::Idle),
+      sweep_owner_(ProtocolId::None),
+      sweep_port_(kPortUsb),
+      sweep_active_min_ms_(30),
+      sweep_active_max_ms_(85),
+      sweep_passive_ms_(120),
+      sweep_show_hidden_(true),
+      sweep_t0_ms_(0),
+      sweep_phase_start_ms_(0) {
+  memset(&sweep_active_bm_, 0, sizeof(sweep_active_bm_));
+  memset(&sweep_passive_bm_, 0, sizeof(sweep_passive_bm_));
+  memset(&sweep_stats_, 0, sizeof(sweep_stats_));
+  memset(sweep_seen_slot_, 0, sizeof(sweep_seen_slot_));
+  clearApTable();
+  // Default to US regulatory mask for dual-band UNII-1..3 testing unless overridden by #PLAN
+  const CountryRule* us = findCountryRule("US");
+  if (us) {
+    country_ = *us;
+  }
+}
+
+uint32_t RadioCore::allocGeneration() {
+  uint32_t gen = next_generation_++;
+  if (gen == 0U) {
+    gen = next_generation_++;
+  }
+  return gen;
+}
+
+void RadioCore::reset() {
+  abortSweep();
+  if (promiscuous_active_) {
+    radio_.setPromiscuous(false, 0U);
+    promiscuous_active_ = false;
+  }
+  clearApTable();
+  total_sweeps_ = 0;
+  last_sweep_ms_ = 0;
+  networks_added_total_ = 0;
+  espnow_paused_ = false;
+  ever_observed_ap_ = false;
+  rf_recal_attempted_ = false;
+  rf_recal_state_ = RfRecalState::None;
+  radio_enabled_ = radio_.setRadioEnabled(true);
+  country_dirty_ = !radio_enabled_;
+  const CountryRule* us = findCountryRule("US");
+  country_ = us ? *us : kCountryRules[0];
+  if (radio_enabled_) {
+    radio_.applyCountry(country_);
+  }
+}
+
+void RadioCore::clearApTable() {
+  memset(table_, 0, sizeof(table_));
+  networks_added_total_ = 0;
+}
+
+bool RadioCore::setRadioPowerInternal(bool enable, bool abort_active_sweep) {
+  if (!enable) {
+    if (abort_active_sweep) {
+      abortSweep();
+    }
+    if (!radio_enabled_) {
+      return true;
+    }
+    radio_.setPromiscuous(false, 0);
+    promiscuous_active_ = false;
+    if (!radio_.setRadioEnabled(false)) {
+      return false;
+    }
+    radio_enabled_ = false;
+    country_dirty_ = true;
+    return true;
+  }
+  if (!radio_enabled_) {
+    if (!radio_.setRadioEnabled(true)) {
+      return false;
+    }
+    radio_enabled_ = true;
+    country_dirty_ = true;
+  }
+  if (country_dirty_) {
+    if (!radio_.applyCountry(country_)) {
+      return false;
+    }
+    country_dirty_ = false;
+  }
+  return true;
+}
+
+bool RadioCore::setRadioPower(bool enable) {
+  return setRadioPowerInternal(enable, true);
+}
+
+bool RadioCore::ensureRadioAwake() {
+  return setRadioPower(true);
+}
+
+bool RadioCore::setCountry(const char* cc) {
+  const CountryRule* rule = findCountryRule(cc);
+  if (!rule) {
+    return false;
+  }
+  country_ = *rule;
+  if (!radio_enabled_) {
+    country_dirty_ = true;
+    return true;
+  }
+  const bool ok = radio_.applyCountry(country_);
+  country_dirty_ = !ok;
+  return ok;
+}
+
+void RadioCore::splitActivePassive(const ChannelBitmap& requested,
+                                   const CountryRule& rule,
+                                   ChannelBitmap& out_active,
+                                   ChannelBitmap& out_passive) {
+  const uint16_t allowed_2g = country2gMask(rule);
+  const uint32_t allowed_5g = rule.mask_5g & 0x1FFFFFFEU;
+
+  uint16_t req_2g = 0;
+  if ((requested.ghz_2_channels & 0x0001U) == 0U) {
+    uint16_t bits = static_cast<uint16_t>(requested.ghz_2_channels & 0x7FFEU);
+    req_2g = (bits == 0U) ? allowed_2g : static_cast<uint16_t>(bits & allowed_2g);
+  }
+
+  uint32_t req_5g = 0;
+  if ((requested.ghz_5_channels & 0x00000001UL) == 0UL) {
+    uint32_t bits = requested.ghz_5_channels & 0x1FFFFFFEU;
+    req_5g = (bits == 0UL) ? allowed_5g : (bits & allowed_5g);
+  }
+
+  const uint16_t act_2g = static_cast<uint16_t>(req_2g & ~kPassive2gMask);
+  const uint16_t pas_2g = static_cast<uint16_t>(req_2g & kPassive2gMask);
+  const uint32_t act_5g = req_5g & ~kPassive5gMask;
+  const uint32_t pas_5g = req_5g & kPassive5gMask;
+
+  // Set bit0 (band bypass) whenever a band has zero channels in that phase
+  out_active.ghz_2_channels  = act_2g ? act_2g : 0x0001U;
+  out_active.ghz_5_channels  = act_5g ? act_5g : 0x00000001UL;
+  out_passive.ghz_2_channels = pas_2g ? pas_2g : 0x0001U;
+  out_passive.ghz_5_channels = pas_5g ? pas_5g : 0x00000001UL;
+}
+
+ChannelBitmap RadioCore::bitmapFromChannelList(const uint8_t* channels, size_t count) {
+  uint16_t m2 = 0;
+  uint32_t m5 = 0;
+  for (size_t i = 0; i < count; ++i) {
+    const uint8_t ch = channels[i];
+    if (isChannel2g(ch)) {
+      m2 |= static_cast<uint16_t>(1U << ch);
+    } else {
+      m5 |= channel5gMaskForChannel(ch);
+    }
+  }
+  ChannelBitmap bm;
+  bm.ghz_2_channels = m2 ? m2 : 0x0001U;
+  bm.ghz_5_channels = m5 ? m5 : 0x00000001UL;
+  return bm;
+}
+
+ChannelBitmap RadioCore::bitmapForBand(BandMode band, const CountryRule& rule) {
+  ChannelBitmap bm;
+  const uint16_t m2 = country2gMask(rule);
+  const uint32_t m5 = rule.mask_5g & 0x1FFFFFFEU;
+  if (band == BandMode::Band2G) {
+    bm.ghz_2_channels = m2 ? m2 : 0x0001U;
+    bm.ghz_5_channels = 0x00000001UL;
+  } else if (band == BandMode::Band5G) {
+    bm.ghz_2_channels = 0x0001U;
+    bm.ghz_5_channels = m5 ? m5 : 0x00000001UL;
+  } else {
+    bm.ghz_2_channels = m2 ? m2 : 0x0001U;
+    bm.ghz_5_channels = m5 ? m5 : 0x00000001UL;
+  }
+  return bm;
+}
+
+bool RadioCore::bitmapHas2g(const ChannelBitmap& bm) {
+  return ((bm.ghz_2_channels & 0x0001U) == 0U) && ((bm.ghz_2_channels & 0x7FFEU) != 0U);
+}
+
+bool RadioCore::bitmapHas5g(const ChannelBitmap& bm) {
+  return ((bm.ghz_5_channels & 0x00000001UL) == 0UL) && ((bm.ghz_5_channels & 0x1FFFFFFEU) != 0UL);
+}
+
+bool RadioCore::bitmapHasAnyChannel(const ChannelBitmap& bm) {
+  return bitmapHas2g(bm) || bitmapHas5g(bm);
+}
+
+void RadioCore::ingestPhaseObservations(int n,
+                                        uint32_t mid_ms,
+                                        SweepStats& stats,
+                                        bool seen_slot[kC5cApTableCapacity]) {
+  if (n < 0) {
+    stats.had_error = true;
+    return;
+  }
+  const size_t cap = sizeof(scratch_buf_) / sizeof(scratch_buf_[0]);
+  const size_t count = (static_cast<size_t>(n) > cap) ? cap : static_cast<size_t>(n);
+  for (size_t i = 0; i < count; ++i) {
+    RawApObservation obs = scratch_buf_[i];
+    if (obs.seen_ms == 0U) {
+      obs.seen_ms = mid_ms;
+    }
+    const int idx = upsertObservation(obs);
+    if (idx >= 0) {
+      stats.observed_count++;
+      if (!seen_slot[idx] && stats.updated_count < kC5cApTableCapacity) {
+        seen_slot[idx] = true;
+        stats.updated_indices[stats.updated_count++] = static_cast<uint16_t>(idx);
+      }
+    }
+  }
+}
+
+bool RadioCore::launchAsyncPhase(const ChannelBitmap& bm, bool passive, uint32_t now_ms) {
+  ScanRequest req;
+  req.bitmap = bm;
+  req.passive = passive;
+  req.active_min_ms = sweep_active_min_ms_;
+  req.active_max_ms = sweep_active_max_ms_;
+  req.passive_ms = sweep_passive_ms_;
+  req.show_hidden = sweep_show_hidden_;
+  sweep_phase_start_ms_ = now_ms;
+  return radio_.startScanAsync(req);
+}
+
+void RadioCore::finishSweepAndRecord(uint32_t now_ms) {
+  sweep_stats_.sweep_duration_ms = now_ms - sweep_t0_ms_;
+  total_sweeps_++;
+  last_sweep_ms_ = sweep_stats_.sweep_duration_ms;
+  sweep_state_ = SweepState::Completed;
+}
+
+void RadioCore::advanceAfterPhaseComplete(uint32_t now_ms) {
+  const bool has_active = bitmapHasAnyChannel(sweep_active_bm_);
+  const bool has_passive = bitmapHasAnyChannel(sweep_passive_bm_);
+
+  if (sweep_state_ == SweepState::RunningActive) {
+    if (has_passive) {
+      if (launchAsyncPhase(sweep_passive_bm_, true, now_ms)) {
+        sweep_state_ = SweepState::RunningPassive;
+        return;
+      }
+      sweep_stats_.had_error = true;
+    }
+    // Fall through to first-pass completion
+  } else if (sweep_state_ == SweepState::RecalActive) {
+    if (has_passive) {
+      if (launchAsyncPhase(sweep_passive_bm_, true, now_ms)) {
+        sweep_state_ = SweepState::RecalPassive;
+        return;
+      }
+      sweep_stats_.had_error = true;
+    }
+    // Fall through to recal-pass completion
+  }
+
+  if (sweep_state_ == SweepState::RunningActive || sweep_state_ == SweepState::RunningPassive) {
+    if (sweep_stats_.observed_count > 0U) {
+      ever_observed_ap_ = true;
+    }
+
+    const bool swept_dual_band =
+        (bitmapHas2g(sweep_active_bm_) || bitmapHas2g(sweep_passive_bm_)) &&
+        (bitmapHas5g(sweep_active_bm_) || bitmapHas5g(sweep_passive_bm_));
+    if (swept_dual_band &&
+        !sweep_stats_.had_error &&
+        sweep_stats_.observed_count == 0U &&
+        !ever_observed_ap_ &&
+        !rf_recal_attempted_) {
+      rf_recal_attempted_ = true;
+      if (!setRadioPowerInternal(false, false)) {
+        rf_recal_state_ = RfRecalState::EraseError;
+        sweep_stats_.had_error = true;
+        finishSweepAndRecord(sys_.millisNow());
+        return;
+      }
+      if (!radio_.erasePhyCalData()) {
+        rf_recal_state_ = RfRecalState::EraseError;
+        if (!setRadioPowerInternal(true, false)) {
+          sweep_stats_.had_error = true;
+        }
+        finishSweepAndRecord(sys_.millisNow());
+        return;
+      }
+      if (!setRadioPowerInternal(true, false)) {
+        rf_recal_state_ = RfRecalState::PendingReboot;
+        sweep_stats_.had_error = true;
+        finishSweepAndRecord(sys_.millisNow());
+        return;
+      }
+
+      memset(sweep_seen_slot_, 0, sizeof(sweep_seen_slot_));
+      sweep_stats_.observed_count = 0;
+      sweep_stats_.updated_count = 0;
+      sweep_stats_.had_error = false;
+      const uint32_t recal_now = sys_.millisNow();
+
+      if (has_active) {
+        if (launchAsyncPhase(sweep_active_bm_, false, recal_now)) {
+          sweep_state_ = SweepState::RecalActive;
+          return;
+        }
+        sweep_stats_.had_error = true;
+        if (has_passive && launchAsyncPhase(sweep_passive_bm_, true, recal_now)) {
+          sweep_state_ = SweepState::RecalPassive;
+          return;
+        }
+      } else if (has_passive) {
+        if (launchAsyncPhase(sweep_passive_bm_, true, recal_now)) {
+          sweep_state_ = SweepState::RecalPassive;
+          return;
+        }
+        sweep_stats_.had_error = true;
+      }
+      rf_recal_state_ = RfRecalState::PendingReboot;
+      finishSweepAndRecord(sys_.millisNow());
+      return;
+    }
+
+    finishSweepAndRecord(now_ms);
+    return;
+  }
+
+  // RecalActive / RecalPassive finished
+  if (sweep_stats_.observed_count > 0U) {
+    ever_observed_ap_ = true;
+    rf_recal_state_ = RfRecalState::Recovered;
+  } else {
+    rf_recal_state_ = RfRecalState::PendingReboot;
+  }
+  finishSweepAndRecord(now_ms);
+}
+
+bool RadioCore::startSweepAsync(ProtocolId owner,
+                                const ChannelBitmap& requested,
+                                uint16_t active_min_ms,
+                                uint16_t active_max_ms,
+                                uint16_t passive_ms,
+                                bool show_hidden,
+                                PortId port) {
+  if (sweep_state_ != SweepState::Idle) {
+    abortSweep();
+  }
+  if (promiscuous_active_) {
+    radio_.setPromiscuous(false, 0U);
+    promiscuous_active_ = false;
+  }
+
+  if (radio_.supportedScanMode() == RadioScanMode::Sync) {
+    sweep_stats_ = runSweep(requested, active_min_ms, active_max_ms, passive_ms, show_hidden);
+    sweep_owner_ = owner;
+    sweep_port_ = port;
+    sweep_state_ = SweepState::Completed;
+    return true;
+  }
+
+  memset(&sweep_stats_, 0, sizeof(sweep_stats_));
+  memset(sweep_seen_slot_, 0, sizeof(sweep_seen_slot_));
+  sweep_owner_ = owner;
+  sweep_port_ = port;
+  sweep_active_min_ms_ = active_min_ms;
+  sweep_active_max_ms_ = active_max_ms;
+  sweep_passive_ms_ = passive_ms;
+  sweep_show_hidden_ = show_hidden;
+  sweep_t0_ms_ = sys_.millisNow();
+
+  if (!ensureRadioAwake()) {
+    sweep_stats_.had_error = true;
+    finishSweepAndRecord(sys_.millisNow());
+    return true;
+  }
+
+  splitActivePassive(requested, country_, sweep_active_bm_, sweep_passive_bm_);
+  const uint32_t now = sys_.millisNow();
+
+  if (bitmapHasAnyChannel(sweep_active_bm_)) {
+    if (launchAsyncPhase(sweep_active_bm_, false, now)) {
+      sweep_state_ = SweepState::RunningActive;
+      return true;
+    }
+    sweep_stats_.had_error = true;
+    if (bitmapHasAnyChannel(sweep_passive_bm_) &&
+        launchAsyncPhase(sweep_passive_bm_, true, now)) {
+      sweep_state_ = SweepState::RunningPassive;
+      return true;
+    }
+    finishSweepAndRecord(now);
+    return true;
+  }
+
+  if (bitmapHasAnyChannel(sweep_passive_bm_)) {
+    if (launchAsyncPhase(sweep_passive_bm_, true, now)) {
+      sweep_state_ = SweepState::RunningPassive;
+      return true;
+    }
+    sweep_stats_.had_error = true;
+  }
+
+  finishSweepAndRecord(now);
+  return true;
+}
+
+void RadioCore::tickSweep(uint32_t now_ms) {
+  if (!isSweepInProgress()) {
+    return;
+  }
+
+  const AsyncScanPoll poll = radio_.pollScanAsync();
+  if (poll == AsyncScanPoll::Pending) {
+    if ((now_ms - sweep_phase_start_ms_) >= kAsyncScanPhaseTimeoutMs) {
+      radio_.abortScanAsync();
+      sweep_stats_.had_error = true;
+      advanceAfterPhaseComplete(now_ms);
+    }
+    return;
+  }
+
+  if (poll == AsyncScanPoll::Completed) {
+    const int n = radio_.collectScanAsync(
+        scratch_buf_, sizeof(scratch_buf_) / sizeof(scratch_buf_[0]));
+    const uint32_t mid_ms = sweep_phase_start_ms_ + ((now_ms - sweep_phase_start_ms_) / 2U);
+    ingestPhaseObservations(n, mid_ms, sweep_stats_, sweep_seen_slot_);
+    advanceAfterPhaseComplete(now_ms);
+    return;
+  }
+
+  // AsyncScanPoll::Failed or unexpected Idle while sweep is active
+  radio_.abortScanAsync();
+  sweep_stats_.had_error = true;
+  advanceAfterPhaseComplete(now_ms);
+}
+
+bool RadioCore::isSweepInProgress() const {
+  return sweep_state_ == SweepState::RunningActive ||
+         sweep_state_ == SweepState::RunningPassive ||
+         sweep_state_ == SweepState::RecalActive ||
+         sweep_state_ == SweepState::RecalPassive;
+}
+
+void RadioCore::abortSweep() {
+  if (sweep_state_ == SweepState::Idle) {
+    return;
+  }
+  if (isSweepInProgress()) {
+    radio_.abortScanAsync();
+  }
+  sweep_state_ = SweepState::Idle;
+  sweep_owner_ = ProtocolId::None;
+}
+
+void RadioCore::abortSweepByOwner(ProtocolId owner) {
+  if (sweep_state_ != SweepState::Idle && sweep_owner_ == owner) {
+    abortSweep();
+  }
+}
+
+bool RadioCore::consumeSweepResult(ProtocolId owner, SweepStats* out_stats) {
+  if (sweep_state_ != SweepState::Completed || sweep_owner_ != owner) {
+    return false;
+  }
+  if (out_stats) {
+    *out_stats = sweep_stats_;
+  }
+  sweep_state_ = SweepState::Idle;
+  sweep_owner_ = ProtocolId::None;
+  return true;
+}
+
+SweepStats RadioCore::runSweep(const ChannelBitmap& requested,
+                               uint16_t active_min_ms,
+                               uint16_t active_max_ms,
+                               uint16_t passive_ms,
+                               bool show_hidden) {
+  abortSweep();
+  if (promiscuous_active_) {
+    radio_.setPromiscuous(false, 0U);
+    promiscuous_active_ = false;
+  }
+  SweepStats stats;
+  memset(&stats, 0, sizeof(stats));
+
+  if (!ensureRadioAwake()) {
+    stats.had_error = true;
+    return stats;
+  }
+
+  ChannelBitmap active_bm;
+  ChannelBitmap passive_bm;
+  splitActivePassive(requested, country_, active_bm, passive_bm);
+
+  const uint32_t t0 = sys_.millisNow();
+
+  bool seen_slot[kC5cApTableCapacity];
+  memset(seen_slot, 0, sizeof(seen_slot));
+
+  auto run_phase = [&](const ChannelBitmap& bm, bool passive) {
+    if (!bitmapHasAnyChannel(bm)) {
+      return;
+    }
+    ScanRequest req;
+    req.bitmap = bm;
+    req.passive = passive;
+    req.active_min_ms = active_min_ms;
+    req.active_max_ms = active_max_ms;
+    req.passive_ms = passive_ms;
+    req.show_hidden = show_hidden;
+
+    const uint32_t phase_start = sys_.millisNow();
+    const int n = radio_.scanBitmap(req, scratch_buf_, sizeof(scratch_buf_) / sizeof(scratch_buf_[0]));
+    const uint32_t phase_end = sys_.millisNow();
+    const uint32_t mid_ms = phase_start + ((phase_end - phase_start) / 2U);
+    ingestPhaseObservations(n, mid_ms, stats, seen_slot);
+  };
+
+  run_phase(active_bm, false);
+  run_phase(passive_bm, true);
+
+  if (stats.observed_count > 0U) {
+    ever_observed_ap_ = true;
+  }
+
+  // One-shot boot RF calibration self-heal:
+  // Trigger ONLY if this sweep covered BOTH 2.4G and 5G channels cleanly (no radio error),
+  // returned 0 APs, no AP has ever been observed since boot, and we have not attempted yet.
+  // Never calls esp_restart() mid-sweep so active USB-CDC / workbench sessions stay connected.
+  const bool swept_dual_band =
+      (bitmapHas2g(active_bm) || bitmapHas2g(passive_bm)) &&
+      (bitmapHas5g(active_bm) || bitmapHas5g(passive_bm));
+  if (swept_dual_band &&
+      !stats.had_error &&
+      stats.observed_count == 0U &&
+      !ever_observed_ap_ &&
+      !rf_recal_attempted_) {
+    rf_recal_attempted_ = true;
+    if (!setRadioPower(false)) {
+      rf_recal_state_ = RfRecalState::EraseError;
+      stats.had_error = true;
+    } else if (!radio_.erasePhyCalData()) {
+      rf_recal_state_ = RfRecalState::EraseError;
+      if (!setRadioPower(true)) {
+        stats.had_error = true;
+      }
+    } else if (!setRadioPower(true)) {
+      rf_recal_state_ = RfRecalState::PendingReboot;
+      stats.had_error = true;
+    } else {
+      memset(seen_slot, 0, sizeof(seen_slot));
+      stats.observed_count = 0;
+      stats.updated_count = 0;
+      stats.had_error = false;
+      run_phase(active_bm, false);
+      run_phase(passive_bm, true);
+      if (stats.observed_count > 0U) {
+        ever_observed_ap_ = true;
+        rf_recal_state_ = RfRecalState::Recovered;
+      } else {
+        rf_recal_state_ = RfRecalState::PendingReboot;
+      }
+    }
+  }
+
+  const uint32_t t1 = sys_.millisNow();
+  stats.sweep_duration_ms = t1 - t0;
+  total_sweeps_++;
+  last_sweep_ms_ = stats.sweep_duration_ms;
+  return stats;
+}
+
+int RadioCore::upsertObservation(const RawApObservation& obs, bool* out_is_new) {
+  if (obs.channel == 0) {
+    return -1;
+  }
+
+  // 1. Existing BSSID match
+  int empty_idx = -1;
+  int lru_idx = 0;
+  uint32_t oldest_age = 0;
+  const uint32_t now = (obs.seen_ms != 0U) ? obs.seen_ms : sys_.millisNow();
+
+  for (size_t i = 0; i < kC5cApTableCapacity; ++i) {
+    if (table_[i].used) {
+      if (memcmp(table_[i].bssid, obs.bssid, 6) == 0) {
+        ApRecord& rec = table_[i];
+        if (obs.ssid_len > 0 || rec.ssid_len == 0) {
+          const uint8_t slen = (obs.ssid_len > 32) ? 32 : obs.ssid_len;
+          memcpy(rec.ssid, obs.ssid, slen);
+          if (slen < 32) {
+            memset(rec.ssid + slen, 0, 32 - slen);
+          }
+          rec.ssid_len = slen;
+        }
+        rec.channel = obs.channel;
+        rec.rssi = obs.rssi;
+        if (obs.rssi > rec.strongest_rssi) rec.strongest_rssi = obs.rssi;
+        if (obs.rssi < rec.weakest_rssi) rec.weakest_rssi = obs.rssi;
+        rec.auth = obs.auth;
+        rec.pairwise_cipher = obs.pairwise_cipher;
+        rec.group_cipher = obs.group_cipher;
+        rec.flags = obs.flags;
+        rec.last_seen_ms = now;
+        ever_observed_ap_ = true;
+        if (out_is_new) *out_is_new = false;
+        return static_cast<int>(i);
+      }
+      // Pure physical LRU eviction based solely on last_seen_ms (zero protocol state)
+      const uint32_t ref_ts = table_[i].last_seen_ms;
+      const uint32_t delta = now - ref_ts;
+      const uint32_t age = (delta < 0x80000000UL) ? delta : 0UL;
+      if (age >= oldest_age) {
+        oldest_age = age;
+        lru_idx = static_cast<int>(i);
+      }
+    } else if (empty_idx < 0) {
+      empty_idx = static_cast<int>(i);
+    }
+  }
+
+  const int target = (empty_idx >= 0) ? empty_idx : lru_idx;
+  ApRecord& rec = table_[target];
+  memset(&rec, 0, sizeof(rec));
+  rec.used = true;
+  rec.generation = allocGeneration();
+  memcpy(rec.bssid, obs.bssid, 6);
+  const uint8_t slen = (obs.ssid_len > 32) ? 32 : obs.ssid_len;
+  memcpy(rec.ssid, obs.ssid, slen);
+  rec.ssid_len = slen;
+  rec.channel = obs.channel;
+  rec.rssi = obs.rssi;
+  rec.strongest_rssi = obs.rssi;
+  rec.weakest_rssi = obs.rssi;
+  rec.auth = obs.auth;
+  rec.pairwise_cipher = obs.pairwise_cipher;
+  rec.group_cipher = obs.group_cipher;
+  rec.flags = obs.flags;
+  rec.first_seen_ms = now;
+  rec.last_seen_ms = now;
+  networks_added_total_++;
+  ever_observed_ap_ = true;
+  if (out_is_new) *out_is_new = true;
+  return target;
+}
+
+size_t RadioCore::apCount() const {
+  size_t c = 0;
+  for (size_t i = 0; i < kC5cApTableCapacity; ++i) {
+    if (table_[i].used) {
+      c++;
+    }
+  }
+  return c;
+}
+
+uint16_t RadioCore::countOnChannel(uint8_t ch) const {
+  uint16_t c = 0;
+  for (size_t i = 0; i < kC5cApTableCapacity; ++i) {
+    if (table_[i].used && table_[i].channel == ch) {
+      c++;
+    }
+  }
+  return c;
+}
+
+bool RadioCore::sendEvilApBroadcast(const uint8_t peer_mac[6],
+                                    uint8_t home_ch,
+                                    const ApRecord& ap,
+                                    int32_t board_id) {
+  if (espnow_paused_) {
+    return false;
+  }
+  abortSweep();
+  if (!ensureRadioAwake()) {
+    return false;
+  }
+  if (promiscuous_active_) {
+    radio_.setPromiscuous(false, 0U);
+    promiscuous_active_ = false;
+  }
+  EvilStructMessage msg;
+  memset(&msg, 0, sizeof(msg));
+  formatMacUpper(ap.bssid, msg.bssid);
+  const size_t copy_len = (ap.ssid_len < sizeof(msg.ssid) - 1U) ? ap.ssid_len : (sizeof(msg.ssid) - 1U);
+  for (size_t i = 0; i < copy_len; ++i) {
+    const uint8_t ch = ap.ssid[i];
+    msg.ssid[i] = (ch >= 0x20 && ch <= 0x7E) ? static_cast<char>(ch) : ' ';
+  }
+  msg.ssid[copy_len] = '\0';
+  snprintf(msg.encryptionType, sizeof(msg.encryptionType), "%s", authToEvilName(ap.auth));
+  msg.channel = static_cast<int32_t>(ap.channel);
+  msg.rssi = static_cast<int32_t>(ap.rssi);
+  msg.boardID = board_id;
+  return radio_.espNowSendAp(peer_mac, home_ch, msg);
+}
+
+void RadioCore::setPromiscuous(bool enable, uint8_t ch) {
+  if (enable) {
+    abortSweep();
+    if (!ensureRadioAwake()) {
+      promiscuous_active_ = false;
+      return;
+    }
+    radio_.setPromiscuous(true, ch);
+    promiscuous_active_ = true;
+    return;
+  }
+  promiscuous_active_ = false;
+  if (radio_enabled_) {
+    radio_.setPromiscuous(false, ch);
+  }
+}
+
+void RadioCore::setPromiscuousCallback(PromiscuousCallback cb, void* ctx) {
+  radio_.setPromiscuousCallback(cb, ctx);
+}
+
+size_t RadioCore::drainPromiscuousFrames(size_t max_frames) {
+  return radio_.drainPromiscuousFrames(max_frames);
+}
+
+}  // namespace c5c

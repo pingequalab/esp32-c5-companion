@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+OUT_DIR="${REPO_ROOT}/build/host_tests"
+GEN_BOARDS="${SCRIPT_DIR}/gen_boards.py"
+mkdir -p "${OUT_DIR}"
+
+echo "==> [0/7] Declarative board config sync check"
+python3 "${GEN_BOARDS}" --check
+
+SRCS=(
+  "${REPO_ROOT}/src/core/radio_core.cpp"
+  "${REPO_ROOT}/src/core/serial_gate.cpp"
+  "${REPO_ROOT}/src/core/protocol_registry.cpp"
+  "${REPO_ROOT}/src/core/radio_arbiter.cpp"
+  "${REPO_ROOT}/src/core/settings_store.cpp"
+  "${REPO_ROOT}/src/protocols/proto_evil.cpp"
+  "${REPO_ROOT}/src/protocols/proto_qm.cpp"
+  "${REPO_ROOT}/src/protocols/proto_porkchop.cpp"
+  "${REPO_ROOT}/src/protocols/proto_c5p.cpp"
+  "${REPO_ROOT}/src/protocols/proto_marauder.cpp"
+  "${REPO_ROOT}/src/protocols/protocol_bundle.cpp"
+  "${REPO_ROOT}/src/core/companion_engine.cpp"
+  "${REPO_ROOT}/tests/host/test_companion.cpp"
+)
+
+ARCH_SRCS=(
+  "${REPO_ROOT}/src/core/radio_core.cpp"
+  "${REPO_ROOT}/src/core/protocol_registry.cpp"
+  "${REPO_ROOT}/src/core/radio_arbiter.cpp"
+  "${REPO_ROOT}/src/core/settings_store.cpp"
+  "${REPO_ROOT}/tests/host/test_arch_primitives.cpp"
+)
+
+PROTO_ENGINE_SRCS=(
+  "${REPO_ROOT}/src/core/radio_core.cpp"
+  "${REPO_ROOT}/src/core/serial_gate.cpp"
+  "${REPO_ROOT}/src/core/protocol_registry.cpp"
+  "${REPO_ROOT}/src/core/radio_arbiter.cpp"
+  "${REPO_ROOT}/src/core/settings_store.cpp"
+  "${REPO_ROOT}/src/protocols/proto_evil.cpp"
+  "${REPO_ROOT}/src/protocols/proto_qm.cpp"
+  "${REPO_ROOT}/src/protocols/proto_porkchop.cpp"
+  "${REPO_ROOT}/src/protocols/proto_c5p.cpp"
+  "${REPO_ROOT}/src/protocols/proto_marauder.cpp"
+  "${REPO_ROOT}/src/protocols/protocol_bundle.cpp"
+  "${REPO_ROOT}/src/core/companion_engine.cpp"
+  "${REPO_ROOT}/tests/host/test_protocols.cpp"
+)
+
+MATRIX_SRCS=(
+  "${REPO_ROOT}/src/core/radio_core.cpp"
+  "${REPO_ROOT}/src/core/serial_gate.cpp"
+  "${REPO_ROOT}/src/core/protocol_registry.cpp"
+  "${REPO_ROOT}/src/core/radio_arbiter.cpp"
+  "${REPO_ROOT}/src/core/settings_store.cpp"
+  "${REPO_ROOT}/src/protocols/proto_evil.cpp"
+  "${REPO_ROOT}/src/protocols/proto_qm.cpp"
+  "${REPO_ROOT}/src/protocols/proto_porkchop.cpp"
+  "${REPO_ROOT}/src/protocols/proto_c5p.cpp"
+  "${REPO_ROOT}/src/protocols/proto_marauder.cpp"
+  "${REPO_ROOT}/src/protocols/protocol_bundle.cpp"
+  "${REPO_ROOT}/src/core/companion_engine.cpp"
+  "${REPO_ROOT}/tests/host/test_arch_matrix.cpp"
+)
+
+# Resolve all target macros dynamically from boards/*.json
+TARGET_NAMES=()
+TARGET_MACROS=()
+while IFS= read -r t; do
+  [[ -z "${t}" ]] && continue
+  TARGET_NAMES+=("${t}")
+  m="$(python3 "${GEN_BOARDS}" --query "${t}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["macro"])')"
+  TARGET_MACROS+=("${m}")
+done < <(python3 "${GEN_BOARDS}" --list)
+
+echo ""
+echo "==> [1/7] Host C++17 CompanionEngine tests (OSS neutral no-LED: cardputer-adv-ext-cap)"
+clang++ -std=c++17 -Wall -Wextra -Werror -O2 \
+  -I"${REPO_ROOT}/src/core" \
+  -DC5C_TARGET_CARDPUTER_ADV_EXT_CAP=1 \
+  "${SRCS[@]}" \
+  -o "${OUT_DIR}/test_companion_oss"
+"${OUT_DIR}/test_companion_oss"
+
+echo ""
+echo "==> [2/7] Host C++17 CompanionEngine tests (Factory brand: cardputer-adv-ext-cap-scoutcap)"
+clang++ -std=c++17 -Wall -Wextra -Werror -O2 \
+  -I"${REPO_ROOT}/src/core" \
+  -DC5C_TARGET_CARDPUTER_ADV_EXT_CAP_SCOUTCAP=1 \
+  "${SRCS[@]}" \
+  -o "${OUT_DIR}/test_companion_factory"
+"${OUT_DIR}/test_companion_factory"
+
+echo ""
+echo "==> [3/7] Host C++17 CompanionEngine tests (OSS LED board: esp32-c5-devkitc-1)"
+clang++ -std=c++17 -Wall -Wextra -Werror -O2 \
+  -I"${REPO_ROOT}/src/core" \
+  -DC5C_TARGET_ESP32_C5_DEVKITC_1=1 \
+  "${SRCS[@]}" \
+  -o "${OUT_DIR}/test_companion_devkitc"
+"${OUT_DIR}/test_companion_devkitc"
+
+echo ""
+echo "==> [4/7] Host C++17 architecture primitive tests (all ${#TARGET_NAMES[@]} board JSON targets + legacy brand bridge)"
+for i in "${!TARGET_NAMES[@]}"; do
+  echo "  - target=${TARGET_NAMES[$i]} (-D${TARGET_MACROS[$i]}=1)"
+  clang++ -std=c++17 -Wall -Wextra -Werror -O2 \
+    -I"${REPO_ROOT}/src/core" \
+    "-D${TARGET_MACROS[$i]}=1" \
+    "${ARCH_SRCS[@]}" \
+    -o "${OUT_DIR}/test_arch_primitives"
+  "${OUT_DIR}/test_arch_primitives"
+done
+
+echo "  - legacy bridge (-DC5C_BRAND_SCOUT_CAP=1)"
+clang++ -std=c++17 -Wall -Wextra -Werror -O2 \
+  -I"${REPO_ROOT}/src/core" \
+  -DC5C_BRAND_SCOUT_CAP=1 \
+  "${ARCH_SRCS[@]}" \
+  -o "${OUT_DIR}/test_arch_primitives"
+"${OUT_DIR}/test_arch_primitives"
+
+echo ""
+echo "==> [5/7] Host C++17 full-engine protocol adapter, SettingsStore NVS & generation tests"
+clang++ -std=c++17 -Wall -Wextra -Werror -O2 \
+  -I"${REPO_ROOT}/src/core" \
+  -I"${REPO_ROOT}/src/protocols" \
+  -DC5C_TARGET_CARDPUTER_ADV_EXT_CAP=1 \
+  "${PROTO_ENGINE_SRCS[@]}" \
+  -o "${OUT_DIR}/test_protocols_full"
+"${OUT_DIR}/test_protocols_full"
+
+echo ""
+echo "==> [6/7] Host C++17 full CompanionEngine compile-time pruning matrix (8 subsets)"
+run_prune_case() {
+  local label="$1"
+  local e_evil="$2"
+  local e_qm="$3"
+  local e_pork="$4"
+  local e_c5p="$5"
+  local e_mar="$6"
+  echo "  - subset=${label} (EVIL=${e_evil} QM=${e_qm} PORK=${e_pork} C5P=${e_c5p} MAR=${e_mar})"
+  clang++ -std=c++17 -Wall -Wextra -Werror -O2 \
+    -I"${REPO_ROOT}/src/core" \
+    -I"${REPO_ROOT}/src/protocols" \
+    -DC5C_TARGET_CARDPUTER_ADV_EXT_CAP=1 \
+    "-DC5C_ENABLE_PROTO_EVIL=${e_evil}" \
+    "-DC5C_ENABLE_PROTO_QM=${e_qm}" \
+    "-DC5C_ENABLE_PROTO_PORKCHOP=${e_pork}" \
+    "-DC5C_ENABLE_PROTO_C5P=${e_c5p}" \
+    "-DC5C_ENABLE_PROTO_MARAUDER=${e_mar}" \
+    "${PROTO_ENGINE_SRCS[@]}" \
+    -o "${OUT_DIR}/test_protocols_${label}"
+  "${OUT_DIR}/test_protocols_${label}"
+}
+
+run_prune_case "evil_only"         1 0 0 0 0
+run_prune_case "qm_only"           0 1 0 0 0
+run_prune_case "porkchop_only"     0 0 1 0 0
+run_prune_case "c5p_only"          0 0 0 1 0
+run_prune_case "marauder_only"     0 0 0 0 1
+run_prune_case "qm_c5p"            0 1 0 1 0
+run_prune_case "porkchop_marauder" 0 0 1 0 1
+run_prune_case "none"              0 0 0 0 0
+
+echo ""
+echo "==> [7/7] Host C++17 OC5-ARCH-04 architecture matrix (lexical zero-collision, Pool, Settings, 6th plugin, RawStream, PortId)"
+clang++ -std=c++17 -Wall -Wextra -Werror -O2 \
+  -I"${REPO_ROOT}/src/core" \
+  -I"${REPO_ROOT}/src/protocols" \
+  -DC5C_TARGET_CARDPUTER_ADV_EXT_CAP=1 \
+  "${MATRIX_SRCS[@]}" \
+  -o "${OUT_DIR}/test_arch_matrix"
+"${OUT_DIR}/test_arch_matrix"

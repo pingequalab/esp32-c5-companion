@@ -1,0 +1,12 @@
+{
+  "fw_version": "0.1.0",
+  "nvs_schema_ver": 2,
+  "default_target": "cardputer-adv-ext-cap",
+  "targets_order": [
+    "cardputer-adv-ext-cap",
+    "cardputer-adv-ext-cap-scoutcap",
+    "esp32-c5-devkitc-1",
+    "seeed-xiao-esp32c5",
+    "waveshare-c5-wifi6-kit"
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "target": "cardputer-adv-ext-cap-scoutcap",
+  "macro": "C5C_TARGET_CARDPUTER_ADV_EXT_CAP_SCOUTCAP",
+  "legacy_board_macro": "C5C_BOARD_CARDPUTER_ADV_EXT_CAP",
+  "board_slug": "cardputer-adv-ext-cap",
+  "brand_scout_cap": true,
+  "fqbn": "esp32:esp32:esp32c5:CDCOnBoot=cdc,CPUFreq=240,FlashFreq=80,FlashMode=dio,FlashSize=4M,PartitionScheme=huge_app,PSRAM=disabled,DebugLevel=none,EraseFlash=none,JTAGAdapter=default,ZigbeeMode=default,MatterNetwork=default",
+  "pins": {
+    "uart1_rx": 6,
+    "uart1_tx": 7,
+    "uart1_quiet_hiz": true,
+    "boot_btn": 28,
+    "led_kind": "none",
+    "led_pin": -1,
+    "led_active_low": false
+  },
+  "hardware": {
+    "chip": "esp32c5",
+    "flash_mb": 4,
+    "psram_mb": 0,
+    "hardware_name": "ESP32-C5HF4-4MB",
+    "hw_rev": "V1.7"
+  },
+  "identity": {
+    "ident_prefix": "PINGEQUA",
+    "brand_name": "PINGEQUA",
+    "product_name": "Scout Cap",
+    "device_id": "scout-cap",
+    "app_desc_name": "PINGEQUA-scout-cap",
+    "bin_prefix_template": "scout-cap-v{version}",
+    "flash_url": "https://flash.pingequa.com/devices/scout-cap",
+    "support_url": "https://www.pingequa.com",
+    "qm_board_name": "scout-cap",
+    "pong_key": "scoutCapFw",
+    "info_fw_key": "scoutCapFw",
+    "marauder_hint": "Marauder-Lite is recon-only. Flash dedicated firmware at flash.pingequa.com"
+  }
+}

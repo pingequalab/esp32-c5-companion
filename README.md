@@ -1,0 +1,100 @@
+# ESP32-C5 Companion (`v0.1.0`)
+
+Hardware-agnostic, MIT-licensed, plugin-based multi-protocol dual-band (**2.4 GHz + 5 GHz**) Wi-Fi companion firmware for **ESP32-C5** (4 MB Flash, 384 KB SRAM, no PSRAM).
+
+One firmware image lets any ESP32-C5 companion board speak **five orthogonal serial protocols with zero lexical collisions** while staying electrically silent (`QUIET_HIZ`) on shared expansion buses until addressed.
+
+> **Status (`v0.1.0` Beta Pre-Release)**: Stage 1 end-to-end hardware validation is complete — verified on ESP32-C5 (`4 MB` Flash, no PSRAM) with **Evil-Cardputer V2.0.0** over the Cardputer-ADV 14-pin header (dual-band 2.4 GHz + 5 GHz wardriving, `QUIET_HIZ → ACTIVE → QUIET_HIZ`, concurrent GNSS), **non-C5 Bruce v1.17** (`QUIET_HIZ` zero bus contention, 0 reboots), **USB-C Marauder-Lite**, 30-minute burn-in soak (`132 KB` min free heap, 0 reboots), and 50× USB-CDC reopen cycles. Next milestones: `v0.2.0` M5PORKCHOP/OnePork → `v0.3.0` Bruce C5 → `v0.4.0` Quartermaster → `v1.0.0` production.
+
+---
+
+## Architecture Highlights
+
+- **Protocol-Agnostic Plugin Engine (`src/core/companion_engine.*`)**: Zero `switch(proto)` and zero protocol-specific `strcmp` in the engine. Every protocol lives in `src/protocols/` as an `IProtocolAdapter` owning its own case-sensitive `matchLine()` whitelist and registers into `ProtocolRegistry` via `ProtocolBundle`.
+- **Compile-Time & Runtime Pruning**: Built-in adapters toggle independently via `C5C_ENABLE_PROTO_EVIL`, `C5C_ENABLE_PROTO_QM`, `C5C_ENABLE_PROTO_PORKCHOP`, `C5C_ENABLE_PROTO_C5P`, and `C5C_ENABLE_PROTO_MARAUDER` (`0`..`5` subsets, including zero-protocol builds), and can also be masked at runtime via `C5cSettings::disabled_proto_mask`.
+- **Static 384 KB No-PSRAM Memory Model**:
+  - **Purified `RadioCore`**: Single static 256-slot dual-band AP table (`sizeof(ApRecord) <= 64 B`) stripped of protocol-private fields, guarded by monotonic `generation` counters against LRU slot-reuse crosstalk. Non-blocking async scan state machine (`esp_wifi_scan_start(..., false)` + `WIFI_EVENT_SCAN_DONE`) keeps command RTT in milliseconds even during full 2.4/5 GHz sweeps.
+  - **RF Startup & Self-Healing**: Enforces `QUIET_HIZ` before `150 ms` rail stabilization and automatically erases only the `"phy"` NVS calibration namespace (preserving `"c5c"` user settings) + restarts the Wi-Fi stack once if a cold dual-band sweep sees 0 APs.
+  - **Radio-Off Idle Power Saving**: Automatically calls `esp_wifi_stop()` after `5 s` of scan idle or USB host disconnect while keeping native USB-CDC (`/dev/ttyACM0`) 100% online (avoiding `esp_light_sleep_start()` USB drops).
+  - **Shared 4 KB `SessionScratchPool`**: Mutually exclusive foreground session protocols share one zero-cleared 4096-byte static pool (`sizeof(SessionScratchPool) == 4096`).
+  - **`RadioArbiter`**: 3-tier lease arbitration (`ForegroundSession > OneShotScan > Background`) with RAII `ScopedRadioLease`.
+  - **`SettingsStore` (`ISettingsHal`)**: Static POD (`<= 128 B`, `schema_ver=2`, `CRC32`) persisted to NVS `"c5c"/"cfg_v2"` with transactional rollback on save error.
+- **Zero-Heap Lock-Free Sniffing & Extension Hooks**: Lock-free SPSC `PromiscuousRing` (`32 × 256 B`) feeds `CompanionEngine::onPromiscuousFrame()` for receive-only 802.11 Beacon/Probe sniffing; generalized `PortId` indexing (`0=USB-CDC`, `1=UART1`, `2..3` reserved) supports post-handshake `RawStream` binary bypass and baud negotiation (`ITransportHal::setPortBaudRate()`, auto-reverting to `115200` + `QUIET_HIZ` on exit/idle).
+- **Declarative Board Single Source of Truth (`boards/*.json`)**: `boards/version.json` and board JSON descriptors deterministically generate `src/core/c5c_board_config_gen.h` via `scripts/gen_boards.py` and drive all build, verification, and host test scripts.
+
+---
+
+## Hardware Support & DIY Wiring
+
+See **[docs/WIRING.md](docs/WIRING.md)** for full pinouts, Cardputer-ADV 14-pin shared-bus protection (`1 kΩ` series resistors, `QUIET_HIZ`), CardputerZero USB-C + GNSS topology, and anti-backfeed power guidance.
+
+### Official Reference Hardware
+
+- **PINGEQUA Scout Cap** (Cardputer-ADV / CardputerZero Dual-Band ESP32-C5 + LNA GNSS Expansion Cap) — plug-and-play reference hardware running the same open-source core (`cardputer-adv-ext-cap-scoutcap` board overlay with factory QC & Web Serial support).
+
+### Community & Off-the-Shelf ESP32-C5 Boards (First-Class Targets)
+
+All targets build with `esp32:esp32:esp32c5` (`PartitionScheme=huge_app`, 3 MB `app0 @ 0x10000`, `CDCOnBoot=cdc`, `FlashMode=dio`, `FlashSize=4M`, `PSRAM=disabled`):
+
+| Target (`boards/<name>.json`) | Output Image Prefix | UART1 RX / TX | `QUIET_HIZ` | BOOT / LED | QM Board / Capabilities |
+| :--- | :--- | :--- | :---: | :--- | :--- |
+| `seeed-xiao-esp32c5` | `c5c-seeed-xiao-esp32c5-v0.1.0` | GPIO12 (`D7`) / GPIO11 (`D6`) | OFF | GPIO28 / GPIO27 (active-low) | `c5` / `wifi24+wifi5+compat` |
+| `esp32-c5-devkitc-1` | `c5c-esp32-c5-devkitc-1-v0.1.0` | GPIO4 / GPIO5 | OFF | GPIO28 / WS2812 GPIO27 | `c5` / `wifi24+wifi5+compat` |
+| `waveshare-c5-wifi6-kit` | `c5c-waveshare-c5-wifi6-kit-v0.1.0` | GPIO4 / GPIO5 (avoids GPIO6) | OFF | GPIO28 / WS2812 GPIO27 | `c5` / `wifi24+wifi5+compat` |
+| `cardputer-adv-ext-cap` | `c5c-cardputer-adv-ext-cap-v0.1.0` | GPIO6 / GPIO7 | **Forced ON** | GPIO28 / None | `c5` / `wifi24+wifi5+compat+noled` |
+| `cardputer-adv-ext-cap-scoutcap` *(Overlay)* | `scout-cap-v0.1.0` | GPIO6 / GPIO7 | **Forced ON** | GPIO28 / None | `scout-cap` / `wifi24+wifi5+compat+noled` |
+
+---
+
+## Zero-Conflict 5-Protocol Wake Matrix
+
+No global `toUpperCase()` is performed on serial input. Idle shared UART1 enforces a 4-layer gate (0 hardware framing errors + printable ASCII `0x20..0x7E` + `<= 240 B` + CR/LF line termination + case-sensitive adapter match) before attaching UART1 TX. See **[docs/SPEC.md](docs/SPEC.md)** (CC0 1.0) for the full wire specification.
+
+| Priority | Protocol Adapter | Prefix / Token Rule | Case Rule | Collisions |
+| :---: | :--- | :--- | :--- | :---: |
+| 10 | **Quartermaster v1** (`src/protocols/proto_qm.*`, clean-room from public `PROTOCOL.md`) | `#HELLO`, `#PLAN,...`, `#START`, `#STOP`, `#IDENT`, `#LED`, `#BOOTLOADER`, `#REBOOT`, `#HUB`/`#AIR` (`@H`/`@W`/`@S`/`@A`/`@L` + `*hh`) | `#` + UPPERCASE | 0 |
+| 20 | **C5+ Neutral Protocol** (`src/protocols/proto_c5p.*`, CC0 1.0) | `C5+HELLO`, `C5+SCAN [ALL\|2G\|5G]`, `C5+STOP`, `C5+QUIET`, `C5+JSON [0\|1]` | `C5+` prefix | 0 |
+| 30 | **Evil V2 UART + BG ESP-NOW** (`src/protocols/proto_evil.*`) | `PING`, `IDENT`, `INFO`, `SCAN`, `SCAN ALL`, `BAND ALL\|2G\|5G`, `CHAN ...`, `START`, `STOP`, `QUIET`, `CMD\|<TYPE>\|<SEQ>` | STRICT UPPERCASE | 0 |
+| 40 | **M5PORKCHOP / OnePork `JanusHog`** (`src/protocols/proto_porkchop.*`) | `ping`, `pork_caps` (`fw=c5-companion`), `scan_networks`, `show_scan_results`, `stop`, `channel_view` | strict lowercase | 0 |
+| 50 | **Marauder-Lite Recon** (`src/protocols/proto_marauder.*`) | `scanall`, `sniffbeacon`, `sniffprobe`, `stopscan`, `list -a`, `channel [-s N]`, `wardrive`, `clearlist` | strict lowercase | 0 |
+
+---
+
+## Flashing Prebuilt Binaries (`v0.1.0` Beta)
+
+Download the matching `<Output-Image-Prefix>.merged.bin` (`4 MB` full-flash image, e.g. `c5c-seeed-xiao-esp32c5-v0.1.0.merged.bin` or `scout-cap-v0.1.0.merged.bin` from the table above) from the [Releases](https://github.com/pingequalab/esp32-c5-companion/releases) page, verify its checksum against `SHA256SUMS.txt`, and flash at `0x0`:
+
+```bash
+# esptool >= 5.0 (for esptool.py v4.x, replace write-flash with write_flash)
+esptool --chip esp32c5 --port <PORT> --baud 921600 \
+  write-flash --flash-mode dio --flash-freq 80m --flash-size 4MB \
+  0x0 <Output-Image-Prefix>.merged.bin
+```
+
+> **Partition Note**: All targets use `PartitionScheme=huge_app` (`3 MB` `app0 @ 0x10000`). Flash the full `*.merged.bin` at `0x0` for initial installs or upgrades from default partition layouts.
+
+---
+
+## Build & Host Verification
+
+```bash
+# 1. Verify declarative board header sync against boards/*.json
+python3 scripts/gen_boards.py --check
+
+# 2. Run full host C++17 test matrix (zero hardware required)
+bash scripts/run_host_tests.sh
+
+# 3. Cross-compile all 4+1 ESP32-C5 targets and run verify_build.py binary & neutrality gate
+bash scripts/build_all.sh
+```
+
+Compiled binaries (`*.bootloader.bin`, `*.partitions.bin`, `boot_app0.bin`, `*.app.bin`, `*.merged.bin`, `build-info.json`, `manifest.sha256`) are written to `build/dist/<target>/`.
+
+---
+
+## Licensing & RF Compliance Boundary
+
+- **Source code**: **MIT License** (`LICENSE`).
+- **Protocol specification (`docs/SPEC.md`)**: **CC0 1.0 Universal (Public Domain)** — freely embeddable in MIT, Apache-2.0, GPL-3.0, AGPL-3.0, or commercial projects without restriction.
+- **Clean-room isolation**: Zero GPL/AGPL code is included.
+- **RF Compliance Boundary**: This companion firmware refuses all offensive/jamming commands (`deauth`, `attack`, `beaconspam`, `DEAUTH ON`). Promiscuous sniffing (`sniffbeacon`/`sniffprobe`) is strictly receive-only (0 TX); active scanning and Evil ESP-NOW wardrive broadcast operate under explicit `wifi_country_t` regulatory masks (forced passive on DFS 52–144, 12–14, and 169–177) for authorized local diagnostics and FCC Part 15 / regional compliance. Firmware alone carries no standalone FCC ID, CE, or SRRC hardware certification — end-product RF compliance and regulatory certification remain the responsibility of the hardware integrator and end user.

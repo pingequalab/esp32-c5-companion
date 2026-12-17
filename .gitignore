@@ -1,0 +1,24 @@
+# Build artifacts & intermediate outputs
+build/
+*.bin
+*.elf
+*.map
+*.o
+*.d
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# OS / Editor metadata
+.DS_Store
+.vscode/
+.idea/
+
+# Local secrets & credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
