@@ -1,10 +1,10 @@
-# ESP32-C5 Companion (`v0.2.0`)
+# ESP32-C5 Companion (`v0.3.0`)
 
 Hardware-agnostic, MIT-licensed, plugin-based multi-protocol dual-band (**2.4 GHz + 5 GHz**) Wi-Fi companion firmware for **ESP32-C5** (4 MB Flash, 384 KB SRAM, no PSRAM).
 
 One firmware image lets any ESP32-C5 companion board speak **five orthogonal serial protocols with zero lexical collisions** while staying electrically silent (`QUIET_HIZ`) on shared expansion buses until addressed.
 
-> **Status (`v0.2.0` Beta Pre-Release · Stage 2 Verified)**: Stage 1 (`v0.1.0`: **Evil-Cardputer V2.0.0** over 14-pin EXT header, **non-C5 Bruce v1.17** `QUIET_HIZ` coexistence, **USB-C Marauder-Lite**, 30-minute burn-in soak with `132 KB` min free heap / `0` reboots, and `50×` USB-CDC reopen cycles) and Stage 2 (`v0.2.0`: **M5PORKCHOP / OnePork `JanusHog`** coexistence with `pork_caps` `gps=0` capability reporting and `"Scan still in progress..."` guard on `show_scan_results`, verified A/B on Cardputer-ADV + ESP32-C5 companion with `0` `NO NMEA` retries and concurrent independent GNSS) are complete. Next milestones: `v0.3.0` Bruce C5 → `v0.4.0` Quartermaster → `v1.0.0` production.
+> **Status (`v0.3.0` Beta · Stage 3 Bruce `C5+` Verified)**: Stage 1 (`v0.1.0`: **Evil-Cardputer V2.0.0** over 14-pin EXT header, **non-C5 Bruce v1.17** `QUIET_HIZ` coexistence, **USB-C Marauder-Lite**, 30-minute burn-in soak with `132 KB` min free heap / `0` reboots, and `50×` USB-CDC reopen cycles), Stage 2 (`v0.2.0`: **M5PORKCHOP / OnePork `JanusHog`** coexistence with `pork_caps` `gps=0` capability reporting and `"Scan still in progress..."` guard on `show_scan_results`, verified A/B on Cardputer-ADV + ESP32-C5 companion with `0` `NO NMEA` retries and concurrent independent GNSS), and Stage 3 (`v0.3.0`: **Bruce `C5+` (CC0 1.0)** UART companion & concurrent 5 GHz WiGLE 1.6 Wardriving with `hw_rev="v1.0"` alignment, `QUIET_HIZ` mid-scan abort/30 s disconnect recovery, and zero SPI/SD regression) are complete. Next milestones: `v0.4.0` Quartermaster → `v1.0.0` production.
 
 ---
 
@@ -38,11 +38,11 @@ All targets build with `esp32:esp32:esp32c5` (`PartitionScheme=huge_app`, 3 MB `
 
 | Target (`boards/<name>.json`) | Output Image Prefix | UART1 RX / TX | `QUIET_HIZ` | BOOT / LED | QM Board / Capabilities |
 | :--- | :--- | :--- | :---: | :--- | :--- |
-| `seeed-xiao-esp32c5` | `c5c-seeed-xiao-esp32c5-v0.2.0` | GPIO12 (`D7`) / GPIO11 (`D6`) | OFF | GPIO28 / GPIO27 (active-low) | `c5` / `wifi24+wifi5+compat` |
-| `esp32-c5-devkitc-1` | `c5c-esp32-c5-devkitc-1-v0.2.0` | GPIO4 / GPIO5 | OFF | GPIO28 / WS2812 GPIO27 | `c5` / `wifi24+wifi5+compat` |
-| `waveshare-c5-wifi6-kit` | `c5c-waveshare-c5-wifi6-kit-v0.2.0` | GPIO4 / GPIO5 (avoids GPIO6) | OFF | GPIO28 / WS2812 GPIO27 | `c5` / `wifi24+wifi5+compat` |
-| `cardputer-adv-ext-cap` | `c5c-cardputer-adv-ext-cap-v0.2.0` | GPIO6 / GPIO7 | **Forced ON** | GPIO28 / None | `c5` / `wifi24+wifi5+compat+noled` |
-| `cardputer-adv-ext-cap-scoutcap` *(Overlay)* | `scout-cap-v0.2.0` | GPIO6 / GPIO7 | **Forced ON** | GPIO28 / None | `scout-cap` / `wifi24+wifi5+compat+noled` |
+| `seeed-xiao-esp32c5` | `c5c-seeed-xiao-esp32c5-v0.3.0` | GPIO12 (`D7`) / GPIO11 (`D6`) | OFF | GPIO28 / GPIO27 (active-low) | `c5` / `wifi24+wifi5+compat` |
+| `esp32-c5-devkitc-1` | `c5c-esp32-c5-devkitc-1-v0.3.0` | GPIO4 / GPIO5 | OFF | GPIO28 / WS2812 GPIO27 | `c5` / `wifi24+wifi5+compat` |
+| `waveshare-c5-wifi6-kit` | `c5c-waveshare-c5-wifi6-kit-v0.3.0` | GPIO4 / GPIO5 (avoids GPIO6) | OFF | GPIO28 / WS2812 GPIO27 | `c5` / `wifi24+wifi5+compat` |
+| `cardputer-adv-ext-cap` | `c5c-cardputer-adv-ext-cap-v0.3.0` | GPIO6 / GPIO7 | **Forced ON** | GPIO28 / None | `c5` / `wifi24+wifi5+compat+noled` |
+| `cardputer-adv-ext-cap-scoutcap` *(Overlay)* | `scout-cap-v0.3.0` | GPIO6 / GPIO7 | **Forced ON** | GPIO28 / None | `scout-cap` / `wifi24+wifi5+compat+noled` |
 
 ---
 
@@ -60,9 +60,9 @@ No global `toUpperCase()` is performed on serial input. Idle shared UART1 enforc
 
 ---
 
-## Flashing Prebuilt Binaries (`v0.2.0` Beta)
+## Flashing Prebuilt Binaries (`v0.3.0` Beta)
 
-Download the matching `<Output-Image-Prefix>.merged.bin` (`4 MB` full-flash image, e.g. `c5c-seeed-xiao-esp32c5-v0.2.0.merged.bin` or `scout-cap-v0.2.0.merged.bin` from the table above) from the [Releases](https://github.com/pingequalab/esp32-c5-companion/releases) page, verify its checksum against `SHA256SUMS.txt`, and flash at `0x0`:
+Download the matching `<Output-Image-Prefix>.merged.bin` (`4 MB` full-flash image, e.g. `c5c-seeed-xiao-esp32c5-v0.3.0.merged.bin` or `scout-cap-v0.3.0.merged.bin` from the table above) from the [Releases](https://github.com/pingequalab/esp32-c5-companion/releases) page, verify its checksum against `SHA256SUMS.txt`, and flash at `0x0`:
 
 ```bash
 # esptool >= 5.0 (for esptool.py v4.x, replace write-flash with write_flash)

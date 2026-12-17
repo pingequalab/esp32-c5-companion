@@ -89,8 +89,8 @@ After flashing any target from `build/dist/<target>/` at `115200` baud over nati
 
 | Send (`\n`-terminated) | Expected Response Prefix | Protocol |
 | :--- | :--- | :--- |
-| `PING` | `PONG fw=0.2.0` (or `PONG scoutCapFw=0.2.0` on overlay) | Evil V2 UART |
+| `PING` | `PONG fw=0.3.0` (or `PONG scoutCapFw=0.3.0` on overlay) | Evil V2 UART |
 | `C5+HELLO` | `@OK\tC5P\t1.0\tESP32-C5\t2G,5G` | C5+ (CC0) |
 | `pork_caps` | `pork_caps\|proto=1\|file_get=0\|gps=0\|fw=c5-companion` | M5PORKCHOP `JanusHog` |
-| `#HELLO` | `@A,0,HELLO,ok,*HH` followed by `@H,1,<12-hex-node_id>,0.2.0,...*HH` | Quartermaster v1 |
+| `#HELLO` | `@A,0,HELLO,ok,*HH` followed by `@H,1,<12-hex-node_id>,0.3.0,...*HH` | Quartermaster v1 |
 | `scanall` / `stopscan` | Dual-band scan summary / stop ack | Marauder-Lite |
