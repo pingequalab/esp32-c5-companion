@@ -4,7 +4,7 @@
 #pragma once
 
 #ifndef C5C_FW_VERSION
-#define C5C_FW_VERSION "0.3.0"
+#define C5C_FW_VERSION "0.4.0-rc"
 #endif
 
 #ifndef C5C_NVS_SCHEMA_VER
