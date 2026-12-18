@@ -30,7 +30,7 @@ See **[docs/WIRING.md](docs/WIRING.md)** for full pinouts, Cardputer-ADV 14-pin 
 
 ### Official Reference Hardware
 
-- **PINGEQUA Scout Cap** (Cardputer-ADV / CardputerZero Dual-Band ESP32-C5 + LNA GNSS Expansion Cap) — plug-and-play reference hardware running the same open-source core (`cardputer-adv-ext-cap-scoutcap` board overlay with factory QC & Web Serial support).
+- **PINGEQUA Scout Cap (v1.0)** (Cardputer-ADV / CardputerZero Dual-Band ESP32-C5 + LNA GNSS Expansion Cap) — plug-and-play reference hardware running the same open-source core (`cardputer-adv-ext-cap-scoutcap` board overlay with factory QC & Web Serial support). See the [Scout Cap v1.0 Hardware Architecture, 14-Pin Rules & Firmware Matrix](https://www.pingequa.com/blogs/guides-tutorials/scout-cap-cardputer-adv-hardware-architecture-specs) and [Browser Web Flasher](https://flash.pingequa.com/devices/scout-cap).
 
 ### Community & Off-the-Shelf ESP32-C5 Boards (First-Class Targets)
 
