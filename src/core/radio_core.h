@@ -35,6 +35,10 @@ class RadioCore {
 
   static ChannelBitmap bitmapFromChannelList(const uint8_t* channels, size_t count);
   static ChannelBitmap bitmapForBand(BandMode band, const CountryRule& rule);
+  static ChannelBitmap buildInterleavedBitmap(uint8_t bank_idx,
+                                              BandMode band,
+                                              const CountryRule& rule);
+  static bool isTxAllowedChannel(uint8_t ch, const CountryRule& rule);
   static bool bitmapHas2g(const ChannelBitmap& bm);
   static bool bitmapHas5g(const ChannelBitmap& bm);
   static bool bitmapHasAnyChannel(const ChannelBitmap& bm);
@@ -44,7 +48,8 @@ class RadioCore {
                       uint16_t active_min_ms,
                       uint16_t active_max_ms,
                       uint16_t passive_ms,
-                      bool show_hidden = true);
+                      bool show_hidden = true,
+                      bool force_passive_all = false);
 
   // Non-blocking dual-phase + RF self-heal async sweep state machine.
   // On Sync HALs, completes inline inside startSweepAsync() so callers can immediately consume.
@@ -56,7 +61,8 @@ class RadioCore {
                        uint16_t active_max_ms,
                        uint16_t passive_ms,
                        bool show_hidden = true,
-                       PortId port = kPortUsb);
+                       PortId port = kPortUsb,
+                       bool force_passive_all = false);
   void tickSweep(uint32_t now_ms);
   void abortSweep();
   void abortSweepByOwner(ProtocolId owner);
@@ -99,10 +105,16 @@ class RadioCore {
                            int32_t board_id = 1);
 
   void setPromiscuous(bool enable, uint8_t ch);
+  void setPromiscuousDataEapol(bool enable);
   void setPromiscuousCallback(PromiscuousCallback cb, void* ctx);
   size_t drainPromiscuousFrames(size_t max_frames = kC5cPromiscDrainBurst);
   uint32_t promiscuousDroppedCount() const { return radio_.promiscuousDroppedCount(); }
+  size_t promiscuousQueueUsed() const { return radio_.promiscuousQueueUsed(); }
   bool isPromiscuousActive() const { return promiscuous_active_; }
+
+  // Controlled non-DFS raw 802.11 transmit (immutable DFS 52..144 / passive lockout enforced here)
+  bool transmitRaw80211(uint8_t ch, const uint8_t* frame, size_t len, bool en_sys_seq = true);
+  uint32_t randomU32() { return radio_.randomU32(); }
 
   // Radio-Off idle standby power management (never enters USB-breaking light sleep)
   bool setRadioPower(bool enable);

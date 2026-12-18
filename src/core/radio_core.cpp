@@ -3,6 +3,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "wifi_mgmt_parser.h"
+
 namespace c5c {
 
 namespace {
@@ -427,6 +429,69 @@ ChannelBitmap RadioCore::bitmapForBand(BandMode band, const CountryRule& rule) {
   return bm;
 }
 
+ChannelBitmap RadioCore::buildInterleavedBitmap(uint8_t bank_idx,
+                                                BandMode band,
+                                                const CountryRule& rule) {
+  // K=3 hot/cold interleaved channel schedule:
+  // Hot (every sub-cycle): 2.4G ch 1,6,11 + 5G non-DFS UNII-1 (36-48) & UNII-3 (149-165)
+  static constexpr uint16_t kHot2g =
+      static_cast<uint16_t>((1U << 1) | (1U << 6) | (1U << 11));
+  static constexpr uint32_t kHot5g = kMaskUnii1 | kMaskUnii3;
+
+  // Cold banks (rotated across 3 sub-cycles; TDWR weather radar 120-128 isolated in Bank C):
+  // Bank 0 (A): 2.4G {2,3,4}           + 5G DFS {52,56,60,64,100}
+  // Bank 1 (B): 2.4G {5,7,8}           + 5G DFS {104,108,112,116,132}
+  // Bank 2 (C): 2.4G {9,10,12,13,14}   + 5G DFS {120,124,128,136,140,144}
+  static constexpr uint16_t kCold2g[3] = {
+      static_cast<uint16_t>((1U << 2) | (1U << 3) | (1U << 4)),
+      static_cast<uint16_t>((1U << 5) | (1U << 7) | (1U << 8)),
+      static_cast<uint16_t>((1U << 9) | (1U << 10) | (1U << 12) | (1U << 13) | (1U << 14)),
+  };
+  static constexpr uint32_t kCold5g[3] = {
+      // BIT(5..8)=52..64, BIT(9)=100
+      (1UL << 5) | (1UL << 6) | (1UL << 7) | (1UL << 8) | (1UL << 9),
+      // BIT(10..13)=104..116, BIT(17)=132
+      (1UL << 10) | (1UL << 11) | (1UL << 12) | (1UL << 13) | (1UL << 17),
+      // BIT(14..16)=120..128 (TDWR), BIT(18..20)=136..144
+      (1UL << 14) | (1UL << 15) | (1UL << 16) | (1UL << 18) | (1UL << 19) | (1UL << 20),
+  };
+
+  const uint8_t b = static_cast<uint8_t>(bank_idx % 3U);
+  const uint16_t allowed_2g = country2gMask(rule);
+  const uint32_t allowed_5g = rule.mask_5g & 0x1FFFFFFEU;
+
+  const uint16_t m2 = static_cast<uint16_t>((kHot2g | kCold2g[b]) & allowed_2g);
+  const uint32_t m5 = (kHot5g | kCold5g[b]) & allowed_5g;
+
+  ChannelBitmap bm;
+  if (band == BandMode::Band2G) {
+    bm.ghz_2_channels = m2 ? m2 : 0x0001U;
+    bm.ghz_5_channels = 0x00000001UL;
+  } else if (band == BandMode::Band5G) {
+    bm.ghz_2_channels = 0x0001U;
+    bm.ghz_5_channels = m5 ? m5 : 0x00000001UL;
+  } else {
+    bm.ghz_2_channels = m2 ? m2 : 0x0001U;
+    bm.ghz_5_channels = m5 ? m5 : 0x00000001UL;
+  }
+  return bm;
+}
+
+bool RadioCore::isTxAllowedChannel(uint8_t ch, const CountryRule& rule) {
+  if (ch == 0U || isPassiveOnlyChannel(ch)) {
+    return false;  // Immutable DFS (52..144) & passive-only (12..14, 169..177) lockout
+  }
+  if (isChannel2g(ch)) {
+    const uint16_t allowed_2g = static_cast<uint16_t>(country2gMask(rule) & ~kPassive2gMask);
+    return (allowed_2g & static_cast<uint16_t>(1U << ch)) != 0U;
+  }
+  if (isChannel5g(ch)) {
+    const uint32_t allowed_5g = (rule.mask_5g & 0x1FFFFFFEU) & ~kPassive5gMask;
+    return (allowed_5g & channel5gMaskForChannel(ch)) != 0UL;
+  }
+  return false;
+}
+
 bool RadioCore::bitmapHas2g(const ChannelBitmap& bm) {
   return ((bm.ghz_2_channels & 0x0001U) == 0U) && ((bm.ghz_2_channels & 0x7FFEU) != 0U);
 }
@@ -591,7 +656,8 @@ bool RadioCore::startSweepAsync(ProtocolId owner,
                                 uint16_t active_max_ms,
                                 uint16_t passive_ms,
                                 bool show_hidden,
-                                PortId port) {
+                                PortId port,
+                                bool force_passive_all) {
   if (sweep_state_ != SweepState::Idle) {
     abortSweep();
   }
@@ -601,7 +667,8 @@ bool RadioCore::startSweepAsync(ProtocolId owner,
   }
 
   if (radio_.supportedScanMode() == RadioScanMode::Sync) {
-    sweep_stats_ = runSweep(requested, active_min_ms, active_max_ms, passive_ms, show_hidden);
+    sweep_stats_ = runSweep(
+        requested, active_min_ms, active_max_ms, passive_ms, show_hidden, force_passive_all);
     sweep_owner_ = owner;
     sweep_port_ = port;
     sweep_state_ = SweepState::Completed;
@@ -625,6 +692,18 @@ bool RadioCore::startSweepAsync(ProtocolId owner,
   }
 
   splitActivePassive(requested, country_, sweep_active_bm_, sweep_passive_bm_);
+  if (force_passive_all) {
+    const uint16_t merged_2g = static_cast<uint16_t>(
+        (bitmapHas2g(sweep_active_bm_) ? (sweep_active_bm_.ghz_2_channels & 0x7FFEU) : 0U) |
+        (bitmapHas2g(sweep_passive_bm_) ? (sweep_passive_bm_.ghz_2_channels & 0x7FFEU) : 0U));
+    const uint32_t merged_5g =
+        (bitmapHas5g(sweep_active_bm_) ? (sweep_active_bm_.ghz_5_channels & 0x1FFFFFFEU) : 0UL) |
+        (bitmapHas5g(sweep_passive_bm_) ? (sweep_passive_bm_.ghz_5_channels & 0x1FFFFFFEU) : 0UL);
+    sweep_active_bm_.ghz_2_channels  = 0x0001U;
+    sweep_active_bm_.ghz_5_channels  = 0x00000001UL;
+    sweep_passive_bm_.ghz_2_channels = merged_2g ? merged_2g : 0x0001U;
+    sweep_passive_bm_.ghz_5_channels = merged_5g ? merged_5g : 0x00000001UL;
+  }
   const uint32_t now = sys_.millisNow();
 
   if (bitmapHasAnyChannel(sweep_active_bm_)) {
@@ -724,7 +803,8 @@ SweepStats RadioCore::runSweep(const ChannelBitmap& requested,
                                uint16_t active_min_ms,
                                uint16_t active_max_ms,
                                uint16_t passive_ms,
-                               bool show_hidden) {
+                               bool show_hidden,
+                               bool force_passive_all) {
   abortSweep();
   if (promiscuous_active_) {
     radio_.setPromiscuous(false, 0U);
@@ -741,6 +821,18 @@ SweepStats RadioCore::runSweep(const ChannelBitmap& requested,
   ChannelBitmap active_bm;
   ChannelBitmap passive_bm;
   splitActivePassive(requested, country_, active_bm, passive_bm);
+  if (force_passive_all) {
+    const uint16_t merged_2g = static_cast<uint16_t>(
+        (bitmapHas2g(active_bm) ? (active_bm.ghz_2_channels & 0x7FFEU) : 0U) |
+        (bitmapHas2g(passive_bm) ? (passive_bm.ghz_2_channels & 0x7FFEU) : 0U));
+    const uint32_t merged_5g =
+        (bitmapHas5g(active_bm) ? (active_bm.ghz_5_channels & 0x1FFFFFFEU) : 0UL) |
+        (bitmapHas5g(passive_bm) ? (passive_bm.ghz_5_channels & 0x1FFFFFFEU) : 0UL);
+    active_bm.ghz_2_channels  = 0x0001U;
+    active_bm.ghz_5_channels  = 0x00000001UL;
+    passive_bm.ghz_2_channels = merged_2g ? merged_2g : 0x0001U;
+    passive_bm.ghz_5_channels = merged_5g ? merged_5g : 0x00000001UL;
+  }
 
   const uint32_t t0 = sys_.millisNow();
 
@@ -962,12 +1054,45 @@ void RadioCore::setPromiscuous(bool enable, uint8_t ch) {
   }
 }
 
+void RadioCore::setPromiscuousDataEapol(bool enable) {
+  radio_.setPromiscuousDataEapol(enable);
+}
+
 void RadioCore::setPromiscuousCallback(PromiscuousCallback cb, void* ctx) {
   radio_.setPromiscuousCallback(cb, ctx);
 }
 
 size_t RadioCore::drainPromiscuousFrames(size_t max_frames) {
   return radio_.drainPromiscuousFrames(max_frames);
+}
+
+bool RadioCore::transmitRaw80211(uint8_t ch,
+                                 const uint8_t* frame,
+                                 size_t len,
+                                 bool en_sys_seq) {
+#if C5C_ENABLE_RESEARCH_TX
+  if (!isTxAllowedChannel(ch, country_)) {
+    return false;
+  }
+  if (!validateRawTxFrameHeader(frame, len)) {
+    return false;
+  }
+  if (isSweepInProgress()) {
+    abortSweep();
+  }
+  if (!ensureRadioAwake()) {
+    return false;
+  }
+  // Always enforce en_sys_seq = true per ESP-IDF esp_wifi_80211_tx guidance
+  (void)en_sys_seq;
+  return radio_.transmitRaw80211(ch, frame, len, true);
+#else
+  (void)ch;
+  (void)frame;
+  (void)len;
+  (void)en_sys_seq;
+  return false;
+#endif
 }
 
 }  // namespace c5c

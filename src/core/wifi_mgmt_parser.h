@@ -113,4 +113,91 @@ inline bool parseMgmtBeaconOrProbe(const uint8_t* payload,
   return true;
 }
 
+// O(1) bounds-checked IEEE 802.11 Data EAPOL (EtherType 0x888E) detector.
+// Dynamically skips 24B base header, optional 6B Address4 (ToDS&FromDS), optional 2B QoS,
+// and optional 4B HT-Control (Order bit on QoS Data), then matches LLC/SNAP 0x888E.
+// Rejects encrypted data frames (Protected bit set) and Null/CF-Poll Data subtypes.
+inline bool isEapolDataFrame(const uint8_t* payload,
+                             size_t payload_len,
+                             size_t* out_eapol_offset = nullptr) {
+  if (!payload || payload_len < 36U) {
+    return false;
+  }
+  const uint8_t fc0 = payload[0];
+  const uint8_t fc1 = payload[1];
+
+  // Protocol Version == 0, Type == 2 (Data: bits[3:2] == 0b10 -> 0x08)
+  if ((fc0 & 0x0FU) != 0x08U) {
+    return false;
+  }
+  // Reject Protected (encrypted) frames; EAPOL handshakes are sent unencrypted
+  if ((fc1 & 0x40U) != 0x00U) {
+    return false;
+  }
+  // Reject Null-data subtypes (bit6 = 0x40 set on subtypes 4..7 and 12..15)
+  const uint8_t sub = static_cast<uint8_t>((fc0 >> 4U) & 0x0FU);
+  if ((sub & 0x04U) != 0x00U) {
+    return false;
+  }
+
+  size_t hdr_len = 24U;
+  // 4-Address WDS frame when ToDS (bit0) and FromDS (bit1) are both set
+  if ((fc1 & 0x03U) == 0x03U) {
+    hdr_len += 6U;
+  }
+  // QoS Data (bit3 of subtype == 1 -> subtypes 8..11)
+  const bool is_qos = (sub & 0x08U) != 0x00U;
+  if (is_qos) {
+    hdr_len += 2U;
+    // HT-Control field present when Order bit (fc1 bit7) is set on QoS Data
+    if ((fc1 & 0x80U) != 0x00U) {
+      hdr_len += 4U;
+    }
+  }
+
+  // Require 8B LLC/SNAP + at least 4B 802.1X EAPOL header
+  if (payload_len < hdr_len + 12U) {
+    return false;
+  }
+
+  const uint8_t* llc = payload + hdr_len;
+  // Standard LLC/SNAP header for 802.1X EAPOL: AA AA 03 00 00 00 88 8E
+  if (llc[0] != 0xAAU || llc[1] != 0xAAU || llc[2] != 0x03U ||
+      llc[3] != 0x00U || llc[4] != 0x00U || llc[5] != 0x00U ||
+      llc[6] != 0x88U || llc[7] != 0x8EU) {
+    return false;
+  }
+
+  if (out_eapol_offset) {
+    *out_eapol_offset = hdr_len + 8U;
+  }
+  return true;
+}
+
+// Validate raw 802.11 frame header before esp_wifi_80211_tx():
+// Must be 24..242 bytes, Protocol Version 0, Protected == 0,
+// and either a Management frame (Type 0) or non-QoS Data frame (Type 2, bit7 == 0).
+inline bool validateRawTxFrameHeader(const uint8_t* frame, size_t len) {
+  if (!frame || len < 24U || len > 242U) {
+    return false;
+  }
+  const uint8_t fc0 = frame[0];
+  const uint8_t fc1 = frame[1];
+  if ((fc0 & 0x03U) != 0x00U) {
+    return false;  // Protocol version must be 0
+  }
+  if ((fc1 & 0x40U) != 0x00U) {
+    return false;  // Encrypted frames are rejected by esp_wifi_80211_tx()
+  }
+  const uint8_t frame_type = static_cast<uint8_t>((fc0 >> 2U) & 0x03U);
+  if (frame_type == 0x00U) {
+    return true;  // Management frame (Beacon / Probe / Deauth / Disassoc / Auth / Action)
+  }
+  if (frame_type == 0x02U) {
+    const uint8_t sub = static_cast<uint8_t>((fc0 >> 4U) & 0x0FU);
+    return (sub & 0x08U) == 0x00U;  // Non-QoS Data only
+  }
+  return false;
+}
+
 }  // namespace c5c

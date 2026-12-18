@@ -10,7 +10,7 @@
 - **Transport Ports**: `UART1` (`115200 8N1`), native `USB-CDC` (any baud), and optional generalized `PortId` auxiliary buses (`2..3`). Responses MUST route back exclusively to the originating port (source-port isolation).
 - **Line termination**: `\n` (trailing `\r` ignored).
 - **Maximum line length**: `240` bytes including `\n`.
-- **Printable ASCII only (Idle Gate)**: Bytes outside `0x20..0x7E` (other than `\r`/`\n`) or UART hardware framing errors invalidate and discard the current line.
+- **Printable ASCII only (Idle Gate)**: Bytes outside `0x20..0x7E` (other than `\t`/`\r`/`\n`) or UART hardware framing errors invalidate and discard the current line.
 - **Case sensitivity**: All commands are strictly case-sensitive. Implementations **MUST NOT** normalize lines with `toUpperCase()` before protocol dispatch.
 - **Quiet Hi-Z (`QUIET_HIZ`)**: On shared-bus 14-pin expansion hardware, UART TX MUST boot in high-impedance input state (`INPUT`), MUST remain silent on non-matching traffic or framing errors, MUST stay silent if `C5+QUIET` arrives while UART TX is already detached, and MUST return to Hi-Z on `C5+QUIET` or after idle timeout (`30 s`).
 
@@ -63,3 +63,73 @@ All coexisting protocols evaluate lines strictly case-sensitively with **0 lexic
 ### 4.1 Session-Level Raw Binary Bypass (`RawStream` & Baud Negotiation Extension)
 
 Companion implementations supporting plugin protocols (e.g., future binary framing adapters) MAY allow a port to transition from the 4-layer ASCII line gate to session-level raw binary streaming and/or a higher UART baud rate (`ITransportHal::setPortBaudRate()`) **only after** an explicit case-sensitive ASCII handshake command matches and its ASCII acknowledgment is flushed at `115200`. While idle (before handshake), shared UART ports MUST enforce the 4-layer ASCII `QUIET_HIZ` gate at `115200 8N1`. Leaving the session, issuing `QUIET`, switching protocols, or hitting the `30 s` UART idle timeout MUST clear raw-stream ownership, restore `115200` baud, and re-enforce the ASCII `QUIET_HIZ` gate.
+
+---
+
+## 5. C5+ v2.0 Binary Protocol Extension (COBS + CRC-16/CCITT @ 921600)
+
+C5+ v2.0 is a 100% backward-compatible extension negotiated from `115200 8N1` ASCII without breaking bare `C5+HELLO` (v1.0) or any coexisting protocol.
+
+### 5.1 Two-Phase Commit (2PC) Negotiation & Baud Upgrade
+
+1. **S0 (`BOOT_QUIET_HIZ`)**: `115200 8N1`, `UART1 TX = INPUT (Hi-Z)`.
+2. **S1 (`HELLO_NEGOTIATE`)**:
+   - Host sends tab-delimited: `C5+HELLO\tv=2.0[\thost=...\tmax_baud=921600\t...]\n`
+   - Companion replies: `C5+HELLO_ACK\tv=2.0\tfw=<VER>\tcaps=SCAN_2G,SCAN_5G,DFS_PAS,BIN_COBS,SNIFF_EAPOL,SPEC_HIST[,TX_NON_DFS]\treg=<CC>\n`
+   - Bare `C5+HELLO\n` continues to reply `@OK\tC5P\t1.0\tESP32-C5\t2G,5G\n` without activating a session.
+3. **S2 (`BAUD_2PC_SWITCH`)**:
+   - Host sends: `C5+BAUD\t<rate>\t<hex16_token>\n` (`rate` in `{115200, 230400, 460800, 921600}`; `0` also allowed on USB-CDC).
+   - Companion replies at `115200`: `C5+BAUD_ACK\t<rate>\t0x<XXXX>\n`, flushes hardware TX shift register (`uart_wait_tx_done`) + `2 ms` guard silence, switches baud divider, and enters `RawStream` (`BAUD_VERIFY`).
+4. **S3 (`BAUD_VERIFY`)**:
+   - Host switches baud and sends COBS `MSG_PING (0x01)` carrying `token_le(2B)`.
+   - Companion replies COBS `MSG_PONG (0x02)` with matching `token_le(2B)` and transitions to `ACTIVE`.
+   - If verification times out (`250 ms`), companion exits `RawStream`, restores `115200`, and returns to ASCII `Negotiated` state for step-down retry (`460800` → `115200`).
+5. **S4 (`ACTIVE` & Circuit Breaker)**:
+   - Bidirectional `500 ms` `MSG_HEARTBEAT (0x03)`.
+   - **Dead-Man Switch**: `1500 ms` without a valid COBS+CRC16 frame or `>= 8` consecutive `UART_FRM_ERR` framing errors immediately disarms TX, stops scanning/sniffing, exits `RawStream`, restores `115200`, and detaches UART1 TX back to `QUIET_HIZ`.
+
+### 5.2 COBS + CRC-16/CCITT Wire Format
+
+Inner frame before COBS encoding (6..252 bytes):
+
+```text
+MsgType(1B) | Flags(1B) | Seq(1B) | PayloadLen(1B, 0..246) | Payload(0..246B) | CRC16_LE(2B)
+```
+
+- **CRC-16/CCITT-FALSE**: `poly=0x1021`, `init=0xFFFF`, `refin=false`, `refout=false`, `xorout=0x0000`, computed over `MsgType..Payload` and appended little-endian.
+- **COBS + `0x00` delimiter**: Total wire length is strictly `<= 254 B` (aligns with the 32x256 B lock-free SPSC ring). Any framing error resynchronizes in O(1) at the next `0x00`.
+
+### 5.3 Message Types & 4-Level QoS Backpressure
+
+SPSC ring occupancy `used` (`0..32`) enforces 4-level QoS backpressure:
+- **P0** (Control responses; `MSG_SNIFF_EAPOL 0x31` dropped only if `used >= 31`)
+- **P1** (`MSG_AP_NEW 0x10`, `MSG_SPEC_HIST 0x22`: deferred when `used >= 26`)
+- **P2** (`MSG_STA_PROBE 0x12`: dropped when `used >= 18`)
+- **P3** (Repeated beacons: 256-slot 3s TTL dedupe + bypassed when `used >= 10`)
+
+| MsgType | Name | Direction | QoS | Payload (Little-Endian) |
+| :---: | :--- | :---: | :---: | :--- |
+| `0x01` | `MSG_PING` | Both | P0 | `token_le(2B)` |
+| `0x02` | `MSG_PONG` | Both | P0 | `token_le(2B)` |
+| `0x03` | `MSG_HEARTBEAT` | Both | P0 | `uptime_ms(4B) \| state_flags(1B) \| cur_ch(1B) \| spsc_used(1B) \| tx_armed_ms(2B) \| drop_p0..p3(4x2B) \| free_heap_kb(2B)` (19B) |
+| `0x04` | `MSG_ACK` | C5→Host | P0 | `ref_type(1B) \| ref_seq(1B) \| status(1B)` |
+| `0x05` | `MSG_ERR` | C5→Host | P0 | `ref_type(1B) \| ref_seq(1B) \| err_code(1B)` (`0x41 BUSY`, `0x42 INVALID_ARG`, `0x43 DFS_LOCKOUT`, `0x44 NOT_ARMED`, `0x45 RATE_LIMIT`, `0x46 UNSUPPORTED`) |
+| `0x06` | `MSG_CMD_SCAN_CFG` | Host→C5 | P0 | `mode(1B: 0=STOP, 1=FULL_K1, 2=FAST_K3, 3=PASSIVE, 4=SNIFF_CH) \| band_mask(1B) \| fixed_ch(1B) \| flags(1B)` |
+| `0x07` | `MSG_CMD_STOP` | Host→C5 | P0 | *(empty)* |
+| `0x08` | `MSG_CMD_QUIET` | Host→C5 | P0 | *(empty)* |
+| `0x09` | `MSG_CMD_SET_COUNTRY` | Host→C5 | P0 | `cc(2B ASCII)` |
+| `0x10` | `MSG_AP_NEW` | C5→Host | P1/P3 | `bssid(6B) \| ch(1B) \| rssi(1B) \| auth(1B) \| pair(1B) \| grp(1B) \| flags(2B) \| age_ms(2B) \| ssid_len(1B) \| ssid(0..32B)` |
+| `0x12` | `MSG_STA_PROBE` | C5→Host | P2 | `sta_mac(6B) \| ch(1B) \| rssi(1B) \| age_ms(2B) \| ssid_len(1B) \| ssid(0..32B)` |
+| `0x22` | `MSG_SPEC_HIST` | C5→Host | P1 | `Header(6B: sweep_seq, cur_ch, dwell_ms, spsc_used, noise_calib) \| Bins_2G[13x3B] \| Bins_5G[25x3B]` (120B fixed) |
+| `0x31` | `MSG_SNIFF_EAPOL` | C5→Host | P0 | `ch(1B) \| rssi(1B) \| kind(1B) \| orig_len(2B) \| frag_off(2B) \| raw(0..239B)` (`Flags` bit0=`MORE_FRAGS`, bit1=`FRAG_CONT`) |
+| `0xE0` | `MSG_TX_ARM_REQ` | Host→C5 | P0 | *(empty; requires `C5C_ENABLE_RESEARCH_TX=1`)* |
+| `0xE1` | `MSG_TX_ARM_CHALLENGE` | C5→Host | P0 | `nonce(4B) \| max_lease_ms(2B=3000) \| max_fps(1B=20)` |
+| `0xE2` | `MSG_TX_ARM_CONFIRM` | Host→C5 | P0 | `nonce(4B) \| tag(4B)` (`FNV1a-32("C5P-TX-ARM-V2" \|\| nonce_le)`) |
+| `0xE3` | `MSG_TX_RAW_FRAME` | Host→C5 | P0 | `ch(1B) \| flags(1B) \| frame_len(2B) \| raw_80211(24..242B)` (immutable DFS 52..144 / passive lockout -> `0x43`) |
+
+### 5.4 K=3 Hot/Cold Interleaved Channel Schedule
+
+In `FAST_K3` mode, 12 hot channels (`2.4G: 1,6,11` + `5G non-DFS: 36..48, 149..165`) are scanned every sub-cycle (active `18/35 ms`), interleaved with 1 of 3 cold banks per sub-cycle (DFS passive dwell locked at `106 ms`):
+- **Bank A**: `2.4G {2,3,4}` + `5G DFS {52,56,60,64,100}`
+- **Bank B**: `2.4G {5,7,8}` + `5G DFS {104,108,112,116,132}`
+- **Bank C**: `2.4G {9,10,12,13,14}` + `5G DFS {120,124,128,136,140,144}` (TDWR weather radar isolated in Bank C)

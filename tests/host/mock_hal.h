@@ -22,6 +22,12 @@ struct RecordedEspNow {
   EvilStructMessage msg;
 };
 
+struct RecordedRawTx {
+  uint8_t              channel;
+  bool                 en_sys_seq;
+  std::vector<uint8_t> frame;
+};
+
 class MockHal : public IRadioHal, public ITransportHal, public ISystemHal {
  public:
   MockHal()
@@ -57,7 +63,11 @@ class MockHal : public IRadioHal, public ITransportHal, public ISystemHal {
   uint16_t led_ident_seconds_;
   uint32_t override_seen_ms_ = 0;
   bool     promiscuous_enabled_;
+  bool     promiscuous_data_eapol_ = false;
   uint8_t  promiscuous_ch_;
+  int      promisc_queue_used_override_ = -1;
+  uint32_t next_random_u32_ = 0x55AA1234UL;
+  bool     raw_tx_ok_ = true;
   DefaultPromiscuousRing promisc_ring_;
   PromiscuousCallback    promisc_cb_ = nullptr;
   void*                  promisc_cb_ctx_ = nullptr;
@@ -108,6 +118,7 @@ class MockHal : public IRadioHal, public ITransportHal, public ISystemHal {
   std::vector<RawApObservation> canned_aps_;
   std::vector<RecordedScan>     recorded_scans_;
   std::vector<RecordedEspNow>   recorded_espnow_;
+  std::vector<RecordedRawTx>    recorded_raw_tx_;
   std::vector<std::string>      usb_lines_;
   std::vector<std::string>      uart_lines_;
   std::vector<std::string>      port_lines_[kC5cMaxPorts];
@@ -124,6 +135,7 @@ class MockHal : public IRadioHal, public ITransportHal, public ISystemHal {
     }
     recorded_scans_.clear();
     recorded_espnow_.clear();
+    recorded_raw_tx_.clear();
   }
 
   static RawApObservation makeAp(const uint8_t bssid[6],
@@ -250,7 +262,14 @@ class MockHal : public IRadioHal, public ITransportHal, public ISystemHal {
   void setPromiscuous(bool enable, uint8_t channel) override {
     promiscuous_enabled_ = enable;
     promiscuous_ch_ = channel;
+    if (!enable) {
+      promiscuous_data_eapol_ = false;
+    }
     (void)promisc_ring_.drainDiscard();
+  }
+
+  void setPromiscuousDataEapol(bool enable) override {
+    promiscuous_data_eapol_ = enable;
   }
 
   void setPromiscuousCallback(PromiscuousCallback cb, void* ctx) override {
@@ -295,6 +314,28 @@ class MockHal : public IRadioHal, public ITransportHal, public ISystemHal {
   }
 
   uint32_t promiscuousDroppedCount() const override { return promisc_ring_.droppedCount(); }
+
+  size_t promiscuousQueueUsed() const override {
+    if (promisc_queue_used_override_ >= 0) {
+      return static_cast<size_t>(promisc_queue_used_override_);
+    }
+    return promisc_ring_.size();
+  }
+
+  bool transmitRaw80211(uint8_t channel,
+                        const uint8_t* frame,
+                        size_t len,
+                        bool en_sys_seq) override {
+    if (!raw_tx_ok_ || !frame || len == 0U) return false;
+    RecordedRawTx rec;
+    rec.channel = channel;
+    rec.en_sys_seq = en_sys_seq;
+    rec.frame.assign(frame, frame + len);
+    recorded_raw_tx_.push_back(std::move(rec));
+    return true;
+  }
+
+  uint32_t randomU32() override { return next_random_u32_++; }
 
   bool setRadioEnabled(bool enable) override {
     if (enable) {

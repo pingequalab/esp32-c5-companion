@@ -93,6 +93,13 @@ void CompanionEngine::restoreUartDefaultBaudIfNeeded() {
 
 void CompanionEngine::notifyPortHardwareError(PortId port) {
   if (port >= kC5cMaxPorts) return;
+  if (raw_stream_owner_[port] != nullptr) {
+    IProtocolAdapter* owner = raw_stream_owner_[port];
+    DispatchEffect effect;
+    owner->onPortHardwareError(port, effect);
+    applyDispatchEffect(port, owner, effect, true);
+    return;
+  }
   port_acc_[port].markHardwareError();
 }
 
@@ -110,7 +117,6 @@ void CompanionEngine::exitActiveSession() {
   if (!active_session_) return;
   IProtocolAdapter* prev = active_session_;
   const ProtocolId prev_id = prev->descriptor().id;
-  const PortId prev_port = active_session_port_;
   active_session_ = nullptr;
   active_session_port_ = kPortUsb;
   clearRawStreamOwner(prev);
@@ -118,7 +124,7 @@ void CompanionEngine::exitActiveSession() {
   prev->onSessionExit();
   arbiter_.release(prev_id);
   session_pool_.clear();
-  if (prev_port == kPortUart1) {
+  if (raw_stream_owner_[kPortUart1] == nullptr) {
     restoreUartDefaultBaudIfNeeded();
   }
 }
@@ -342,13 +348,19 @@ void CompanionEngine::dispatchLine(PortId port, const char* line, size_t len) {
     }
   }
 
-  // Stop any competing foreground session on cross-protocol switch
-  if (active_session_ && active_session_ != matched) {
+  // Stop any competing foreground session on cross-protocol switch, or when an ASCII command on
+  // another port takes over a session that currently owns a RawStream on its original port.
+  const bool raw_port_handover =
+      (active_session_ == matched) && (active_session_port_ != port) &&
+      (active_session_port_ < kC5cMaxPorts) &&
+      (raw_stream_owner_[active_session_port_] == matched);
+  if (active_session_ && (active_session_ != matched || raw_port_handover)) {
     exitActiveSession();
   }
 
   const ProtocolDescriptor& desc = matched->descriptor();
   const bool is_session_proto = (desc.capabilities & kProtoCapSession) != 0U;
+  const bool was_already_active_session = (active_session_ == matched) && matched->isSessionActive();
   if (is_session_proto) {
     if (active_session_ != matched) {
       session_pool_.clear();
@@ -368,10 +380,22 @@ void CompanionEngine::dispatchLine(PortId port, const char* line, size_t len) {
   ctx.len = len;
   ctx.now_ms = now;
   ctx.port_tx_attached = port_was_attached;
-  ctx.is_active_session = (active_session_ == matched) && matched->isSessionActive();
+  ctx.is_active_session = was_already_active_session;
 
   DispatchEffect effect;
   matched->handleLine(ctx, effect);
+
+  // If a session-capable adapter handled a stateless one-shot command (e.g. C5+ v1.0 C5+HELLO /
+  // C5+SCAN) without activating a session, detach its scratch pool pointer via onSessionExit()
+  // without aborting its OneShotScan sweep or arbiter lease.
+  if (is_session_proto && !was_already_active_session &&
+      active_session_ == matched && !matched->isSessionActive()) {
+    matched->onSessionExit();
+    active_session_ = nullptr;
+    active_session_port_ = kPortUsb;
+    session_pool_.clear();
+  }
+
   applyDispatchEffect(port, matched, effect);
 }
 
@@ -429,7 +453,20 @@ void CompanionEngine::tick() {
     if (!ProtocolRegistry::isEnabled(desc, disabled_mask) && adapter != active_session_) {
       continue;
     }
-    adapter->onTick(now);
+    DispatchEffect effect;
+    adapter->onTickEffect(now, effect);
+    if (effect.request_quiet || effect.request_bg_resume ||
+        effect.enter_raw_stream || effect.exit_raw_stream ||
+        effect.request_baud_rate > 0U) {
+      PortId eff_port = active_session_port_;
+      for (size_t p = 0; p < kC5cMaxPorts; ++p) {
+        if (raw_stream_owner_[p] == adapter) {
+          eff_port = static_cast<PortId>(p);
+          break;
+        }
+      }
+      applyDispatchEffect(eff_port, adapter, effect, true);
+    }
   }
 
   if (active_session_ && !active_session_->isSessionActive()) {

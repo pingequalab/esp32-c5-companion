@@ -30,7 +30,7 @@ ProtocolBundle::ProtocolBundle(RadioCore& radio,
 #endif
 #endif
 #if C5C_ENABLE_PROTO_C5P
-      c5p_(radio, transport, arbiter)
+      c5p_(radio, transport, arbiter, &sys)
 #if C5C_ENABLE_PROTO_MARAUDER
       ,
 #endif

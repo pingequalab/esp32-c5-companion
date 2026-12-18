@@ -3,6 +3,7 @@
 #include "esp32c5_hal.h"
 
 #include "../core/settings_store.h"
+#include "../core/wifi_mgmt_parser.h"
 
 #include <WiFi.h>
 #include <atomic>
@@ -10,6 +11,7 @@
 #include <esp_mac.h>
 #include <esp_now.h>
 #include <esp_phy_init.h>
+#include <esp_random.h>
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <esp_wifi.h>
@@ -132,6 +134,7 @@ Esp32C5Hal::Esp32C5Hal()
       promisc_cb_(nullptr),
       promisc_cb_ctx_(nullptr),
       promisc_active_(false),
+      promisc_include_eapol_(false),
       promisc_channel_(1U),
       uart_tx_attached_(false),
       uart1_baud_(kC5cUartDefaultBaud),
@@ -480,7 +483,7 @@ bool Esp32C5Hal::espNowSendAp(const uint8_t peer_mac[6],
 }
 
 void Esp32C5Hal::onPromiscuousRx(void* buf, wifi_promiscuous_pkt_type_t type) {
-  if (!buf || type != WIFI_PKT_MGMT) return;
+  if (!buf || (type != WIFI_PKT_MGMT && type != WIFI_PKT_DATA)) return;
   Esp32C5Hal* self = g_promisc_hal.load(std::memory_order_acquire);
   if (!self || !self->promisc_active_.load(std::memory_order_acquire)) return;
 
@@ -500,7 +503,14 @@ void Esp32C5Hal::onPromiscuousRx(void* buf, wifi_promiscuous_pkt_type_t type) {
   if (raw_len < 24U) return;
 
   const uint8_t fc0 = pkt->payload[0];
-  if ((fc0 & 0x0FU) != 0x00U) return;  // Protocol Version 0 + Management Type 0 only
+  if (type == WIFI_PKT_MGMT) {
+    if ((fc0 & 0x0FU) != 0x00U) return;  // Protocol Version 0 + Management Type 0 only
+  } else {
+    // WIFI_PKT_DATA: strictly filter for unencrypted 802.1X EAPOL (EtherType 0x888E)
+    // so bulk TCP/UDP traffic never floods the 32-slot SPSC ring.
+    if (!self->promisc_include_eapol_.load(std::memory_order_acquire)) return;
+    if (!isEapolDataFrame(pkt->payload, raw_len)) return;
+  }
 
   const uint8_t rx_ch = static_cast<uint8_t>(pkt->rx_ctrl.channel);
   const uint8_t ch =
@@ -512,6 +522,7 @@ void Esp32C5Hal::onPromiscuousRx(void* buf, wifi_promiscuous_pkt_type_t type) {
 
 void Esp32C5Hal::disablePromiscuousInternal() {
   promisc_active_.store(false, std::memory_order_release);
+  promisc_include_eapol_.store(false, std::memory_order_release);
   if (radio_enabled_) {
     (void)esp_wifi_set_promiscuous(false);
   }
@@ -548,6 +559,10 @@ size_t Esp32C5Hal::drainPromiscuousFrames(size_t max_frames) {
   return drained;
 }
 
+void Esp32C5Hal::setPromiscuousDataEapol(bool enable) {
+  promisc_include_eapol_.store(enable, std::memory_order_release);
+}
+
 void Esp32C5Hal::setPromiscuous(bool enable, uint8_t channel) {
   if (!enable) {
     disablePromiscuousInternal();
@@ -565,6 +580,9 @@ void Esp32C5Hal::setPromiscuous(bool enable, uint8_t channel) {
 
   wifi_promiscuous_filter_t filter;
   filter.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT;
+  if (promisc_include_eapol_.load(std::memory_order_acquire)) {
+    filter.filter_mask |= WIFI_PROMIS_FILTER_MASK_DATA;
+  }
   (void)esp_wifi_set_promiscuous_filter(&filter);
   (void)esp_wifi_set_promiscuous_rx_cb(&Esp32C5Hal::onPromiscuousRx);
 
@@ -588,6 +606,52 @@ void Esp32C5Hal::setPromiscuous(bool enable, uint8_t channel) {
 
   (void)promisc_ring_.drainDiscard();
   promisc_active_.store(true, std::memory_order_release);
+}
+
+bool Esp32C5Hal::transmitRaw80211(uint8_t channel,
+                                  const uint8_t* frame,
+                                  size_t len,
+                                  bool en_sys_seq) {
+#if C5C_ENABLE_RESEARCH_TX
+  if (!frame || (!isChannel2g(channel) && !isChannel5g(channel)) ||
+      isPassiveOnlyChannel(channel) || !validateRawTxFrameHeader(frame, len)) {
+    return false;
+  }
+  abortScanAsync();
+  if (!radio_enabled_ && !setRadioEnabled(true)) {
+    return false;
+  }
+  const bool was_promisc = promisc_active_.load(std::memory_order_acquire);
+  const uint8_t prev_promisc_ch = promisc_channel_.load(std::memory_order_relaxed);
+  esp_err_t ch_err = esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
+  if (ch_err != ESP_OK) {
+    (void)esp_wifi_set_band(isChannel5g(channel) ? WIFI_BAND_5G : WIFI_BAND_2G);
+    ch_err = esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
+  }
+  (void)en_sys_seq;
+  bool tx_ok = false;
+  if (ch_err == ESP_OK) {
+    tx_ok = esp_wifi_80211_tx(WIFI_IF_STA, frame, static_cast<int>(len), true) == ESP_OK;
+  }
+  if (was_promisc && prev_promisc_ch > 0U && prev_promisc_ch != channel) {
+    esp_err_t rest_err = esp_wifi_set_channel(prev_promisc_ch, WIFI_SECOND_CHAN_NONE);
+    if (rest_err != ESP_OK) {
+      (void)esp_wifi_set_band(isChannel5g(prev_promisc_ch) ? WIFI_BAND_5G : WIFI_BAND_2G);
+      (void)esp_wifi_set_channel(prev_promisc_ch, WIFI_SECOND_CHAN_NONE);
+    }
+  }
+  return tx_ok;
+#else
+  (void)channel;
+  (void)frame;
+  (void)len;
+  (void)en_sys_seq;
+  return false;
+#endif
+}
+
+uint32_t Esp32C5Hal::randomU32() {
+  return esp_random();
 }
 
 bool Esp32C5Hal::setRadioEnabled(bool enable) {
@@ -748,8 +812,10 @@ bool Esp32C5Hal::setPortBaudRate(PortId port, uint32_t baud_rate) {
     return true;
   }
   if (uart_tx_attached_) {
-    // Wait for pending ASCII ACK bytes to finish shifting out before switching UART clock divider.
+    // Wait for pending ASCII ACK bytes to finish shifting out + 2 ms guard silence before
+    // switching UART clock divider (prevents tail-bit framing glitches).
     uart1_.flush(true);
+    delay(2);
   }
   // Verified against arduino-esp32 3.3.12 HardwareSerial.cpp:497-499 & esp32-hal-uart.c:1799-1855:
   // updateBaudRate() updates only the baud divider & clock source without re-attaching GPIO TX pin,

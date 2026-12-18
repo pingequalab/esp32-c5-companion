@@ -69,10 +69,21 @@ class IProtocolAdapter {
   virtual void handleLine(const LineContext& ctx, DispatchEffect& effect) = 0;
   virtual void onTick(uint32_t now_ms) { (void)now_ms; }
 
+  // Extended tick hook allowing stateful/raw-stream adapters to request engine-level
+  // transitions (e.g. exit_raw_stream, request_baud_rate fallback, or request_quiet).
+  virtual void onTickEffect(uint32_t now_ms, DispatchEffect& effect) {
+    onTick(now_ms);
+    (void)effect;
+  }
+
   // Reserved extension hooks (zero overhead when unused)
   virtual void onRawByte(PortId port, uint8_t byte, DispatchEffect& effect) {
     (void)port;
     (void)byte;
+    (void)effect;
+  }
+  virtual void onPortHardwareError(PortId port, DispatchEffect& effect) {
+    (void)port;
     (void)effect;
   }
   virtual void onPromiscuousFrame(const PromiscuousFrame& frame) { (void)frame; }

@@ -54,7 +54,7 @@ bool LineAccumulator::feedByte(uint8_t byte,
     return false;
   }
 
-  if (byte >= 0x20U && byte <= 0x7EU) {
+  if (byte == '\t' || (byte >= 0x20U && byte <= 0x7EU)) {
     if (!discard_) {
       // Max 239 payload bytes + '\n' = 240 bytes total (Quartermaster PROTOCOL.md limit)
       if (len_ < (kC5cMaxLineBytes - 1U)) {

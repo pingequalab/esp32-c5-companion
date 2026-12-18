@@ -72,6 +72,29 @@ class IRadioHal {
   // Cumulative frames dropped by the lock-free SPSC ring when full.
   virtual uint32_t promiscuousDroppedCount() const { return 0U; }
 
+  // Current occupancy of the lock-free promiscuous SPSC ring (0..32) for QoS backpressure.
+  virtual size_t promiscuousQueueUsed() const { return 0U; }
+
+  // Optional toggle for capturing unencrypted 802.11 Data EAPOL (EtherType 0x888E) alongside MGMT.
+  // Default no-op preserves compatibility with management-only mocks/HALs.
+  virtual void setPromiscuousDataEapol(bool enable) { (void)enable; }
+
+  // Controlled raw IEEE 802.11 frame transmit on a verified non-DFS channel (esp_wifi_80211_tx).
+  // HAL implementation MUST enforce non-DFS safety lock & en_sys_seq=true.
+  virtual bool transmitRaw80211(uint8_t channel,
+                                const uint8_t* frame,
+                                size_t len,
+                                bool en_sys_seq) {
+    (void)channel;
+    (void)frame;
+    (void)len;
+    (void)en_sys_seq;
+    return false;
+  }
+
+  // Hardware RNG 32-bit value (used for C5+ v2.0 challenge-response TX arming nonce).
+  virtual uint32_t randomU32() { return 0xA5A55A5AUL; }
+
   // Non-blocking async scan primitives (supportedScanMode() == RadioScanMode::Async).
   // Default no-ops preserve compatibility with Sync-only host mocks.
   virtual RadioScanMode supportedScanMode() const { return RadioScanMode::Sync; }

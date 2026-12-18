@@ -66,6 +66,22 @@ MATRIX_SRCS=(
   "${REPO_ROOT}/tests/host/test_arch_matrix.cpp"
 )
 
+C5PV2_SRCS=(
+  "${REPO_ROOT}/src/core/radio_core.cpp"
+  "${REPO_ROOT}/src/core/serial_gate.cpp"
+  "${REPO_ROOT}/src/core/protocol_registry.cpp"
+  "${REPO_ROOT}/src/core/radio_arbiter.cpp"
+  "${REPO_ROOT}/src/core/settings_store.cpp"
+  "${REPO_ROOT}/src/protocols/proto_evil.cpp"
+  "${REPO_ROOT}/src/protocols/proto_qm.cpp"
+  "${REPO_ROOT}/src/protocols/proto_porkchop.cpp"
+  "${REPO_ROOT}/src/protocols/proto_c5p.cpp"
+  "${REPO_ROOT}/src/protocols/proto_marauder.cpp"
+  "${REPO_ROOT}/src/protocols/protocol_bundle.cpp"
+  "${REPO_ROOT}/src/core/companion_engine.cpp"
+  "${REPO_ROOT}/tests/host/test_c5p_v2.cpp"
+)
+
 # Resolve all target macros dynamically from boards/*.json
 TARGET_NAMES=()
 TARGET_MACROS=()
@@ -167,7 +183,7 @@ run_prune_case "porkchop_marauder" 0 0 1 0 1
 run_prune_case "none"              0 0 0 0 0
 
 echo ""
-echo "==> [7/7] Host C++17 OC5-ARCH-04 architecture matrix (lexical zero-collision, Pool, Settings, 6th plugin, RawStream, PortId)"
+echo "==> [7/8] Host C++17 OC5-ARCH-04 architecture matrix (lexical zero-collision, Pool, Settings, 6th plugin, RawStream, PortId)"
 clang++ -std=c++17 -Wall -Wextra -Werror -O2 \
   -I"${REPO_ROOT}/src/core" \
   -I"${REPO_ROOT}/src/protocols" \
@@ -175,3 +191,25 @@ clang++ -std=c++17 -Wall -Wextra -Werror -O2 \
   "${MATRIX_SRCS[@]}" \
   -o "${OUT_DIR}/test_arch_matrix"
 "${OUT_DIR}/test_arch_matrix"
+
+echo ""
+echo "==> [8/8] Host C++17 C5C-V2-CORE test suite (RESEARCH_TX=1 default & RESEARCH_TX=0 stripped)"
+echo "  - build=research_tx_on (-DC5C_ENABLE_RESEARCH_TX=1)"
+clang++ -std=c++17 -Wall -Wextra -Werror -O2 \
+  -I"${REPO_ROOT}/src/core" \
+  -I"${REPO_ROOT}/src/protocols" \
+  -DC5C_TARGET_CARDPUTER_ADV_EXT_CAP=1 \
+  -DC5C_ENABLE_RESEARCH_TX=1 \
+  "${C5PV2_SRCS[@]}" \
+  -o "${OUT_DIR}/test_c5p_v2_tx1"
+"${OUT_DIR}/test_c5p_v2_tx1"
+
+echo "  - build=research_tx_off (-DC5C_ENABLE_RESEARCH_TX=0)"
+clang++ -std=c++17 -Wall -Wextra -Werror -O2 \
+  -I"${REPO_ROOT}/src/core" \
+  -I"${REPO_ROOT}/src/protocols" \
+  -DC5C_TARGET_CARDPUTER_ADV_EXT_CAP=1 \
+  -DC5C_ENABLE_RESEARCH_TX=0 \
+  "${C5PV2_SRCS[@]}" \
+  -o "${OUT_DIR}/test_c5p_v2_tx0"
+"${OUT_DIR}/test_c5p_v2_tx0"

@@ -52,9 +52,16 @@ class Esp32C5Hal : public IRadioHal,
                     uint8_t home_ch,
                     const EvilStructMessage& msg) override;
   void setPromiscuous(bool enable, uint8_t channel) override;
+  void setPromiscuousDataEapol(bool enable) override;
   void setPromiscuousCallback(PromiscuousCallback cb, void* ctx) override;
   size_t drainPromiscuousFrames(size_t max_frames = kC5cPromiscDrainBurst) override;
   uint32_t promiscuousDroppedCount() const override { return promisc_ring_.droppedCount(); }
+  size_t promiscuousQueueUsed() const override { return promisc_ring_.size(); }
+  bool transmitRaw80211(uint8_t channel,
+                        const uint8_t* frame,
+                        size_t len,
+                        bool en_sys_seq) override;
+  uint32_t randomU32() override;
   bool setRadioEnabled(bool enable) override;
   bool isRadioEnabled() const override { return radio_enabled_; }
   bool erasePhyCalData() override;
@@ -113,6 +120,7 @@ class Esp32C5Hal : public IRadioHal,
   PromiscuousCallback    promisc_cb_;
   void*                  promisc_cb_ctx_;
   std::atomic<bool>      promisc_active_;
+  std::atomic<bool>      promisc_include_eapol_;
   std::atomic<uint8_t>   promisc_channel_;
 
   bool     uart_tx_attached_;
