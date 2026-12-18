@@ -25,11 +25,14 @@ namespace c5c {
 
 namespace {
 
-static std::atomic<bool> g_uart1_rx_err{false};
+static std::atomic<uint32_t> g_uart1_rx_err_count{0U};
 static std::atomic<Esp32C5Hal*> g_promisc_hal{nullptr};
 
-static void onUart1RxError(hardwareSerial_error_t) {
-  g_uart1_rx_err.store(true, std::memory_order_release);
+static void onUart1RxError(hardwareSerial_error_t err) {
+  // Count true line-level framing/parity/break errors; ignore buffer/FIFO backpressure overflows
+  if (err == UART_FRAME_ERROR || err == UART_PARITY_ERROR || err == UART_BREAK_ERROR) {
+    g_uart1_rx_err_count.fetch_add(1U, std::memory_order_acq_rel);
+  }
 }
 
 static AuthMode mapEspAuth(wifi_auth_mode_t m) {
@@ -237,11 +240,15 @@ void Esp32C5Hal::begin() {
   radio_enabled_ = sta_ok;
 }
 
-bool Esp32C5Hal::consumePortRxErrorFlag(PortId port) {
+uint32_t Esp32C5Hal::consumePortRxErrorCount(PortId port) {
   if (port == kPortUart1) {
-    return g_uart1_rx_err.exchange(false, std::memory_order_acq_rel);
+    return g_uart1_rx_err_count.exchange(0U, std::memory_order_acq_rel);
   }
-  return false;
+  return 0U;
+}
+
+bool Esp32C5Hal::consumePortRxErrorFlag(PortId port) {
+  return consumePortRxErrorCount(port) > 0U;
 }
 
 int Esp32C5Hal::readPortByte(PortId port) {
@@ -525,6 +532,7 @@ void Esp32C5Hal::disablePromiscuousInternal() {
   promisc_include_eapol_.store(false, std::memory_order_release);
   if (radio_enabled_) {
     (void)esp_wifi_set_promiscuous(false);
+    (void)esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO);
   }
   (void)promisc_ring_.drainDiscard();
 }
@@ -599,9 +607,11 @@ void Esp32C5Hal::setPromiscuous(bool enable, uint8_t channel) {
       (void)esp_wifi_set_band(isChannel5g(channel) ? WIFI_BAND_5G : WIFI_BAND_2G);
       ch_err = esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
     }
-    if (ch_err == ESP_OK) {
-      promisc_channel_.store(channel, std::memory_order_relaxed);
+    if (ch_err != ESP_OK) {
+      disablePromiscuousInternal();
+      return;
     }
+    promisc_channel_.store(channel, std::memory_order_relaxed);
   }
 
   (void)promisc_ring_.drainDiscard();
@@ -623,22 +633,49 @@ bool Esp32C5Hal::transmitRaw80211(uint8_t channel,
   }
   const bool was_promisc = promisc_active_.load(std::memory_order_acquire);
   const uint8_t prev_promisc_ch = promisc_channel_.load(std::memory_order_relaxed);
+  const bool need_ch_switch = (was_promisc && prev_promisc_ch > 0U && prev_promisc_ch != channel);
+
+  // Never transmit across a DFS/passive-only sniff channel switch (zero-radiation DFS fence)
+  if (need_ch_switch && isPassiveOnlyChannel(prev_promisc_ch)) {
+    return false;
+  }
+  // Gate promiscuous producer off during off-channel TX to prevent ring contamination
+  if (need_ch_switch) {
+    promisc_active_.store(false, std::memory_order_release);
+    (void)esp_wifi_set_promiscuous(false);
+  }
+
+  bool band_forced = false;
   esp_err_t ch_err = esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
   if (ch_err != ESP_OK) {
     (void)esp_wifi_set_band(isChannel5g(channel) ? WIFI_BAND_5G : WIFI_BAND_2G);
+    band_forced = true;
     ch_err = esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
   }
-  (void)en_sys_seq;
   bool tx_ok = false;
   if (ch_err == ESP_OK) {
-    tx_ok = esp_wifi_80211_tx(WIFI_IF_STA, frame, static_cast<int>(len), true) == ESP_OK;
+    tx_ok = esp_wifi_80211_tx(WIFI_IF_STA, frame, static_cast<int>(len), en_sys_seq) == ESP_OK;
   }
-  if (was_promisc && prev_promisc_ch > 0U && prev_promisc_ch != channel) {
+
+  if (need_ch_switch) {
+    // esp_wifi_80211_tx() enqueues asynchronously; wait for PHY TX FIFO drain before hopping back
+    if (tx_ok) {
+      vTaskDelay(pdMS_TO_TICKS(8));
+    }
     esp_err_t rest_err = esp_wifi_set_channel(prev_promisc_ch, WIFI_SECOND_CHAN_NONE);
     if (rest_err != ESP_OK) {
       (void)esp_wifi_set_band(isChannel5g(prev_promisc_ch) ? WIFI_BAND_5G : WIFI_BAND_2G);
-      (void)esp_wifi_set_channel(prev_promisc_ch, WIFI_SECOND_CHAN_NONE);
+      rest_err = esp_wifi_set_channel(prev_promisc_ch, WIFI_SECOND_CHAN_NONE);
     }
+    (void)promisc_ring_.drainDiscard();
+    if (rest_err == ESP_OK && esp_wifi_set_promiscuous(true) == ESP_OK) {
+      promisc_active_.store(true, std::memory_order_release);
+    }
+  } else if (band_forced && !was_promisc) {
+    if (tx_ok) {
+      vTaskDelay(pdMS_TO_TICKS(8));
+    }
+    (void)esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO);
   }
   return tx_ok;
 #else
@@ -828,7 +865,7 @@ bool Esp32C5Hal::setPortBaudRate(PortId port, uint32_t baud_rate) {
     uart1_.updateBaudRate(uart1_baud_);
     return false;
   }
-  g_uart1_rx_err.store(false, std::memory_order_release);
+  g_uart1_rx_err_count.store(0U, std::memory_order_release);
   uart1_baud_ = baud_rate;
   return true;
 }

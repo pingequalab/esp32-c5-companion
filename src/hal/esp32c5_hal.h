@@ -30,6 +30,7 @@ class Esp32C5Hal : public IRadioHal,
   void pollLedIdent();
 
   // Generalized PortId RX draining helpers for main loop
+  uint32_t consumePortRxErrorCount(PortId port);
   bool consumePortRxErrorFlag(PortId port);
   int readPortByte(PortId port);
 

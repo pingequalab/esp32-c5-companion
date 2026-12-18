@@ -127,6 +127,8 @@ SPSC ring occupancy `used` (`0..32`) enforces 4-level QoS backpressure:
 | `0xE2` | `MSG_TX_ARM_CONFIRM` | Host→C5 | P0 | `nonce(4B) \| tag(4B)` (`FNV1a-32("C5P-TX-ARM-V2" \|\| nonce_le)`) |
 | `0xE3` | `MSG_TX_RAW_FRAME` | Host→C5 | P0 | `ch(1B) \| flags(1B) \| frame_len(2B) \| raw_80211(24..242B)` (immutable DFS 52..144 / passive lockout -> `0x43`) |
 
+> **Controlled Non-DFS TX Safety & Regulatory Boundary (`0xE0..0xE3`)**: Intended solely for authorized laboratory / security testing on non-DFS active channels allowed by `wifi_country_t` (compile with `-DC5C_ENABLE_RESEARCH_TX=0` to physically strip all TX paths). Four non-bypassable guards apply: (1) immutable DFS `52..144` & passive `12..14, 169..177` lockout (`ERR_DFS_LOCKOUT 0x43`) plus rejection (`ERR_BUSY 0x41`) while sniffing a DFS/passive channel, (2) Challenge-Response `3 s` lease, (3) `<= 20 fps` sliding-window limiter preserved across `CmdStop` / disarm / re-arm, and (4) `1.5 s` / `8` framing-error dead-man switch returning to `115200 + QUIET_HIZ`. End-product FCC Part 15 / CE / SRRC certification and lawful RF operation remain the responsibility of the integrator and operator.
+
 ### 5.4 K=3 Hot/Cold Interleaved Channel Schedule
 
 In `FAST_K3` mode, 12 hot channels (`2.4G: 1,6,11` + `5G non-DFS: 36..48, 149..165`) are scanned every sub-cycle (active `18/35 ms`), interleaved with 1 of 3 cold banks per sub-cycle (DFS passive dwell locked at `106 ms`):

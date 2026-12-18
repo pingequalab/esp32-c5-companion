@@ -90,6 +90,8 @@ class IProtocolAdapter {
 
   // Engine & arbiter queries
   virtual bool isSessionActive() const { return false; }
+  // Optional explicit owner port for port-pinned sessions (returns kC5cMaxPorts if port-agnostic)
+  virtual PortId sessionPort() const { return kC5cMaxPorts; }
   virtual bool isRadioBusy() const { return false; }
   virtual bool wantsBackgroundRadio() const { return false; }
   virtual bool blocksIdleQuiet() const { return false; }

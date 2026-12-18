@@ -377,6 +377,7 @@ void ProtoC5Plus::initV2Scratch(uint32_t now_ms) {
   pool_->cfg_flags = c5pv2::kScanCfgEmitSpecHist;
   pool_->noise_calib = -95;
   pool_->last_reported_gen = radio_.nextGeneration();
+  pool_->next_sweep_allowed_ms = now_ms;
   for (size_t i = 0; i < c5pv2::kSpecBins2gCount; ++i) {
     pool_->bins_2g[i].peak_rssi = -127;
     pool_->bins_2g[i].ema_floor = -96;
@@ -407,8 +408,7 @@ void ProtoC5Plus::disarmTx() {
   pool_->tx_challenge_pending = false;
   pool_->tx_nonce = 0U;
   pool_->tx_lease_until_ms = 0U;
-  pool_->tx_window_head = 0U;
-  pool_->tx_window_count = 0U;
+  // Intentionally preserve tx_window_head/count/ms across disarm/re-arm so CmdStop cannot reset 20fps limit
 }
 
 void ProtoC5Plus::tripCircuitBreaker(DispatchEffect& effect) {
@@ -573,6 +573,7 @@ void ProtoC5Plus::decaySpecBins() {
       b.peak_rssi = static_cast<int8_t>(b.peak_rssi - 2);
     } else {
       b.peak_rssi = -127;
+      b.ap_cnt = 0U;
     }
     if (b.ema_floor > -96) {
       b.ema_floor = static_cast<int8_t>(b.ema_floor - 1);
@@ -703,7 +704,6 @@ bool ProtoC5Plus::shouldFilterBeaconDedupe(const uint8_t bssid[6],
 }
 
 void ProtoC5Plus::launchNextV2Sweep(uint32_t now_ms) {
-  (void)now_ms;
   if (!pool_) return;
   if (pool_->scan_mode != c5pv2::ScanCfgMode::FullK1 &&
       pool_->scan_mode != c5pv2::ScanCfgMode::FastK3 &&
@@ -744,9 +744,14 @@ void ProtoC5Plus::launchNextV2Sweep(uint32_t now_ms) {
     pool_->cur_dwell_ms = 112U;
   }
 
-  pool_->v2_sweep_running = true;
-  (void)radio_.startSweepAsync(
+  const bool started = radio_.startSweepAsync(
       ProtocolId::C5Plus, bm, act_min, act_max, pas_ms, true, v2_port_, force_passive);
+  if (started) {
+    pool_->v2_sweep_running = true;
+  } else {
+    pool_->v2_sweep_running = false;
+    pool_->next_sweep_allowed_ms = now_ms + 200U;
+  }
 }
 
 void ProtoC5Plus::consumeV2SweepIfReady(uint32_t now_ms) {
@@ -894,7 +899,7 @@ void ProtoC5Plus::handleV2Frame(const c5pv2::DecodedFrame& frame,
       }
 
       if (mode == c5pv2::ScanCfgMode::SniffCh) {
-        if (!isChannel2g(fch) && !isChannel5g(fch)) {
+        if (!RadioCore::isChannelAllowedInCountry(fch, radio_.currentCountry())) {
           sendV2Err(frame.type, frame.seq, c5pv2::ErrCode::InvalidArg);
           return;
         }
@@ -1022,6 +1027,12 @@ void ProtoC5Plus::handleV2Frame(const c5pv2::DecodedFrame& frame,
         return;
       }
 
+      // Never allow cross-channel TX while sniffing a DFS/passive-only channel (zero DFS leak)
+      if (pool_->sniff_active && isPassiveOnlyChannel(pool_->fixed_ch)) {
+        sendV2Err(frame.type, frame.seq, c5pv2::ErrCode::Busy);
+        return;
+      }
+
       if (!radio_.transmitRaw80211(ch, raw_frame, flen, true)) {
         sendV2Err(frame.type, frame.seq, c5pv2::ErrCode::Busy);
         return;
@@ -1029,6 +1040,8 @@ void ProtoC5Plus::handleV2Frame(const c5pv2::DecodedFrame& frame,
       if (pool_->v2_sweep_running && !radio_.isSweepOwnedBy(ProtocolId::C5Plus)) {
         pool_->v2_sweep_running = false;
       }
+      // Cooldown before resuming continuous sweep so 20fps TX bursts do not thrash scan_start/stop
+      pool_->next_sweep_allowed_ms = now_ms + 250U;
 
       const uint8_t tail =
           static_cast<uint8_t>((pool_->tx_window_head + pool_->tx_window_count) % kC5pV2TxMaxFps);
@@ -1177,11 +1190,17 @@ void ProtoC5Plus::handleLine(const LineContext& ctx, DispatchEffect& effect) {
     return;
   }
 
-  // v2.0 C5+HELLO\tv=2.0... capability negotiation
+  // v2.0 C5+HELLO\tv=2.0... capability negotiation (explicit handover allowed from another port)
   if (ctx.len > 9U && memcmp(ctx.line, "C5+HELLO\t", 9U) == 0) {
+    const PortId prev_port = v2_port_;
+    const bool leaving_uart = (v2_state_ != V2State::Off && prev_port == kPortUart1 && ctx.port != kPortUart1);
     cancelPendingScan();
     stopV2RadioActivities();
     disarmTx();
+    if (leaving_uart && transport_.isUartTxAttached()) {
+      transport_.uartTxFlush();
+      transport_.uartTxDetach();
+    }
     v2_port_ = ctx.port;
     v2_state_ = V2State::Negotiated;
     initV2Scratch(ctx.now_ms);
@@ -1193,6 +1212,10 @@ void ProtoC5Plus::handleLine(const LineContext& ctx, DispatchEffect& effect) {
   uint32_t req_baud = 0U;
   uint16_t req_token = 0U;
   if (parseV2BaudCmd(ctx.line, ctx.len, &req_baud, &req_token)) {
+    if (v2_state_ != V2State::Off && v2_port_ != ctx.port) {
+      sendLine(ctx.port, "@ERR\tBUSY");
+      return;
+    }
     if (ctx.port == kPortUart1 && req_baud == 0U) {
       sendLine(ctx.port, "@ERR\tINVALID_ARG");
       return;
@@ -1380,6 +1403,7 @@ void ProtoC5Plus::onTickEffect(uint32_t now_ms, DispatchEffect& effect) {
     consumeV2SweepIfReady(now_ms);
   }
   if (!pool_->v2_sweep_running &&
+      static_cast<int32_t>(now_ms - pool_->next_sweep_allowed_ms) >= 0 &&
       (pool_->scan_mode == c5pv2::ScanCfgMode::FullK1 ||
        pool_->scan_mode == c5pv2::ScanCfgMode::FastK3 ||
        pool_->scan_mode == c5pv2::ScanCfgMode::PassiveOnly)) {

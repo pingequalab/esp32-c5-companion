@@ -93,7 +93,7 @@ class CompanionEngine {
                            const DispatchEffect& effect,
                            bool is_raw_byte = false);
   void restoreUartDefaultBaudIfNeeded();
-  void exitActiveSession();
+  void exitActiveSession(bool detach_uart_if_leaving = true);
   void clearRawStreamOwner(IProtocolAdapter* adapter);
   void updateEspNowArbitration();
   void updateRadioPowerState(uint32_t now);

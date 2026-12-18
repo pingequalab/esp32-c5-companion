@@ -113,10 +113,11 @@ void CompanionEngine::clearRawStreamOwner(IProtocolAdapter* adapter) {
   }
 }
 
-void CompanionEngine::exitActiveSession() {
+void CompanionEngine::exitActiveSession(bool detach_uart_if_leaving) {
   if (!active_session_) return;
   IProtocolAdapter* prev = active_session_;
   const ProtocolId prev_id = prev->descriptor().id;
+  const PortId prev_port = active_session_port_;
   active_session_ = nullptr;
   active_session_port_ = kPortUsb;
   clearRawStreamOwner(prev);
@@ -126,6 +127,10 @@ void CompanionEngine::exitActiveSession() {
   session_pool_.clear();
   if (raw_stream_owner_[kPortUart1] == nullptr) {
     restoreUartDefaultBaudIfNeeded();
+  }
+  if (detach_uart_if_leaving && prev_port == kPortUart1 && transport_.isUartTxAttached()) {
+    transport_.uartTxFlush();
+    transport_.uartTxDetach();
   }
 }
 
@@ -230,6 +235,10 @@ void CompanionEngine::applyDispatchEffect(PortId port,
       }
       if (transport_.setPortBaudRate(port, effect.request_baud_rate)) {
         port_acc_[port].reset();
+      } else if (effect.enter_raw_stream) {
+        exitActiveSession(port != kPortUart1);
+        updateEspNowArbitration();
+        return;
       }
     }
   }
@@ -355,7 +364,7 @@ void CompanionEngine::dispatchLine(PortId port, const char* line, size_t len) {
       (active_session_port_ < kC5cMaxPorts) &&
       (raw_stream_owner_[active_session_port_] == matched);
   if (active_session_ && (active_session_ != matched || raw_port_handover)) {
-    exitActiveSession();
+    exitActiveSession(port != kPortUart1);
   }
 
   const ProtocolDescriptor& desc = matched->descriptor();
@@ -368,7 +377,8 @@ void CompanionEngine::dispatchLine(PortId port, const char* line, size_t len) {
       active_session_port_ = port;
       matched->onSessionEnter(port, session_pool_.bytes, sizeof(session_pool_.bytes));
     } else {
-      active_session_port_ = port;
+      const PortId pinned = matched->sessionPort();
+      active_session_port_ = (pinned < kC5cMaxPorts) ? pinned : port;
     }
   }
 
@@ -384,6 +394,14 @@ void CompanionEngine::dispatchLine(PortId port, const char* line, size_t len) {
 
   DispatchEffect effect;
   matched->handleLine(ctx, effect);
+
+  // Keep engine's active_session_port_ strictly synced with port-pinned adapters (e.g. C5+ v2.0)
+  if (is_session_proto && active_session_ == matched && matched->isSessionActive()) {
+    const PortId pinned = matched->sessionPort();
+    if (pinned < kC5cMaxPorts) {
+      active_session_port_ = pinned;
+    }
+  }
 
   // If a session-capable adapter handled a stateless one-shot command (e.g. C5+ v1.0 C5+HELLO /
   // C5+SCAN) without activating a session, detach its scratch pool pointer via onSessionExit()

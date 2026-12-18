@@ -57,6 +57,7 @@ struct C5pV2ScratchPool {
   uint8_t            cur_dwell_ms;
   uint16_t           sweep_seq;
   uint32_t           last_reported_gen;
+  uint32_t           next_sweep_allowed_ms;
   bool               v2_sweep_running;
   bool               sniff_active;
 
@@ -121,6 +122,9 @@ class ProtoC5Plus final : public IProtocolAdapter {
   void onPromiscuousFrame(const PromiscuousFrame& frame) override;
 
   bool isSessionActive() const override { return v2_state_ != V2State::Off; }
+  PortId sessionPort() const override {
+    return (v2_state_ != V2State::Off) ? v2_port_ : kC5cMaxPorts;
+  }
   bool isRadioBusy() const override;
   bool blocksIdleQuiet() const override;
 

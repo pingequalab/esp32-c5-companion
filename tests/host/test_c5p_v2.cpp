@@ -229,14 +229,28 @@ void test_v1_compat_and_v2_2pc_stepdown() {
   assert(!hal.isUartTxAttached());
   assert(hal.uart_lines_.empty());
 
-  // 2PC upgrade to 921600 -> simulate verification failure -> automatic step-down to 115200
+  // UART1 baud=0 MUST be rejected with @ERR\tINVALID_ARG
+  hal.clearOutputs();
   sendStr(eng, kPortUart1, "C5+HELLO\tv=2.0\thost=adv\tmax_baud=921600\n");
+  hal.clearOutputs();
+  sendStr(eng, kPortUart1, "C5+BAUD\t0\t0x1234\n");
+  assert(hal.uart_lines_.size() == 1U && hal.uart_lines_[0] == "@ERR\tINVALID_ARG\n");
+  assert(!eng.isPortInRawStream(kPortUart1));
+
+  // 2PC upgrade to 921600 -> wrong Ping token must be ignored -> timeout step-down to 115200
   sendStr(eng, kPortUart1, "C5+BAUD\t921600\t0xA55A\n");
   assert(hal.portBaudRate(kPortUart1) == 921600U);
   assert(eng.isPortInRawStream(kPortUart1));
   assert(eng.c5p().v2State() == ProtoC5Plus::V2State::BaudVerify);
 
-  // Advance >=250ms without sending MSG_PING -> fallback to 115200 ASCII Negotiated
+  uint8_t wrong_tok[2];
+  writeLe16(wrong_tok, 0x5AA5U);
+  hal.clearOutputs();
+  sendV2(eng, kPortUart1, MsgType::Ping, 1U, wrong_tok, 2U);
+  assert(eng.c5p().v2State() == ProtoC5Plus::V2State::BaudVerify);
+  assert(hal.raw_bytes_[kPortUart1].empty());
+
+  // Advance >=250ms without valid matching MSG_PING -> fallback to 115200 ASCII Negotiated
   hal.now_ms_ += kC5pV2BaudVerifyTimeoutMs + 5U;
   eng.tick();
   assert(!eng.isPortInRawStream(kPortUart1));
@@ -253,6 +267,17 @@ void test_v1_compat_and_v2_2pc_stepdown() {
   sendV2(eng, kPortUart1, MsgType::Ping, 2U, pl, 2U);
   assert(eng.c5p().v2State() == ProtoC5Plus::V2State::Active);
   auto frames = decodeAllWireFrames(hal.raw_bytes_[kPortUart1]);
+  assert(frames.size() == 1U && frames[0].type == MsgType::Pong && readLe16(frames[0].payload) == 0xBEEFU);
+
+  // >253B COBS overflow stream must discard cleanly and O(1) resync at next 0x00 delimiter
+  hal.clearOutputs();
+  for (size_t i = 0; i < kMaxCobsBodyBytes + 20U; ++i) {
+    eng.feedByte(kPortUart1, 0x55U);
+  }
+  eng.feedByte(kPortUart1, 0x00U);
+  assert(hal.raw_bytes_[kPortUart1].empty());
+  sendV2(eng, kPortUart1, MsgType::Ping, 3U, pl, 2U);
+  frames = decodeAllWireFrames(hal.raw_bytes_[kPortUart1]);
   assert(frames.size() == 1U && frames[0].type == MsgType::Pong && readLe16(frames[0].payload) == 0xBEEFU);
   printf("  [PASS] test_v1_compat_and_v2_2pc_stepdown\n");
 }
@@ -311,6 +336,14 @@ void test_k3_interleaving_106ms_dfs_and_passive_only() {
   assert(!hal.recorded_scans_[0].req.passive);
   assert(hal.recorded_scans_[0].req.active_min_ms == 18U);
   assert(hal.recorded_scans_[0].req.active_max_ms == 35U);
+  // Reverse guard: active phase MUST NEVER contain any passive-only 2.4G (12..14) or DFS/UNII-4 5G channel
+  const uint16_t passive_2g_forbidden = static_cast<uint16_t>((1U << 12) | (1U << 13) | (1U << 14));
+  uint32_t passive_5g_forbidden = 0UL;
+  for (uint8_t ch : {52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144, 169, 173, 177}) {
+    passive_5g_forbidden |= channel5gMaskForChannel(ch);
+  }
+  assert((hal.recorded_scans_[0].req.bitmap.ghz_2_channels & passive_2g_forbidden) == 0U);
+  assert((hal.recorded_scans_[0].req.bitmap.ghz_5_channels & passive_5g_forbidden) == 0UL);
   assert(hal.recorded_scans_[1].req.passive);
   assert(hal.recorded_scans_[1].req.passive_ms == 106U);  // Locked 106ms DFS inflection point
 
@@ -391,7 +424,7 @@ void test_spec_hist_120b_and_ap_stream() {
 }
 
 void test_four_level_qos_and_eapol_fragmentation() {
-  // Verify O(1) EAPOL detector rejects encrypted & non-EAPOL data frames
+  // Verify O(1) EAPOL detector rejects encrypted & non-EAPOL data frames AND handles 4-Addr + QoS + HT-Control
   auto eapol_ok = makeQosEapolFrame(240U, false);
   auto eapol_enc = makeQosEapolFrame(100U, true);
   auto tcp_data = makeQosEapolFrame(100U, false);
@@ -401,10 +434,34 @@ void test_four_level_qos_and_eapol_fragmentation() {
   assert(!isEapolDataFrame(eapol_enc.data(), eapol_enc.size()));
   assert(!isEapolDataFrame(tcp_data.data(), tcp_data.size()));
 
+  // 4-Address WDS (ToDS|FromDS=0x03) + QoS (sub=8 -> fc0=0x88) + HT-Control (Order=0x80):
+  // hdr_len = 24 + 6 + 2 + 4 = 36B; LLC/SNAP 8B + EAPOL 4B = 48B minimum
+  std::vector<uint8_t> eapol_4addr_ht(48U, 0U);
+  eapol_4addr_ht[0] = 0x88U;
+  eapol_4addr_ht[1] = 0x83U;  // ToDS | FromDS | Order
+  const uint8_t llc_eapol[8] = {0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8E};
+  memcpy(eapol_4addr_ht.data() + 36U, llc_eapol, 8U);
+  size_t eapol_off = 0U;
+  assert(isEapolDataFrame(eapol_4addr_ht.data(), eapol_4addr_ht.size(), &eapol_off));
+  assert(eapol_off == 44U);
+  // Boundary truncations at 47B and 35B MUST be rejected
+  assert(!isEapolDataFrame(eapol_4addr_ht.data(), 47U));
+  assert(!isEapolDataFrame(eapol_4addr_ht.data(), 35U));
+
+  // Verify SniffCh rejects channels disallowed by current country (US disallows Ch13)
   MockHal hal;
   CompanionEngine eng(hal, hal, hal);
   eng.begin();
   enterActiveV2Uart(hal, eng);
+  const uint8_t bad_ch13[4] = {
+      static_cast<uint8_t>(ScanCfgMode::SniffCh), kBandMask2G, 13U, kScanCfgEmitEapol
+  };
+  hal.clearOutputs();
+  sendV2(eng, kPortUart1, MsgType::CmdScanCfg, 29U, bad_ch13, sizeof(bad_ch13));
+  auto bad_ch_frames = decodeAllWireFrames(hal.raw_bytes_[kPortUart1]);
+  assert(bad_ch_frames.size() == 1U && bad_ch_frames[0].type == MsgType::Err &&
+         bad_ch_frames[0].payload[2] == static_cast<uint8_t>(ErrCode::InvalidArg));
+  assert(!hal.promiscuous_enabled_);
 
   // Enter SniffCh on Ch36 with EAPOL + Probes + SpecHist
   const uint8_t cfg[4] = {
@@ -562,6 +619,19 @@ void test_controlled_tx_four_guards() {
   assert(frames.size() == 1U && frames[0].type == MsgType::Err);
   assert(frames[0].payload[2] == static_cast<uint8_t>(ErrCode::NotArmed));
 
+  // Unsolicited TxArmConfirm without prior TxArmReq MUST be rejected (even with matching tag for 0)
+  {
+    uint8_t unsol[8];
+    writeLe32(unsol, 0U);
+    writeLe32(unsol + 4U, computeTxArmTag(0U));
+    hal.clearOutputs();
+    sendV2(eng, kPortUart1, MsgType::TxArmConfirm, 39U, unsol, sizeof(unsol));
+    auto uf = decodeAllWireFrames(hal.raw_bytes_[kPortUart1]);
+    assert(uf.size() == 1U && uf[0].type == MsgType::Err &&
+           uf[0].payload[2] == static_cast<uint8_t>(ErrCode::InvalidArg));
+    assert(!eng.c5p().isTxArmed());
+  }
+
   // Challenge-Response Arming: wrong tag rejected, valid tag arms 3000ms lease
   hal.clearOutputs();
   sendV2(eng, kPortUart1, MsgType::TxArmReq, 42U);
@@ -595,15 +665,96 @@ void test_controlled_tx_four_guards() {
   assert(frames.size() == 1U && frames[0].type == MsgType::Ack);
   assert(eng.c5p().isTxArmed());
 
-  // Encrypted frame rejected even while armed
-  auto enc_frame = deauth;
-  enc_frame[1] |= 0x40U;
-  auto pl_enc = makeTxPayload(36U, enc_frame);
+  // Replaying the same TxArmConfirm MUST be rejected (challenge_pending cleared)
   hal.clearOutputs();
-  sendV2(eng, kPortUart1, MsgType::TxRawFrame, 46U, pl_enc.data(), pl_enc.size());
+  sendV2(eng, kPortUart1, MsgType::TxArmConfirm, 46U, ok_confirm, sizeof(ok_confirm));
   frames = decodeAllWireFrames(hal.raw_bytes_[kPortUart1]);
   assert(frames.size() == 1U && frames[0].type == MsgType::Err &&
          frames[0].payload[2] == static_cast<uint8_t>(ErrCode::InvalidArg));
+
+  // Even while ARMED, DFS/passive channels MUST still return ERR_DFS_LOCKOUT
+  for (uint8_t ch : {uint8_t{52}, uint8_t{100}, uint8_t{144}, uint8_t{12}, uint8_t{169}}) {
+    hal.clearOutputs();
+    auto pldfs = makeTxPayload(ch, deauth);
+    sendV2(eng, kPortUart1, MsgType::TxRawFrame, 47U, pldfs.data(), pldfs.size());
+    frames = decodeAllWireFrames(hal.raw_bytes_[kPortUart1]);
+    assert(frames.size() == 1U && frames[0].type == MsgType::Err &&
+           frames[0].payload[2] == static_cast<uint8_t>(ErrCode::DfsLockout));
+    assert(hal.recorded_raw_tx_.empty());
+  }
+
+  // Country fence: switch to DE (no UNII-3 Ch149) -> Ch149 rejected with ERR_DFS_LOCKOUT, then back to US
+  {
+    const uint8_t de_cc[2] = {'D', 'E'};
+    hal.clearOutputs();
+    sendV2(eng, kPortUart1, MsgType::CmdSetCountry, 48U, de_cc, 2U);
+    frames = decodeAllWireFrames(hal.raw_bytes_[kPortUart1]);
+    assert(frames.size() == 1U && frames[0].type == MsgType::Ack);
+
+    hal.clearOutputs();
+    auto pl149 = makeTxPayload(149U, deauth);
+    sendV2(eng, kPortUart1, MsgType::TxRawFrame, 49U, pl149.data(), pl149.size());
+    frames = decodeAllWireFrames(hal.raw_bytes_[kPortUart1]);
+    assert(frames.size() == 1U && frames[0].type == MsgType::Err &&
+           frames[0].payload[2] == static_cast<uint8_t>(ErrCode::DfsLockout));
+
+    const uint8_t us_cc[2] = {'U', 'S'};
+    sendV2(eng, kPortUart1, MsgType::CmdSetCountry, 49U, us_cc, 2U);
+  }
+
+  // validateRawTxFrameHeader full matrix: encrypted, Control, Reserved, QoS-Data, bad version, <24B, >242B
+  {
+    auto enc_frame = deauth;
+    enc_frame[1] |= 0x40U;
+    auto ctrl_frame = deauth;
+    ctrl_frame[0] = 0xB4U;  // Type=1 (Control)
+    auto rsv_frame = deauth;
+    rsv_frame[0] = 0x0CU;   // Type=3 (Reserved)
+    auto qos_data = deauth;
+    qos_data[0] = 0x88U;    // Type=2, QoS Data (sub=8)
+    auto bad_ver = deauth;
+    bad_ver[0] = 0xC1U;     // Protocol version=1
+    std::vector<uint8_t> too_short(23U, 0xC0U);
+    too_short[0] = 0xC0U;
+    too_short[1] = 0x00U;
+    std::vector<uint8_t> too_long(243U, 0x00U);
+    too_long[0] = 0xC0U;
+    for (const auto& bad_f : {enc_frame, ctrl_frame, rsv_frame, qos_data, bad_ver, too_short}) {
+      auto pl_bad = makeTxPayload(36U, bad_f);
+      hal.clearOutputs();
+      sendV2(eng, kPortUart1, MsgType::TxRawFrame, 49U, pl_bad.data(), pl_bad.size());
+      frames = decodeAllWireFrames(hal.raw_bytes_[kPortUart1]);
+      assert(frames.size() == 1U && frames[0].type == MsgType::Err &&
+             frames[0].payload[2] == static_cast<uint8_t>(ErrCode::InvalidArg));
+    }
+    assert(!validateRawTxFrameHeader(too_long.data(), too_long.size()));
+    auto non_qos_data = deauth;
+    non_qos_data[0] = 0x08U;  // Type=2, Non-QoS Data (sub=0)
+    assert(validateRawTxFrameHeader(non_qos_data.data(), non_qos_data.size()));
+  }
+
+  // Zero-DFS-leak guard: sniffing DFS Ch52 must refuse non-DFS Ch36 TX with ERR_BUSY
+  {
+    const uint8_t dfs_sniff[4] = {
+        static_cast<uint8_t>(ScanCfgMode::SniffCh), kBandMask5G, 52U, kScanCfgEmitEapol
+    };
+    sendV2(eng, kPortUart1, MsgType::CmdScanCfg, 49U, dfs_sniff, sizeof(dfs_sniff));
+    hal.clearOutputs();
+    sendV2(eng, kPortUart1, MsgType::TxRawFrame, 49U, pl36.data(), pl36.size());
+    frames = decodeAllWireFrames(hal.raw_bytes_[kPortUart1]);
+    assert(frames.size() == 1U && frames[0].type == MsgType::Err &&
+           frames[0].payload[2] == static_cast<uint8_t>(ErrCode::Busy));
+    assert(hal.recorded_raw_tx_.empty());
+    // Stop DFS sniff & re-arm for rate-limit test
+    sendV2(eng, kPortUart1, MsgType::CmdStop, 49U);
+    hal.clearOutputs();
+    sendV2(eng, kPortUart1, MsgType::TxArmReq, 49U);
+    frames = decodeAllWireFrames(hal.raw_bytes_[kPortUart1]);
+    const uint32_t n3 = readLe32(frames[0].payload);
+    writeLe32(ok_confirm, n3);
+    writeLe32(ok_confirm + 4U, computeTxArmTag(n3));
+    sendV2(eng, kPortUart1, MsgType::TxArmConfirm, 49U, ok_confirm, sizeof(ok_confirm));
+  }
 
   // Guard 3b: Exactly 20 frames/s permitted on non-DFS 5GHz Ch36; 21st rejected with ERR_RATE_LIMIT
   for (int i = 0; i < 20; ++i) {
@@ -620,6 +771,25 @@ void test_controlled_tx_four_guards() {
   assert(frames.size() == 1U && frames[0].type == MsgType::Err &&
          frames[0].payload[2] == static_cast<uint8_t>(ErrCode::RateLimit));
 
+  // Anti-bypass regression: CmdStop + re-arm within same 1000ms window MUST NOT reset 20fps limiter!
+  sendV2(eng, kPortUart1, MsgType::CmdStop, 71U);
+  assert(!eng.c5p().isTxArmed());
+  hal.clearOutputs();
+  sendV2(eng, kPortUart1, MsgType::TxArmReq, 71U);
+  frames = decodeAllWireFrames(hal.raw_bytes_[kPortUart1]);
+  {
+    const uint32_t n_rearm = readLe32(frames[0].payload);
+    writeLe32(ok_confirm, n_rearm);
+    writeLe32(ok_confirm + 4U, computeTxArmTag(n_rearm));
+    sendV2(eng, kPortUart1, MsgType::TxArmConfirm, 71U, ok_confirm, sizeof(ok_confirm));
+    assert(eng.c5p().isTxArmed());
+  }
+  hal.clearOutputs();
+  sendV2(eng, kPortUart1, MsgType::TxRawFrame, 71U, pl36.data(), pl36.size());
+  frames = decodeAllWireFrames(hal.raw_bytes_[kPortUart1]);
+  assert(frames.size() == 1U && frames[0].type == MsgType::Err &&
+         frames[0].payload[2] == static_cast<uint8_t>(ErrCode::RateLimit));
+
   // Advance 1001ms (keep watchdog fed via heartbeat) -> rate window resets, frame passes
   hal.now_ms_ += 1001U;
   sendV2(eng, kPortUart1, MsgType::Heartbeat, 72U);
@@ -628,24 +798,31 @@ void test_controlled_tx_four_guards() {
   frames = decodeAllWireFrames(hal.raw_bytes_[kPortUart1]);
   assert(frames.size() == 1U && frames[0].type == MsgType::Ack);
 
-  // Advance past 3000ms lease (keeping heartbeat alive) -> lease auto-expires -> ERR_NOT_ARMED
-  for (int step = 0; step < 3; ++step) {
-    hal.now_ms_ += 800U;
-    sendV2(eng, kPortUart1, MsgType::Heartbeat, static_cast<uint8_t>(80 + step));
-    eng.tick();
-  }
-  assert(!eng.c5p().isTxArmed());
+  // Inline lease expiry WITHOUT calling eng.tick() -> TxRawFrame handler itself MUST enforce 3000ms expiry
+  hal.now_ms_ += 1200U;
+  sendV2(eng, kPortUart1, MsgType::Heartbeat, 80U);
+  hal.now_ms_ += 1200U;
+  sendV2(eng, kPortUart1, MsgType::Heartbeat, 81U);
+  hal.now_ms_ += 700U;  // Total 4101ms > 3000ms since re-arm, intentionally NO eng.tick()!
   hal.clearOutputs();
   sendV2(eng, kPortUart1, MsgType::TxRawFrame, 85U, pl36.data(), pl36.size());
   frames = decodeAllWireFrames(hal.raw_bytes_[kPortUart1]);
   assert(frames.size() == 1U && frames[0].type == MsgType::Err &&
          frames[0].payload[2] == static_cast<uint8_t>(ErrCode::NotArmed));
+  assert(!eng.c5p().isTxArmed());
   printf("  [PASS] test_controlled_tx_four_guards (RESEARCH_TX=1)\n");
 #else
-  // Guard 1 (Compile-time physical strip): 0xE0..0xE3 must return ERR_UNSUPPORTED & 0 TX
+  // Guard 1 (Compile-time physical strip): 0xE0..0xE3 AND RadioCore::transmitRaw80211 must be disabled
   hal.clearOutputs();
   sendV2(eng, kPortUart1, MsgType::TxArmReq, 42U);
   auto frames = decodeAllWireFrames(hal.raw_bytes_[kPortUart1]);
+  assert(frames.size() == 1U && frames[0].type == MsgType::Err &&
+         frames[0].payload[2] == static_cast<uint8_t>(ErrCode::Unsupported));
+
+  uint8_t dummy_confirm[8] = {0};
+  hal.clearOutputs();
+  sendV2(eng, kPortUart1, MsgType::TxArmConfirm, 42U, dummy_confirm, sizeof(dummy_confirm));
+  frames = decodeAllWireFrames(hal.raw_bytes_[kPortUart1]);
   assert(frames.size() == 1U && frames[0].type == MsgType::Err &&
          frames[0].payload[2] == static_cast<uint8_t>(ErrCode::Unsupported));
 
@@ -655,6 +832,7 @@ void test_controlled_tx_four_guards() {
   frames = decodeAllWireFrames(hal.raw_bytes_[kPortUart1]);
   assert(frames.size() == 1U && frames[0].type == MsgType::Err &&
          frames[0].payload[2] == static_cast<uint8_t>(ErrCode::Unsupported));
+  assert(!eng.radioMut().transmitRaw80211(36U, deauth.data(), deauth.size(), true));
   assert(hal.recorded_raw_tx_.empty());
   printf("  [PASS] test_controlled_tx_four_guards (RESEARCH_TX=0 stripped)\n");
 #endif
@@ -685,8 +863,14 @@ void test_deadman_switch_and_frm_err_breaker() {
   assert(eng.c5p().isTxArmed());
 #endif
 
-  // Silence for 1500ms -> Dead-Man Switch MUST disarm, stop sniff, exit RawStream, restore 115200 + QUIET_HIZ
-  hal.now_ms_ += kC5pV2HeartbeatTimeoutMs;
+  // Malformed COBS/CRC frames MUST NOT feed the 1500ms dead-man watchdog
+  hal.now_ms_ += 800U;
+  uint8_t bad_wire[16];
+  size_t bwlen = encodeWireFrame(MsgType::Heartbeat, 0U, 99U, nullptr, 0U, bad_wire, sizeof(bad_wire));
+  assert(bwlen > 2U);
+  bad_wire[bwlen - 2U] ^= 0x01U;  // Corrupt CRC inside COBS body
+  eng.feedBytes(kPortUart1, bad_wire, bwlen);
+  hal.now_ms_ += 750U;  // Total 1550ms since last valid frame -> MUST trip dead-man switch
   eng.tick();
   assert(eng.c5p().v2State() == ProtoC5Plus::V2State::Off);
   assert(!eng.c5p().isTxArmed());
@@ -706,6 +890,20 @@ void test_deadman_switch_and_frm_err_breaker() {
   assert(!eng.isPortInRawStream(kPortUart1));
   assert(hal.portBaudRate(kPortUart1) == kC5cUartDefaultBaud);
   assert(!hal.isUartTxAttached());
+
+  // kPortUsb dead-man switch MUST NOT detach an attached UART1 TX
+  sendStr(eng, kPortUart1, "C5+HELLO\n");
+  assert(hal.isUartTxAttached());
+  sendStr(eng, kPortUsb, "C5+HELLO\tv=2.0\thost=pc\n");
+  sendStr(eng, kPortUsb, "C5+BAUD\t0\t0x1111\n");
+  uint8_t usb_tok[2];
+  writeLe16(usb_tok, 0x1111U);
+  sendV2(eng, kPortUsb, MsgType::Ping, 1U, usb_tok, 2U);
+  assert(eng.c5p().v2State() == ProtoC5Plus::V2State::Active);
+  hal.now_ms_ += kC5pV2HeartbeatTimeoutMs + 10U;
+  eng.tick();
+  assert(eng.c5p().v2State() == ProtoC5Plus::V2State::Off);
+  assert(hal.isUartTxAttached());
   printf("  [PASS] test_deadman_switch_and_frm_err_breaker\n");
 }
 
@@ -724,8 +922,30 @@ void test_isolation_cross_proto_dual_port_and_tx_sweep_recovery() {
   assert(eng.activeSessionProtocol() == ProtocolId::Quartermaster);
   assert(!eng.c5p().isTxArmed());
 
-  // 2. Dual-port handover: UART1 Active @ 921600 + SniffCh EAPOL, then USB sends C5+HELLO\tv=2.0
-  //    Must cleanly tear down UART1 RawStream, restore 115200, and disable promiscuous/EAPOL
+  // 2. Dual-port port-sync guard: UART1 Negotiated interleaved with USB stateless C5+HELLO MUST NOT
+  //    overwrite active_session_port_ (USB disconnect 5s must NOT kill UART1, while UART1 30s idle DOES)
+  hal.usb_host_connected_ = true;
+  sendStr(eng, kPortUart1, "C5+HELLO\tv=2.0\thost=adv\n");
+  assert(eng.c5p().v2State() == ProtoC5Plus::V2State::Negotiated);
+  assert(hal.isUartTxAttached());
+  sendStr(eng, kPortUsb, "C5+HELLO\n");
+  assert(eng.c5p().v2State() == ProtoC5Plus::V2State::Negotiated);
+  // USB disconnect 5s must not tear down UART1 Negotiated session
+  hal.usb_host_connected_ = false;
+  hal.now_ms_ += kC5cRadioIdleOffMs + 100U;
+  eng.tick();
+  hal.now_ms_ += kC5cRadioIdleOffMs + 100U;
+  eng.tick();
+  assert(eng.c5p().v2State() == ProtoC5Plus::V2State::Negotiated);
+  // UART1 30s idle timeout MUST still cleanly exit UART1 Negotiated session & detach TX
+  hal.now_ms_ += kC5cUartIdleQuietMs + 100U;
+  eng.tick();
+  assert(eng.c5p().v2State() == ProtoC5Plus::V2State::Off);
+  assert(!hal.isUartTxAttached());
+  hal.usb_host_connected_ = true;
+
+  // 2b. UART1 Active @ 921600 + SniffCh EAPOL, then USB sends C5+HELLO\tv=2.0
+  //     Must cleanly tear down UART1 RawStream, restore 115200, detach UART1 TX, and disable promiscuous/EAPOL
   enterActiveV2Uart(hal, eng);
   const uint8_t sniff_cfg[4] = {
       static_cast<uint8_t>(ScanCfgMode::SniffCh), kBandMask5G, 36U, kScanCfgEmitEapol
@@ -737,20 +957,37 @@ void test_isolation_cross_proto_dual_port_and_tx_sweep_recovery() {
   sendStr(eng, kPortUsb, "C5+HELLO\tv=2.0\thost=pc\n");
   assert(!eng.isPortInRawStream(kPortUart1));
   assert(hal.portBaudRate(kPortUart1) == kC5cUartDefaultBaud);
+  assert(!hal.isUartTxAttached());
   assert(!hal.promiscuous_enabled_);
   assert(!hal.promiscuous_data_eapol_);
 
-  // 3. Cross-protocol switch from UART1 Active @ 921600 to QM #HELLO restores 115200 & clears EAPOL
+  // 3. Cross-protocol switch from UART1 Active @ 921600 (+ armed TX) to USB QM #HELLO restores 115200,
+  //    detaches UART1 TX to QUIET_HIZ, disarms TX, & clears EAPOL
   enterActiveV2Uart(hal, eng);
   sendV2(eng, kPortUart1, MsgType::CmdScanCfg, 101U, sniff_cfg, sizeof(sniff_cfg));
+#if C5C_ENABLE_RESEARCH_TX
+  hal.clearOutputs();
+  sendV2(eng, kPortUart1, MsgType::TxArmReq, 102U);
+  {
+    auto chf = decodeAllWireFrames(hal.raw_bytes_[kPortUart1]);
+    uint32_t nn = readLe32(chf[0].payload);
+    uint8_t cf[8];
+    writeLe32(cf, nn);
+    writeLe32(cf + 4U, computeTxArmTag(nn));
+    sendV2(eng, kPortUart1, MsgType::TxArmConfirm, 103U, cf, 8U);
+    assert(eng.c5p().isTxArmed());
+  }
+#endif
   sendStr(eng, kPortUsb, "#HELLO\n");
   assert(eng.activeSessionProtocol() == ProtocolId::Quartermaster);
+  assert(!eng.c5p().isTxArmed());
   assert(!eng.isPortInRawStream(kPortUart1));
   assert(hal.portBaudRate(kPortUart1) == kC5cUartDefaultBaud);
+  assert(!hal.isUartTxAttached());
   assert(!hal.promiscuous_enabled_ && !hal.promiscuous_data_eapol_);
 
 #if C5C_ENABLE_RESEARCH_TX
-  // 4. Async continuous FAST_K3 sweep interrupted by TxRawFrame must NOT deadlock v2_sweep_running
+  // 4. Async continuous FAST_K3 sweep interrupted by TxRawFrame respects 250ms cooldown then auto-restarts
   hal.async_scan_mode_ = true;
   hal.async_auto_complete_ = false;
   enterActiveV2Uart(hal, eng);
@@ -784,7 +1021,13 @@ void test_isolation_cross_proto_dual_port_and_tx_sweep_recovery() {
   assert(hal.recorded_raw_tx_.size() == 1U);
   assert(!eng.radio().isSweepInProgress());
 
-  // Next tick MUST automatically relaunch continuous sweep instead of deadlocking
+  // Within 250ms TX cooldown: must not thrash scan_start
+  hal.now_ms_ += 50U;
+  eng.tick();
+  assert(!eng.radio().isSweepInProgress());
+
+  // Past 250ms cooldown: MUST automatically relaunch continuous sweep instead of deadlocking
+  hal.now_ms_ += 210U;
   eng.tick();
   assert(eng.radio().isSweepInProgress());
 #endif

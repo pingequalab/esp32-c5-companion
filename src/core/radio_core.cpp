@@ -477,6 +477,19 @@ ChannelBitmap RadioCore::buildInterleavedBitmap(uint8_t bank_idx,
   return bm;
 }
 
+bool RadioCore::isChannelAllowedInCountry(uint8_t ch, const CountryRule& rule) {
+  if (ch == 0U) {
+    return false;
+  }
+  if (isChannel2g(ch)) {
+    return (country2gMask(rule) & static_cast<uint16_t>(1U << ch)) != 0U;
+  }
+  if (isChannel5g(ch)) {
+    return ((rule.mask_5g & 0x1FFFFFFEU) & channel5gMaskForChannel(ch)) != 0UL;
+  }
+  return false;
+}
+
 bool RadioCore::isTxAllowedChannel(uint8_t ch, const CountryRule& rule) {
   if (ch == 0U || isPassiveOnlyChannel(ch)) {
     return false;  // Immutable DFS (52..144) & passive-only (12..14, 169..177) lockout

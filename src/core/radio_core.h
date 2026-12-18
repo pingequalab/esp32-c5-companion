@@ -38,6 +38,7 @@ class RadioCore {
   static ChannelBitmap buildInterleavedBitmap(uint8_t bank_idx,
                                               BandMode band,
                                               const CountryRule& rule);
+  static bool isChannelAllowedInCountry(uint8_t ch, const CountryRule& rule);
   static bool isTxAllowedChannel(uint8_t ch, const CountryRule& rule);
   static bool bitmapHas2g(const ChannelBitmap& bm);
   static bool bitmapHas5g(const ChannelBitmap& bm);
