@@ -729,21 +729,23 @@ class C5pV2Bench:
         self.seq = (self.seq + 1) & 0xFF
         return s
 
-    def _ascii_cmd(self, line: str, wait_s: float = 0.8) -> List[str]:
+    def _ascii_cmd(self, line: str, wait_s: float = 0.8, fast_single_line: bool = False) -> List[str]:
         self.tr.reset_input()
         self.tr.write((line + "\n").encode("ascii"))
         buf = bytearray()
         deadline = time.monotonic() + wait_s
         last_rx = time.monotonic()
         while time.monotonic() < deadline:
-            chunk = self.tr.read_some(0.03)
+            chunk = self.tr.read_some(0.01 if fast_single_line else 0.03)
             if chunk:
                 buf.extend(chunk)
                 last_rx = time.monotonic()
-                if b"\n" in buf and (time.monotonic() - last_rx) >= 0.05:
+                if fast_single_line and b"\n" in buf:
                     break
-            elif buf and (time.monotonic() - last_rx) >= 0.12:
-                break
+            elif buf:
+                idle_s = time.monotonic() - last_rx
+                if (b"\n" in buf and idle_s >= 0.03) or idle_s >= 0.12:
+                    break
         text = buf.decode("utf-8", errors="replace")
         return [ln.strip() for ln in text.splitlines() if ln.strip()]
 
@@ -772,7 +774,7 @@ class C5pV2Bench:
         if not ack_line:
             return False, f"missing C5+HELLO_ACK (got {lines!r})"
 
-        baud_lines = self._ascii_cmd(f"C5+BAUD\t{target_baud}\t0x{token:04X}", wait_s=0.8)
+        baud_lines = self._ascii_cmd(f"C5+BAUD\t{target_baud}\t0x{token:04X}", wait_s=0.8, fast_single_line=True)
         want_ack = f"C5+BAUD_ACK\t{target_baud}\t0x{token:04X}"
         if want_ack not in baud_lines:
             return False, f"expected {want_ack!r}, got {baud_lines!r}"
@@ -782,6 +784,8 @@ class C5pV2Bench:
         self.parser.reset()
 
         tok_bytes = struct.pack("<H", token)
+        # Emit a leading 0x00 COBS delimiter to flush any baud-switch line glitch before first PING
+        self.tr.write(b"\x00")
         deadline = time.monotonic() + 0.22
         while time.monotonic() < deadline:
             self._send_v2(MSG_PING, tok_bytes)
@@ -1102,6 +1106,10 @@ class C5pV2Bench:
             self.tr.inject_uart_framing_errors(count=12)
             time.sleep(0.18)
             self.tr.set_baud(115200)
+            # Trailing mismatched bytes after the 8th error legitimately mark hw_error in ASCII
+            # LineAccumulator; send a single bare newline to clear that tainted line before C5+HELLO.
+            self.tr.write(b"\n")
+            time.sleep(0.02)
             fb_lines = self._ascii_cmd("C5+HELLO", wait_s=0.8)
             ok_t9 = "@OK\tC5P\t1.0\tESP32-C5\t2G,5G" in fb_lines
             self._record("T9_uart_frm_err_breaker", ok_t9, f"after_frm_err_recover_v1={fb_lines!r}")
