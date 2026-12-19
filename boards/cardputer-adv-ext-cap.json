@@ -19,7 +19,8 @@
     "flash_mb": 4,
     "psram_mb": 0,
     "hardware_name": "ESP32-C5-4MB",
-    "hw_rev": "generic"
+    "hw_rev": "generic",
+    "gnss_profile": "none"
   },
   "identity": {
     "ident_prefix": "C5COMPANION",

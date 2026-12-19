@@ -76,6 +76,21 @@ def validate_board(path: pathlib.Path, data: dict[str, Any]) -> None:
     if target == "waveshare-c5-wifi6-kit" and 6 in (rx, tx, boot, led_pin):
         raise SystemExit("ERROR: waveshare-c5-wifi6-kit must avoid GPIO6")
 
+    hw = data["hardware"]
+    for sec_name, sec_obj in (("root", data), ("pins", pins), ("hardware", hw)):
+        for forbidden_rst in ("rst", "c5_rst", "rst_pin", "g4", "q_rst"):
+            if forbidden_rst in sec_obj:
+                raise SystemExit(
+                    f"ERROR: {target} {sec_name}.{forbidden_rst} is forbidden (G4/rst zero-drive rule)"
+                )
+    gnss_profile = hw.get("gnss_profile")
+    if not isinstance(gnss_profile, str) or not (1 <= len(gnss_profile) <= 32):
+        raise SystemExit(f"ERROR: {target} hardware.gnss_profile must be a 1..32 char string")
+    if not all(ch.isascii() and (ch.isalnum() or ch in ("_", "-", ".")) for ch in gnss_profile):
+        raise SystemExit(
+            f"ERROR: {target} invalid hardware.gnss_profile '{gnss_profile}' (only ASCII [A-Za-z0-9_.-] allowed)"
+        )
+
     ident = data["identity"]
     if ident["qm_board_name"] == "stamp-c5":
         raise SystemExit(
@@ -231,6 +246,7 @@ def render_header(ver: dict[str, Any], boards: list[dict[str, Any]]) -> str:
         lines.append(f"  #define C5C_DEVICE_ID         {c_str(ident['device_id'])}")
         lines.append(f"  #define C5C_HARDWARE_NAME     {c_str(hw['hardware_name'])}")
         lines.append(f"  #define C5C_HW_REV            {c_str(hw['hw_rev'])}")
+        lines.append(f"  #define C5C_GNSS_PROFILE      {c_str(hw['gnss_profile'])}")
         lines.append(f"  #define C5C_FLASH_URL         {c_str(ident['flash_url'])}")
         lines.append(f"  #define C5C_SUPPORT_URL       {c_str(ident['support_url'])}")
         lines.append(f"  #define C5C_APP_DESC_NAME     {c_str(ident['app_desc_name'])}")

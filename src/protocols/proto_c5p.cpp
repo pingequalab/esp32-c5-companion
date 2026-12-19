@@ -163,6 +163,7 @@ MatchResult ProtoC5Plus::matchLine(const char* line,
     return MatchResult::MatchQuiet;
   }
   if (fmt::strEq(line, len, "C5+HELLO") ||
+      fmt::strEq(line, len, "C5+IDENT") ||
       fmt::strEq(line, len, "C5+SCAN") ||
       fmt::strEq(line, len, "C5+SCAN ALL") ||
       fmt::strEq(line, len, "C5+SCAN 2G") ||
@@ -311,11 +312,15 @@ void ProtoC5Plus::emitHelloV2Ack(PortId target) {
 #endif
   snprintf(line,
            sizeof(line),
-           "C5+HELLO_ACK\tv=2.0\tfw=%s\tcaps=%s\treg=%c%c",
+           "C5+HELLO_ACK\tv=2.0\tfw=%s\tcaps=%s\treg=%c%c\tbrand=%s\tdevice=%s\trev=%s\tgnss=%s",
            C5C_FW_VERSION,
            kCaps,
            cc.cc[0] ? cc.cc[0] : 'U',
-           cc.cc[1] ? cc.cc[1] : 'S');
+           cc.cc[1] ? cc.cc[1] : 'S',
+           C5C_BRAND_NAME,
+           C5C_DEVICE_ID,
+           C5C_HW_REV,
+           C5C_GNSS_PROFILE);
   sendLine(target, line);
 }
 
@@ -1190,6 +1195,30 @@ void ProtoC5Plus::handleLine(const LineContext& ctx, DispatchEffect& effect) {
     return;
   }
 
+  // Stateless single-shot identity query C5+IDENT (3-column TSV AckOk; never activates foreground session)
+  if (fmt::strEq(ctx.line, ctx.len, "C5+IDENT")) {
+    char ident_line[kC5cMaxLineBytes];
+    if (json_mode_) {
+      snprintf(ident_line,
+               sizeof(ident_line),
+               "{\"type\":\"ok\",\"cmd\":\"IDENT\",\"brand\":\"%s\",\"device\":\"%s\",\"rev\":\"%s\",\"gnss\":\"%s\"}",
+               C5C_BRAND_NAME,
+               C5C_DEVICE_ID,
+               C5C_HW_REV,
+               C5C_GNSS_PROFILE);
+    } else {
+      snprintf(ident_line,
+               sizeof(ident_line),
+               "@OK\tIDENT\tbrand=%s,device=%s,rev=%s,gnss=%s",
+               C5C_BRAND_NAME,
+               C5C_DEVICE_ID,
+               C5C_HW_REV,
+               C5C_GNSS_PROFILE);
+    }
+    sendLine(ctx.port, ident_line);
+    return;
+  }
+
   // v2.0 C5+HELLO\tv=2.0... capability negotiation (explicit handover allowed from another port)
   if (ctx.len > 9U && memcmp(ctx.line, "C5+HELLO\t", 9U) == 0) {
     const PortId prev_port = v2_port_;
@@ -1330,6 +1359,8 @@ void ProtoC5Plus::handleLine(const LineContext& ctx, DispatchEffect& effect) {
       if (ctx.port_tx_attached) {
         if (json_mode_) sendLine(ctx.port, "{\"type\":\"ok\",\"cmd\":\"QUIET\"}");
         else sendLine(ctx.port, "@OK\tQUIET");
+        effect.request_quiet = true;
+      } else if (transport_.portBaudRate(kPortUart1) != kC5cUartDefaultBaud) {
         effect.request_quiet = true;
       }
     } else {

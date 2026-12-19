@@ -650,6 +650,197 @@ void test_companion_engine_settings_nvs_persistence() {
   printf("  [PASS] test_companion_engine_settings_nvs_persistence\n");
 }
 
+void test_base01_c5p_evil_extensions_and_baud_fallback() {
+  MemorySettingsHal nvs;
+  MockHal hal;
+  CompanionEngine eng(hal, hal, hal, &nvs);
+  eng.begin();
+  hal.clearOutputs();
+
+  auto feed = [&](PortId p, const char* s) {
+    eng.feedBytes(p, reinterpret_cast<const uint8_t*>(s), strlen(s));
+  };
+
+  // 1. C5P: bare C5+HELLO stays exact 5 columns; C5+IDENT is stateless 3 columns (+ JSON mode)
+  feed(kPortUart1, "C5+HELLO\n");
+  assert(hal.uart_lines_.size() == 1U);
+  assert(hal.uart_lines_[0] == "@OK\tC5P\t1.0\tESP32-C5\t2G,5G\n");
+  assert(eng.activeSessionProtocol() == ProtocolId::None);
+
+  hal.clearOutputs();
+  feed(kPortUart1, "C5+IDENT\n");
+  assert(hal.uart_lines_.size() == 1U);
+  assert(hal.uart_lines_[0] ==
+         std::string("@OK\tIDENT\tbrand=") + C5C_BRAND_NAME +
+             ",device=" + C5C_DEVICE_ID +
+             ",rev=" + C5C_HW_REV +
+             ",gnss=" + C5C_GNSS_PROFILE + "\n");
+  assert(eng.activeSessionProtocol() == ProtocolId::None);
+
+  hal.clearOutputs();
+  feed(kPortUsb, "C5+JSON 1\nC5+IDENT\nC5+JSON 0\n");
+  assert(hal.usb_lines_.size() == 3U);
+  assert(hal.usb_lines_[1] ==
+         std::string("{\"type\":\"ok\",\"cmd\":\"IDENT\",\"brand\":\"") + C5C_BRAND_NAME +
+             "\",\"device\":\"" + C5C_DEVICE_ID +
+             "\",\"rev\":\"" + C5C_HW_REV +
+             "\",\"gnss\":\"" + C5C_GNSS_PROFILE + "\"}\n");
+
+  // 2. C5+ v2.0 HELLO_ACK appends brand/device/rev/gnss and interleaved USB C5+IDENT keeps UART1 session intact
+  hal.clearOutputs();
+  feed(kPortUart1, "C5+HELLO\tv=2.0\thost=adv\n");
+  assert(eng.c5p().v2State() == ProtoC5Plus::V2State::Negotiated);
+  assert(hal.uart_lines_.size() == 1U);
+  const std::string v2_tail =
+      std::string("\tbrand=") + C5C_BRAND_NAME +
+      "\tdevice=" + C5C_DEVICE_ID +
+      "\trev=" + C5C_HW_REV +
+      "\tgnss=" + C5C_GNSS_PROFILE + "\n";
+  assert(hal.uart_lines_[0].size() > v2_tail.size());
+  assert(hal.uart_lines_[0].compare(hal.uart_lines_[0].size() - v2_tail.size(),
+                                    v2_tail.size(), v2_tail) == 0);
+  hal.clearOutputs();
+  feed(kPortUsb, "C5+IDENT\n");
+  assert(hal.usb_lines_.size() == 1U);
+  assert(eng.c5p().v2State() == ProtoC5Plus::V2State::Negotiated);
+  feed(kPortUart1, "C5+QUIET\n");
+  assert(eng.c5p().v2State() == ProtoC5Plus::V2State::Off);
+
+  // 3. Evil IDENT & PING (bare, @SC|<seq>|..., and CMD|...|<seq>) + non-NUL slice safety
+  hal.clearOutputs();
+  feed(kPortUsb, "IDENT\n@SC|11|IDENT\nCMD|IDENT|12\nPING\n@SC|13|PING\nCMD|PING|14\n");
+  assert(hal.usb_lines_.size() == 6U);
+  const std::string ident_body =
+      std::string("|brand=") + C5C_BRAND_NAME +
+      "|device=" + C5C_DEVICE_ID +
+      "|product=" + C5C_PRODUCT_NAME +
+      "|hw=" + C5C_HARDWARE_NAME +
+      "|hwRev=" + C5C_HW_REV +
+      "|fw=" + C5C_FW_VERSION +
+      "|mac=44:BD:8D:DB:49:14" +
+      "|url=" + C5C_FLASH_URL +
+      "|support=" + C5C_SUPPORT_URL +
+      "|gnss=" + C5C_GNSS_PROFILE + "\n";
+  assert(hal.usb_lines_[0] == std::string(C5C_IDENT_PREFIX) + ident_body);
+  assert(hal.usb_lines_[1] == std::string("ACK|IDENT|11") + ident_body);
+  assert(hal.usb_lines_[2] == std::string("ACK|IDENT|12") + ident_body);
+  assert(hal.usb_lines_[3] == std::string("PONG ") + C5C_PONG_KEY + "=" + C5C_FW_VERSION + "\n");
+  assert(hal.usb_lines_[4] ==
+         std::string("ACK|PING|13|pong=1|fw=") + C5C_FW_VERSION +
+             "|device=" + C5C_DEVICE_ID + "|gnss=" + C5C_GNSS_PROFILE + "\n");
+  assert(hal.usb_lines_[5] ==
+         std::string("ACK|PING|14|pong=1|fw=") + C5C_FW_VERSION +
+             "|device=" + C5C_DEVICE_ID + "|gnss=" + C5C_GNSS_PROFILE + "\n");
+
+  // Direct handleLine with non-NUL-terminated buffer slice must not read past ctx.len
+  {
+    hal.clearOutputs();
+    const char raw_not_nul[] = {'@', 'S', 'C', '|', '1', '|', 'C', 'H', 'A', 'N', '_', 'S', 'E', 'T', '|', '3', '6', '9', '9'};
+    LineContext slice_ctx;
+    slice_ctx.port = kPortUsb;
+    slice_ctx.line = raw_not_nul;
+    slice_ctx.len = 17U;  // "@SC|1|CHAN_SET|36" (excludes trailing '9','9')
+    slice_ctx.now_ms = 2000U;
+    slice_ctx.port_tx_attached = true;
+    slice_ctx.is_active_session = false;
+    DispatchEffect eff;
+    IProtocolAdapter* evil_adapter =
+        eng.registry().findMatch("@SC|1|PING", 10U, ProtocolId::None, kPortUsb, 0UL);
+    assert(evil_adapter != nullptr);
+    evil_adapter->handleLine(slice_ctx, eff);
+    assert(hal.usb_lines_.size() == 1U);
+    assert(hal.usb_lines_[0] == "ACK|CHAN_SET|1|band=5G|count=1\n");
+  }
+
+  // 4. Framed @SC|1|CHAN_SET|36,40,44,48 + NVS persistence + negative rejection + @SC|...|CHAN_RESET
+  hal.clearOutputs();
+  feed(kPortUart1, "@SC|1|CHAN_SET|36,40,44,48\n@SC|2|CHAN_LIST\n");
+  assert(hal.uart_lines_.size() == 2U);
+  assert(hal.uart_lines_[0] == "ACK|CHAN_SET|1|band=5G|count=4\n");
+  assert(hal.uart_lines_[1] == "ACK|CHAN_LIST|2|band=5G|count=4|channels=36,40,44,48\n");
+  assert(eng.evil().bandMode() == BandMode::Band5G);
+
+  // Invalid framed CHAN_SET / CHAN_RESET must return ERR and preserve active channels
+  hal.clearOutputs();
+  feed(kPortUart1, "@SC|3|CHAN_SET\n@SC|4|CHAN_SET|\n@SC|5|CHAN_SET|999\n@SC|6|CHAN_RESET|bad\n@SC|7|CHAN_LIST\n");
+  assert(hal.uart_lines_.size() == 5U);
+  assert(hal.uart_lines_[0] == "ERR|CHAN_SET|3|BAD_CHAN|invalid\n");
+  assert(hal.uart_lines_[1] == "ERR|CHAN_SET|4|BAD_CHAN|invalid\n");
+  assert(hal.uart_lines_[2] == "ERR|CHAN_SET|5|BAD_CHAN|invalid\n");
+  assert(hal.uart_lines_[3] == "ERR|CHAN_RESET|6|BAD_ARG|unexpected_payload\n");
+  assert(hal.uart_lines_[4] == "ACK|CHAN_LIST|7|band=5G|count=4|channels=36,40,44,48\n");
+
+  // Reboot another CompanionEngine sharing the same NVS blob -> inferred Band5G persists across reboot
+  {
+    MockHal hal_reboot;
+    CompanionEngine eng_reboot(hal_reboot, hal_reboot, hal_reboot, &nvs);
+    eng_reboot.begin();
+    assert(eng_reboot.evil().bandMode() == BandMode::Band5G);
+  }
+
+  hal.clearOutputs();
+  feed(kPortUart1, "@SC|9|CHAN_RESET\nCMD|CHAN_SET|10|1,6,11\nCMD|CHAN_RESET|11\n");
+  assert(hal.uart_lines_.size() == 3U);
+  assert(hal.uart_lines_[0] == "ACK|CHAN_RESET|9|band=ALL|count=38\n");
+  assert(hal.uart_lines_[1] == "ACK|CHAN_SET|10|band=2G|count=3\n");
+  assert(hal.uart_lines_[2] == "ACK|CHAN_RESET|11|band=ALL|count=38\n");
+
+  // 5. Wired BAUD 230400 (unframed & @SC framed) -> invalid rejection -> QUIET & 30s idle fallback to 115200
+  hal.clearOutputs();
+  feed(kPortUart1, "BAUD 921600\nBAUD 9600\n@SC|20|BAUD\n@SC|21|BAUD|460800\n");
+  assert(hal.uart_lines_.size() == 4U);
+  assert(hal.uart_lines_[0] == "ERR BAD_BAUD 115200|230400\n");
+  assert(hal.uart_lines_[1] == "ERR BAD_BAUD 115200|230400\n");
+  assert(hal.uart_lines_[2] == "ERR|BAUD|20|BAD_BAUD|115200_or_230400\n");
+  assert(hal.uart_lines_[3] == "ERR|BAUD|21|BAD_BAUD|115200_or_230400\n");
+  assert(hal.portBaudRate(kPortUart1) == kC5cUartDefaultBaud);
+
+  // Unframed BAUD 230400 -> QUIET -> 115200
+  hal.clearOutputs();
+  const int flush0 = hal.uart_flush_calls_;
+  feed(kPortUart1, "BAUD 230400\n");
+  assert(hal.uart_lines_.size() == 1U);
+  assert(hal.uart_lines_[0] == "OK BAUD 230400\n");
+  assert(hal.portBaudRate(kPortUart1) == 230400U);
+  assert(hal.uart_lines_at_last_baud_change_ == 1U);
+  assert(hal.uart_flush_at_last_baud_change_ > flush0);
+
+  feed(kPortUart1, "QUIET\n");
+  assert(hal.portBaudRate(kPortUart1) == kC5cUartDefaultBaud);
+  assert(!hal.isUartTxAttached());
+
+  // Framed @SC|22|BAUD|230400 -> @SC|23|QUIET -> 115200
+  hal.clearOutputs();
+  feed(kPortUart1, "@SC|22|BAUD|230400\n");
+  assert(hal.uart_lines_.size() == 1U);
+  assert(hal.uart_lines_[0] == "ACK|BAUD|22|baud=230400\n");
+  assert(hal.portBaudRate(kPortUart1) == 230400U);
+  feed(kPortUart1, "@SC|23|QUIET\n");
+  assert(hal.uart_lines_.size() == 2U);
+  assert(hal.uart_lines_[1] == "ACK|QUIET|23|quiet=1\n");
+  assert(hal.portBaudRate(kPortUart1) == kC5cUartDefaultBaud);
+  assert(!hal.isUartTxAttached());
+
+  // 30s UART1 idle timeout fallback from 230400 -> 115200
+  feed(kPortUart1, "BAUD 230400\n");
+  assert(hal.portBaudRate(kPortUart1) == 230400U);
+  hal.now_ms_ += kC5cUartIdleQuietMs + 100U;
+  eng.tick();
+  assert(hal.portBaudRate(kPortUart1) == kC5cUartDefaultBaud);
+  assert(!hal.isUartTxAttached());
+
+  // FACTORY reset on UART1 at 230400 flushes response and restores 115200
+  feed(kPortUart1, "BAUD 230400\n");
+  assert(hal.portBaudRate(kPortUart1) == 230400U);
+  hal.clearOutputs();
+  feed(kPortUart1, "@SC|24|FACTORY\n");
+  assert(hal.uart_lines_.size() == 1U);
+  assert(hal.uart_lines_[0] == "ACK|FACTORY|24|ok\n");
+  assert(hal.portBaudRate(kPortUart1) == kC5cUartDefaultBaud);
+
+  printf("  [PASS] test_base01_c5p_evil_extensions_and_baud_fallback\n");
+}
+
 #else
 
 void test_compiled_protocol_subset_pruning() {
@@ -744,6 +935,7 @@ int main() {
   test_evil_bg_paced_queue_and_slice_cadence();
   test_bundle_registry_zero_collision_and_arbiter_coordination();
   test_companion_engine_settings_nvs_persistence();
+  test_base01_c5p_evil_extensions_and_baud_fallback();
 #else
   test_compiled_protocol_subset_pruning();
 #endif

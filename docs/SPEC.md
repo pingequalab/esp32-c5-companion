@@ -3,7 +3,7 @@
 > **License: CC0 1.0 Universal (Public Domain Dedication)**
 > Anyone may freely implement, modify, extend, or embed this protocol in any firmware or host software (MIT, Apache-2.0, GPL-3.0, AGPL-3.0, or commercial) without restriction or attribution requirement.
 >
-> **Reference Implementation**: ESP32-C5 Companion v0.3.0 (`src/protocols/proto_c5p.{h,cpp}`). Wire format v1.0.
+> **Reference Implementation**: ESP32-C5 Companion v0.4.0 (`src/protocols/proto_c5p.{h,cpp}`). Wire format v1.0 & v2.0.
 
 ## 1. Transport & Line Discipline
 
@@ -18,7 +18,8 @@
 
 | Command | Arguments | Semantics |
 | :--- | :--- | :--- |
-| `C5+HELLO` | *(none)* | Probe presence and capabilities without starting a scan. |
+| `C5+HELLO` | *(none)* | Probe presence and capabilities without starting a scan (locked 5-column TSV v1.0 handshake). |
+| `C5+IDENT` | *(none)* | Stateless single-shot hardware & GNSS profile query (3-column TSV `@OK\tIDENT\tbrand=...,device=...,rev=...,gnss=...`). |
 | `C5+SCAN` | `[ALL\|2G\|5G]` (default `ALL`) | Acquire `OneShotScan` radio lease and perform a dual-band or single-band Wi-Fi scan (DFS 52–144, 12–14, 169–177 forced passive), then stream results. Returns `@ERR\tBUSY` if a higher-priority foreground lease cannot be preempted (note: the multi-protocol `CompanionEngine` automatically exits a competing foreground session on cross-protocol switch). |
 | `C5+STOP` | *(none)* | Acknowledge stop and release scan lease to allow background operation if idle. |
 | `C5+QUIET` | *(none)* | Acknowledge quiet transition (when TX is attached or on USB) and detach UART1 TX to Hi-Z input (silent if UART1 TX is already detached). |
@@ -28,7 +29,8 @@
 
 ### 3.1 Compact TSV Mode (Default)
 
-- Handshake: `@OK\tC5P\t1.0\tESP32-C5\t2G,5G\n`
+- Handshake (locked 5 columns): `@OK\tC5P\t1.0\tESP32-C5\t2G,5G\n`
+- Identity query (3 columns): `@OK\tIDENT\tbrand=<BRAND>,device=<DEVICE>,rev=<REV>,gnss=<GNSS>\n`
 - Access point record (one per AP):
   `@AP\t<BSSID>\t<CH>\t<RSSI>\t<ENC>\t<SSID>\n`
   - `BSSID`: uppercase colon-separated MAC (`AA:BB:CC:DD:EE:FF`).
@@ -43,6 +45,7 @@
 ### 3.2 Optional JSONL Mode (`C5+JSON 1`)
 
 - Handshake: `{"type":"ok","proto":"C5P","ver":"1.0","chip":"ESP32-C5","bands":["2G","5G"]}\n`
+- Identity: `{"type":"ok","cmd":"IDENT","brand":"<BRAND>","device":"<DEVICE>","rev":"<REV>","gnss":"<GNSS>"}\n`
 - Access point: `{"type":"ap","bssid":"AA:BB:CC:DD:EE:FF","ch":36,"rssi":-58,"enc":"WPA2","ssid":"Lab5G"}\n`
 - Completion: `{"type":"done","count":12}\n`
 - Stop / quiet / mode ack: `{"type":"ok","cmd":"STOP"}\n`, `{"type":"ok","cmd":"QUIET"}\n`, `{"type":"ok","cmd":"JSON","value":1}\n`
@@ -55,8 +58,8 @@ All coexisting protocols evaluate lines strictly case-sensitively with **0 lexic
 | Priority | Protocol | Prefix / Token Rule | Case Rule | Collision Count |
 | :---: | :--- | :--- | :--- | :---: |
 | 10 | Quartermaster v1 | `#HELLO`, `#PLAN`, `#START`, `#STOP`, `#IDENT`, `#LED`, `#BOOTLOADER`, `#REBOOT`, `#HUB`/`#AIR` | `#` prefix + UPPERCASE | 0 |
-| 20 | **C5+ (This Spec)** | `C5+HELLO`, `C5+SCAN [ALL\|2G\|5G]`, `C5+STOP`, `C5+QUIET`, `C5+JSON [0\|1]` | `C5+` prefix | 0 |
-| 30 | Evil V2 UART | `PING`, `IDENT`, `INFO`, `SCAN`, `BAND`, `CHAN`, `START`, `STOP`, `QUIET`, `CMD\|<TYPE>\|<SEQ>` | STRICT UPPERCASE | 0 |
+| 20 | **C5+ (This Spec)** | `C5+HELLO`, `C5+IDENT`, `C5+SCAN [ALL\|2G\|5G]`, `C5+STOP`, `C5+QUIET`, `C5+JSON [0\|1]`, `C5+HELLO\tv=2.0...`, `C5+BAUD\t...` | `C5+` prefix | 0 |
+| 30 | Evil V2 UART | `PING`, `IDENT`, `INFO`, `SCAN`, `BAND`, `CHAN`, `BAUD`, `START`, `STOP`, `QUIET`, `@SC\|<SEQ>\|<TYPE>[\|<PAYLOAD>]`, `CMD\|<TYPE>\|<SEQ>[\|<PAYLOAD>]` | STRICT UPPERCASE | 0 |
 | 40 | M5PORKCHOP | `ping`, `pork_caps`, `scan_networks`, `show_scan_results`, `stop`, `channel_view` | strict lowercase | 0 |
 | 50 | Marauder-Lite | `scanall`, `sniffbeacon`, `sniffprobe`, `stopscan`, `list -a`, `channel`, `wardrive`, `clearlist` | strict lowercase | 0 |
 
@@ -75,7 +78,7 @@ C5+ v2.0 is a 100% backward-compatible extension negotiated from `115200 8N1` AS
 1. **S0 (`BOOT_QUIET_HIZ`)**: `115200 8N1`, `UART1 TX = INPUT (Hi-Z)`.
 2. **S1 (`HELLO_NEGOTIATE`)**:
    - Host sends tab-delimited: `C5+HELLO\tv=2.0[\thost=...\tmax_baud=921600\t...]\n`
-   - Companion replies: `C5+HELLO_ACK\tv=2.0\tfw=<VER>\tcaps=SCAN_2G,SCAN_5G,DFS_PAS,BIN_COBS,SNIFF_EAPOL,SPEC_HIST[,TX_NON_DFS]\treg=<CC>\n`
+   - Companion replies: `C5+HELLO_ACK\tv=2.0\tfw=<VER>\tcaps=SCAN_2G,SCAN_5G,DFS_PAS,BIN_COBS,SNIFF_EAPOL,SPEC_HIST[,TX_NON_DFS]\treg=<CC>\tbrand=<BRAND>\tdevice=<DEVICE>\trev=<REV>\tgnss=<GNSS>\n`
    - Bare `C5+HELLO\n` continues to reply `@OK\tC5P\t1.0\tESP32-C5\t2G,5G\n` without activating a session.
 3. **S2 (`BAUD_2PC_SWITCH`)**:
    - Host sends: `C5+BAUD\t<rate>\t<hex16_token>\n` (`rate` in `{115200, 230400, 460800, 921600}`; `0` also allowed on USB-CDC).

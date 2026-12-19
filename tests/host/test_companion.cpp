@@ -231,11 +231,18 @@ void test_evil_workbench_full_compat() {
 #else
   assert(hal.usb_lines_[0].find("|hwRev=generic|") != std::string::npos);
 #endif
-  // Ensure IDENT tail is never truncated
-  const std::string expected_tail = std::string("|support=") + C5C_SUPPORT_URL + "\n";
+  // Ensure IDENT preserves all 9 existing keys in order and appends trailing |gnss=<profile> without truncation
+  const std::string expected_tail =
+      std::string("|support=") + C5C_SUPPORT_URL + "|gnss=" + C5C_GNSS_PROFILE + "\n";
   assert(hal.usb_lines_[0].size() >= expected_tail.size());
   assert(hal.usb_lines_[0].compare(hal.usb_lines_[0].size() - expected_tail.size(),
                                    expected_tail.size(), expected_tail) == 0);
+#if C5C_BRAND_SCOUT_CAP
+  assert(hal.usb_lines_[0].find("|gnss=AT6668_115200\n") != std::string::npos);
+#else
+  assert(hal.usb_lines_[0].find("|gnss=none\n") != std::string::npos);
+  assert(hal.usb_lines_[0].find("AT6668") == std::string::npos);
+#endif
 #if !C5C_BRAND_SCOUT_CAP
   assert(hal.usb_lines_[0].find("PINGEQUA") == std::string::npos);
   assert(hal.usb_lines_[0].find("pingequa.com") == std::string::npos);
@@ -1782,6 +1789,134 @@ void test_promiscuous_spsc_marauder_live_sniff_and_baud_hook() {
   }
 }
 
+void test_base01_dual_signature_framed_chan_and_baud() {
+  MockHal hal;
+  CompanionEngine eng(hal, hal, hal);
+  eng.begin();
+  hal.clearOutputs();
+
+  // 1. Bare C5+HELLO MUST stay exact 5-column TSV (4 tabs) and remain stateless
+  sendStr(eng, Origin::Uart, "C5+HELLO\n");
+  assert(hal.uart_lines_.size() == 1U);
+  assert(hal.uart_lines_[0] == "@OK\tC5P\t1.0\tESP32-C5\t2G,5G\n");
+  size_t hello_tabs = 0U;
+  for (char c : hal.uart_lines_[0]) {
+    if (c == '\t') hello_tabs++;
+  }
+  assert(hello_tabs == 4U);
+  assert(eng.activeSessionProtocol() == ProtocolId::None);
+
+  // 2. Stateless C5+IDENT MUST return exact 3-column TSV (2 tabs) without activating a session
+  hal.clearOutputs();
+  sendStr(eng, Origin::Uart, "C5+IDENT\n");
+  assert(hal.uart_lines_.size() == 1U);
+  const std::string expected_c5_ident =
+      std::string("@OK\tIDENT\tbrand=") + C5C_BRAND_NAME +
+      ",device=" + C5C_DEVICE_ID +
+      ",rev=" + C5C_HW_REV +
+      ",gnss=" + C5C_GNSS_PROFILE + "\n";
+  assert(hal.uart_lines_[0] == expected_c5_ident);
+  size_t ident_tabs = 0U;
+  for (char c : hal.uart_lines_[0]) {
+    if (c == '\t') ident_tabs++;
+  }
+  assert(ident_tabs == 2U);
+  assert(eng.activeSessionProtocol() == ProtocolId::None);
+#if C5C_BRAND_SCOUT_CAP
+  assert(hal.uart_lines_[0] == "@OK\tIDENT\tbrand=PINGEQUA,device=scout-cap,rev=v1.0,gnss=AT6668_115200\n");
+#else
+  assert(hal.uart_lines_[0].find("gnss=none\n") != std::string::npos);
+  assert(hal.uart_lines_[0].find("PINGEQUA") == std::string::npos);
+#endif
+
+  // 3. C5+HELLO v2.0 ACK appends \tbrand=...\tdevice=...\trev=...\tgnss=...
+  hal.clearOutputs();
+  sendStr(eng, Origin::Uart, "C5+HELLO\tv=2.0\thost=test\n");
+  assert(hal.uart_lines_.size() == 1U);
+  const std::string expected_v2_tail =
+      std::string("\tbrand=") + C5C_BRAND_NAME +
+      "\tdevice=" + C5C_DEVICE_ID +
+      "\trev=" + C5C_HW_REV +
+      "\tgnss=" + C5C_GNSS_PROFILE + "\n";
+  assert(hal.uart_lines_[0].find("C5+HELLO_ACK\tv=2.0\tfw=") == 0U);
+  assert(hal.uart_lines_[0].size() > expected_v2_tail.size());
+  assert(hal.uart_lines_[0].compare(hal.uart_lines_[0].size() - expected_v2_tail.size(),
+                                    expected_v2_tail.size(), expected_v2_tail) == 0);
+  sendStr(eng, Origin::Uart, "C5+QUIET\n");
+  hal.clearOutputs();
+
+  // 4. Evil bare IDENT & framed @SC|<seq>|IDENT preserve exact first 9 keys + 10th gnss= key;
+  //    bare PING stays untouched while framed @SC|<seq>|PING appends |device=...|gnss=...
+  auto splitBar = [](const std::string& s) {
+    std::vector<std::string> out;
+    std::string trimmed = s;
+    if (!trimmed.empty() && trimmed.back() == '\n') trimmed.pop_back();
+    size_t start = 0U;
+    while (start <= trimmed.size()) {
+      size_t bar = trimmed.find('|', start);
+      if (bar == std::string::npos) {
+        out.push_back(trimmed.substr(start));
+        break;
+      }
+      out.push_back(trimmed.substr(start, bar - start));
+      start = bar + 1U;
+    }
+    return out;
+  };
+
+  sendStr(eng, Origin::Usb, "IDENT\n@SC|7|IDENT\nPING\n@SC|8|PING\n");
+  assert(hal.usb_lines_.size() == 4U);
+  const auto bare_toks = splitBar(hal.usb_lines_[0]);
+  assert(bare_toks.size() == 11U);
+  assert(bare_toks[0] == C5C_IDENT_PREFIX);
+  assert(bare_toks[1] == std::string("brand=") + C5C_BRAND_NAME);
+  assert(bare_toks[2] == std::string("device=") + C5C_DEVICE_ID);
+  assert(bare_toks[3] == std::string("product=") + C5C_PRODUCT_NAME);
+  assert(bare_toks[4] == std::string("hw=") + C5C_HARDWARE_NAME);
+  assert(bare_toks[5] == std::string("hwRev=") + C5C_HW_REV);
+  assert(bare_toks[6] == std::string("fw=") + C5C_FW_VERSION);
+  assert(bare_toks[7] == "mac=44:BD:8D:DB:49:14");
+  assert(bare_toks[8] == std::string("url=") + C5C_FLASH_URL);
+  assert(bare_toks[9] == std::string("support=") + C5C_SUPPORT_URL);
+  assert(bare_toks[10] == std::string("gnss=") + C5C_GNSS_PROFILE);
+
+  const auto framed_toks = splitBar(hal.usb_lines_[1]);
+  assert(framed_toks.size() == 13U);
+  assert(framed_toks[0] == "ACK" && framed_toks[1] == "IDENT" && framed_toks[2] == "7");
+  for (size_t k = 1U; k <= 10U; ++k) {
+    assert(framed_toks[k + 2U] == bare_toks[k]);
+  }
+
+  assert(hal.usb_lines_[2] == std::string("PONG ") + C5C_PONG_KEY + "=" + C5C_FW_VERSION + "\n");
+  assert(hal.usb_lines_[3] ==
+         std::string("ACK|PING|8|pong=1|fw=") + C5C_FW_VERSION +
+             "|device=" + C5C_DEVICE_ID + "|gnss=" + C5C_GNSS_PROFILE + "\n");
+
+  // 5. Framed @SC|1|CHAN_SET|36,40,44,48 & @SC|2|CHAN_RESET + BAUD 230400 -> QUIET -> 115200 fallback
+  hal.clearOutputs();
+  sendStr(eng, Origin::Uart, "@SC|1|CHAN_SET|36,40,44,48\n@SC|2|CHAN_LIST\n");
+  assert(containsExact(hal.uart_lines_, "ACK|CHAN_SET|1|band=5G|count=4\n"));
+  assert(containsExact(hal.uart_lines_, "ACK|CHAN_LIST|2|band=5G|count=4|channels=36,40,44,48\n"));
+
+  hal.clearOutputs();
+  sendStr(eng, Origin::Uart, "@SC|3|CHAN_RESET\n");
+  assert(containsExact(hal.uart_lines_, "ACK|CHAN_RESET|3|band=ALL|count=38\n"));
+
+  hal.clearOutputs();
+  const int flush_before = hal.uart_flush_calls_;
+  sendStr(eng, Origin::Uart, "BAUD 230400\n");
+  assert(containsExact(hal.uart_lines_, "OK BAUD 230400\n"));
+  assert(hal.portBaudRate(kPortUart1) == 230400U);
+  assert(hal.uart_lines_at_last_baud_change_ == 1U);
+  assert(hal.uart_flush_at_last_baud_change_ > flush_before);
+
+  sendStr(eng, Origin::Uart, "QUIET\n");
+  assert(hal.portBaudRate(kPortUart1) == kC5cUartDefaultBaud);
+#if C5C_UART1_QUIET_HIZ
+  assert(!hal.isUartTxAttached());
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -1798,6 +1933,7 @@ int main() {
   RUN_TEST(test_boot_rf_recal_self_heal_and_guards);
   RUN_TEST(test_async_nonblocking_scan_and_millisecond_interrupt);
   RUN_TEST(test_promiscuous_spsc_marauder_live_sniff_and_baud_hook);
+  RUN_TEST(test_base01_dual_signature_framed_chan_and_baud);
 
   printf("\nALL %d HOST UNIT TEST SUITES PASSED.\n", g_tests_run);
   return 0;

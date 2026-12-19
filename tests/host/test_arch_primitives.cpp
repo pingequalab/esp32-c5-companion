@@ -475,6 +475,7 @@ void test_format_helpers_and_generated_board_macros() {
   assert(strcmp(C5C_QM_BOARD_NAME, "scout-cap") == 0);
   assert(strcmp(C5C_QM_CAPABILITIES, "wifi24+wifi5+compat+noled") == 0);
   assert(strcmp(C5C_HW_REV, "v1.0") == 0);
+  assert(strcmp(C5C_GNSS_PROFILE, "AT6668_115200") == 0);
   assert(C5C_BRAND_SCOUT_CAP == 1);
 #elif defined(C5C_TARGET_CARDPUTER_ADV_EXT_CAP)
   assert(strcmp(C5C_TARGET_NAME, "cardputer-adv-ext-cap") == 0);
@@ -482,20 +483,24 @@ void test_format_helpers_and_generated_board_macros() {
   assert(strcmp(C5C_QM_BOARD_NAME, "c5") == 0);
   assert(strcmp(C5C_QM_CAPABILITIES, "wifi24+wifi5+compat+noled") == 0);
   assert(strcmp(C5C_HW_REV, "generic") == 0);
+  assert(strcmp(C5C_GNSS_PROFILE, "none") == 0);
   assert(C5C_BRAND_SCOUT_CAP == 0);
 #elif defined(C5C_TARGET_ESP32_C5_DEVKITC_1)
   assert(strcmp(C5C_TARGET_NAME, "esp32-c5-devkitc-1") == 0);
   assert(C5C_UART1_RX_PIN == 4 && C5C_UART1_TX_PIN == 5 && C5C_UART1_QUIET_HIZ == 0);
   assert(C5C_LED_KIND == C5C_LED_KIND_WS2812 && C5C_LED_PIN == 27);
   assert(strcmp(C5C_HW_REV, "generic") == 0);
+  assert(strcmp(C5C_GNSS_PROFILE, "none") == 0);
 #elif defined(C5C_TARGET_SEEED_XIAO_ESP32C5)
   assert(strcmp(C5C_TARGET_NAME, "seeed-xiao-esp32c5") == 0);
   assert(C5C_UART1_RX_PIN == 12 && C5C_UART1_TX_PIN == 11 && C5C_LED_ACTIVE_LOW == 1);
   assert(strcmp(C5C_HW_REV, "generic") == 0);
+  assert(strcmp(C5C_GNSS_PROFILE, "none") == 0);
 #elif defined(C5C_TARGET_WAVESHARE_C5_WIFI6_KIT)
   assert(strcmp(C5C_TARGET_NAME, "waveshare-c5-wifi6-kit") == 0);
   assert(C5C_UART1_RX_PIN == 4 && C5C_UART1_TX_PIN == 5 && C5C_UART1_RX_PIN != 6);
   assert(strcmp(C5C_HW_REV, "generic") == 0);
+  assert(strcmp(C5C_GNSS_PROFILE, "none") == 0);
 #else
   #error "Unexpected target in test_arch_primitives"
 #endif

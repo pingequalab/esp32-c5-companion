@@ -19,7 +19,8 @@
     "flash_mb": 4,
     "psram_mb": 0,
     "hardware_name": "ESP32-C5HF4-4MB",
-    "hw_rev": "v1.0"
+    "hw_rev": "v1.0",
+    "gnss_profile": "AT6668_115200"
   },
   "identity": {
     "ident_prefix": "PINGEQUA",

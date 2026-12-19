@@ -36,6 +36,103 @@ void sanitizeSsidAscii(const ApRecord& ap, char* out, size_t out_cap) {
   fmt::sanitizeAscii(ap.ssid, ap.ssid_len, out, out_cap, "|");
 }
 
+struct ParsedEvilFrame {
+  MatchResult match = MatchResult::NoMatch;
+  uint8_t     seq = 0U;
+  const char* type_ptr = nullptr;
+  size_t      type_len = 0U;
+  const char* payload_ptr = nullptr;
+  size_t      payload_len = 0U;
+};
+
+bool parseSeqByteSlice(const char* s, size_t len, uint8_t* out_seq) {
+  if (!s || len == 0U || len > 3U) return false;
+  uint32_t v = 0U;
+  for (size_t i = 0U; i < len; ++i) {
+    if (s[i] < '0' || s[i] > '9') return false;
+    v = v * 10U + static_cast<uint32_t>(s[i] - '0');
+  }
+  if (v > 255U) return false;
+  if (out_seq) *out_seq = static_cast<uint8_t>(v);
+  return true;
+}
+
+bool matchKnownEvilFramedType(const char* t, size_t tlen, bool* out_is_quiet) {
+  const bool is_quiet = fmt::strEq(t, tlen, "QUIET");
+  if (out_is_quiet) *out_is_quiet = is_quiet;
+  return is_quiet ||
+         fmt::strEq(t, tlen, "PING") || fmt::strEq(t, tlen, "IDENT") || fmt::strEq(t, tlen, "WHOAMI") ||
+         fmt::strEq(t, tlen, "INFO") || fmt::strEq(t, tlen, "CONFIG") || fmt::strEq(t, tlen, "HELP") ||
+         fmt::strEq(t, tlen, "START") || fmt::strEq(t, tlen, "STOP") ||
+         fmt::strEq(t, tlen, "SCAN") || fmt::strEq(t, tlen, "SCAN_ALL") || fmt::strEq(t, tlen, "LIST") ||
+         fmt::strEq(t, tlen, "CHAN_LIST") || fmt::strEq(t, tlen, "CHANNELS") ||
+         fmt::strEq(t, tlen, "CHAN_SET") || fmt::strEq(t, tlen, "CHAN_RESET") ||
+         fmt::strEq(t, tlen, "BAUD") ||
+         fmt::strEq(t, tlen, "FACTORY") || fmt::strEq(t, tlen, "RESET");
+}
+
+ParsedEvilFrame parseEvilFramedLine(const char* s, size_t len) {
+  ParsedEvilFrame res;
+  if (!s || len < 6U) return res;
+  const char* const end = s + len;
+
+  if (fmt::strStartsWith(s, len, "CMD|")) {
+    // Legacy framed form: CMD|<TYPE>|<SEQ>[|<PAYLOAD>]
+    const char* p1 = s + 4U;
+    const char* bar1 = static_cast<const char*>(memchr(p1, '|', static_cast<size_t>(end - p1)));
+    if (!bar1 || bar1 == p1) return res;
+    const size_t tlen = static_cast<size_t>(bar1 - p1);
+    bool is_quiet = false;
+    if (!matchKnownEvilFramedType(p1, tlen, &is_quiet)) return res;
+
+    const char* p2 = bar1 + 1U;
+    if (p2 >= end) return res;
+    const char* bar2 = static_cast<const char*>(memchr(p2, '|', static_cast<size_t>(end - p2)));
+    const char* seq_end = bar2 ? bar2 : end;
+    uint8_t seq_v = 0U;
+    if (!parseSeqByteSlice(p2, static_cast<size_t>(seq_end - p2), &seq_v)) return res;
+
+    res.match = is_quiet ? MatchResult::MatchQuiet : MatchResult::Match;
+    res.seq = seq_v;
+    res.type_ptr = p1;
+    res.type_len = tlen;
+    if (bar2) {
+      res.payload_ptr = bar2 + 1U;
+      res.payload_len = static_cast<size_t>(end - (bar2 + 1U));
+    }
+    return res;
+  }
+
+  if (fmt::strStartsWith(s, len, "@SC|")) {
+    // Canonical Evil V2 framed form: @SC|<SEQ>|<TYPE>[|<PAYLOAD>]
+    const char* p1 = s + 4U;
+    const char* bar1 = static_cast<const char*>(memchr(p1, '|', static_cast<size_t>(end - p1)));
+    if (!bar1 || bar1 == p1) return res;
+    uint8_t seq_v = 0U;
+    if (!parseSeqByteSlice(p1, static_cast<size_t>(bar1 - p1), &seq_v)) return res;
+
+    const char* p2 = bar1 + 1U;
+    if (p2 >= end) return res;
+    const char* bar2 = static_cast<const char*>(memchr(p2, '|', static_cast<size_t>(end - p2)));
+    const char* type_end = bar2 ? bar2 : end;
+    const size_t tlen = static_cast<size_t>(type_end - p2);
+    bool is_quiet = false;
+    if (!matchKnownEvilFramedType(p2, tlen, &is_quiet)) return res;
+
+    res.match = is_quiet ? MatchResult::MatchQuiet : MatchResult::Match;
+    res.seq = seq_v;
+    res.type_ptr = p2;
+    res.type_len = tlen;
+    if (bar2) {
+      res.payload_ptr = bar2 + 1U;
+      res.payload_len = static_cast<size_t>(end - (bar2 + 1U));
+    }
+    return res;
+  }
+
+  return res;
+}
+
 }  // namespace
 
 ProtoEvil::ProtoEvil(RadioCore& radio,
@@ -67,35 +164,7 @@ const ProtocolDescriptor& ProtoEvil::descriptor() const {
 }
 
 MatchResult ProtoEvil::matchFramedCmd(const char* s, size_t len) {
-  if (!fmt::strStartsWith(s, len, "CMD|")) return MatchResult::NoMatch;
-  const char* p1 = s + 4;
-  const char* end = s + len;
-  const char* bar1 = static_cast<const char*>(memchr(p1, '|', static_cast<size_t>(end - p1)));
-  if (!bar1 || bar1 == p1) return MatchResult::NoMatch;
-  const size_t tlen = static_cast<size_t>(bar1 - p1);
-  const bool is_quiet = fmt::strEq(p1, tlen, "QUIET");
-  const bool known_type =
-      is_quiet ||
-      fmt::strEq(p1, tlen, "PING") || fmt::strEq(p1, tlen, "IDENT") || fmt::strEq(p1, tlen, "WHOAMI") ||
-      fmt::strEq(p1, tlen, "INFO") || fmt::strEq(p1, tlen, "CONFIG") || fmt::strEq(p1, tlen, "HELP") ||
-      fmt::strEq(p1, tlen, "START") || fmt::strEq(p1, tlen, "STOP") ||
-      fmt::strEq(p1, tlen, "SCAN") || fmt::strEq(p1, tlen, "SCAN_ALL") || fmt::strEq(p1, tlen, "LIST") ||
-      fmt::strEq(p1, tlen, "CHAN_LIST") || fmt::strEq(p1, tlen, "CHANNELS") ||
-      fmt::strEq(p1, tlen, "FACTORY") || fmt::strEq(p1, tlen, "RESET");
-  if (!known_type) return MatchResult::NoMatch;
-
-  const char* p2 = bar1 + 1;
-  if (p2 >= end) return MatchResult::NoMatch;
-  const char* bar2 = static_cast<const char*>(memchr(p2, '|', static_cast<size_t>(end - p2)));
-  const char* seq_end = bar2 ? bar2 : end;
-  if (seq_end == p2 || (seq_end - p2) > 3) return MatchResult::NoMatch;
-  uint32_t seq_v = 0;
-  for (const char* q = p2; q < seq_end; ++q) {
-    if (*q < '0' || *q > '9') return MatchResult::NoMatch;
-    seq_v = seq_v * 10U + static_cast<uint32_t>(*q - '0');
-  }
-  if (seq_v > 255U) return MatchResult::NoMatch;
-  return is_quiet ? MatchResult::MatchQuiet : MatchResult::Match;
+  return parseEvilFramedLine(s, len).match;
 }
 
 MatchResult ProtoEvil::matchLine(const char* line,
@@ -149,7 +218,8 @@ MatchResult ProtoEvil::matchLine(const char* line,
     return MatchResult::Match;
   }
 
-  if (fmt::strStartsWith(line, len, "CHAN SET ") ||
+  if (fmt::strStartsWith(line, len, "BAUD ") ||
+      fmt::strStartsWith(line, len, "CHAN SET ") ||
       fmt::strStartsWith(line, len, "CHAN ADD ") ||
       fmt::strStartsWith(line, len, "MULTI CHAN_SET ") ||
       fmt::strStartsWith(line, len, "WARD HISTORY ") ||
@@ -431,7 +501,7 @@ void ProtoEvil::sendIdent(PortId target, bool framed, uint8_t seq) {
   formatMacUpper(mac, mac_str);
   if (framed) {
     sendFmt(target,
-            "ACK|IDENT|%u|brand=%s|device=%s|product=%s|hw=%s|hwRev=%s|fw=%s|mac=%s|url=%s|support=%s",
+            "ACK|IDENT|%u|brand=%s|device=%s|product=%s|hw=%s|hwRev=%s|fw=%s|mac=%s|url=%s|support=%s|gnss=%s",
             static_cast<unsigned>(seq),
             C5C_BRAND_NAME,
             C5C_DEVICE_ID,
@@ -441,10 +511,11 @@ void ProtoEvil::sendIdent(PortId target, bool framed, uint8_t seq) {
             C5C_FW_VERSION,
             mac_str,
             C5C_FLASH_URL,
-            C5C_SUPPORT_URL);
+            C5C_SUPPORT_URL,
+            C5C_GNSS_PROFILE);
   } else {
     sendFmt(target,
-            "%s|brand=%s|device=%s|product=%s|hw=%s|hwRev=%s|fw=%s|mac=%s|url=%s|support=%s",
+            "%s|brand=%s|device=%s|product=%s|hw=%s|hwRev=%s|fw=%s|mac=%s|url=%s|support=%s|gnss=%s",
             C5C_IDENT_PREFIX,
             C5C_BRAND_NAME,
             C5C_DEVICE_ID,
@@ -454,7 +525,8 @@ void ProtoEvil::sendIdent(PortId target, bool framed, uint8_t seq) {
             C5C_FW_VERSION,
             mac_str,
             C5C_FLASH_URL,
-            C5C_SUPPORT_URL);
+            C5C_SUPPORT_URL,
+            C5C_GNSS_PROFILE);
   }
 }
 
@@ -587,53 +659,40 @@ void ProtoEvil::sendScanList(PortId target, bool framed, uint8_t seq) {
 
 void ProtoEvil::sendHelp(PortId target) {
   sendLine(target, "Commands:");
-  sendLine(target, "  PING | IDENT | INFO | HELP | QUIET");
+  sendLine(target, "  PING | IDENT | INFO | HELP | QUIET | BAUD 115200|230400");
   sendLine(target, "  START | STOP | SCAN | SCAN ALL | LIST");
   sendLine(target, "  BAND ALL|2G|5G | CHAN LIST|CHANNELS|SET|ADD|RESET");
   sendLine(target, "  WARD ON|OFF | SCANMODE FAST|FULL | ESPNOW INFO | FACTORY");
 }
 
 void ProtoEvil::handleLine(const LineContext& ctx, DispatchEffect& effect) {
-  if (!ctx.line || ctx.len == 0) return;
-  const char* line = ctx.line;
+  if (!ctx.line || ctx.len == 0 || ctx.len >= kC5cMaxLineBytes) return;
+  char line_z[kC5cMaxLineBytes];
+  memcpy(line_z, ctx.line, ctx.len);
+  line_z[ctx.len] = '\0';
+  const char* line = line_z;
   const size_t len = ctx.len;
   const PortId port = ctx.port;
 
-  // Support framed CMD|<TYPE>|<SEQ>[|<PAYLOAD>]
+  // Support framed @SC|<SEQ>|<TYPE>[|<PAYLOAD>] and CMD|<TYPE>|<SEQ>[|<PAYLOAD>]
   bool framed = false;
   uint8_t seq = 0;
   char ftype[24] = {0};
-  char fpayload[160] = {0};
+  char fpayload[kC5cMaxLineBytes] = {0};
+  bool has_fpayload = false;
 
-  if (fmt::strStartsWith(line, len, "CMD|")) {
+  if (fmt::strStartsWith(line, len, "@SC|") || fmt::strStartsWith(line, len, "CMD|")) {
+    const ParsedEvilFrame pf = parseEvilFramedLine(line, len);
+    if (pf.match == MatchResult::NoMatch || pf.type_len >= sizeof(ftype)) return;
     framed = true;
-    const char* p1 = line + 4;
-    const char* bar1 = strchr(p1, '|');
-    if (!bar1) return;
-    const size_t tlen = static_cast<size_t>(bar1 - p1);
-    if (tlen == 0 || tlen >= sizeof(ftype)) return;
-    memcpy(ftype, p1, tlen);
-    ftype[tlen] = '\0';
-
-    const char* p2 = bar1 + 1;
-    const char* bar2 = strchr(p2, '|');
-    char seq_buf[8] = {0};
-    if (bar2) {
-      const size_t slen = static_cast<size_t>(bar2 - p2);
-      if (slen == 0 || slen >= sizeof(seq_buf)) return;
-      memcpy(seq_buf, p2, slen);
-      const size_t plen = strlen(bar2 + 1);
-      const size_t cp = (plen < sizeof(fpayload) - 1U) ? plen : (sizeof(fpayload) - 1U);
-      memcpy(fpayload, bar2 + 1, cp);
-      fpayload[cp] = '\0';
-    } else {
-      const size_t slen = strlen(p2);
-      if (slen == 0 || slen >= sizeof(seq_buf)) return;
-      memcpy(seq_buf, p2, slen);
+    seq = pf.seq;
+    memcpy(ftype, pf.type_ptr, pf.type_len);
+    ftype[pf.type_len] = '\0';
+    if (pf.payload_ptr && pf.payload_len < sizeof(fpayload)) {
+      has_fpayload = true;
+      memcpy(fpayload, pf.payload_ptr, pf.payload_len);
+      fpayload[pf.payload_len] = '\0';
     }
-    uint32_t seq_val = 0;
-    if (!parseStrictUint(seq_buf, &seq_val) || seq_val > 255U) return;
-    seq = static_cast<uint8_t>(seq_val);
   }
 
   // QUIET (strict pipelined two-step quiet behavior for adv-qc-jig v1.3.0)
@@ -646,6 +705,8 @@ void ProtoEvil::handleLine(const LineContext& ctx, DispatchEffect& effect) {
         } else {
           sendLine(port, "OK QUIET");
         }
+        effect.request_quiet = true;
+      } else if (transport_.portBaudRate(kPortUart1) != kC5cUartDefaultBaud) {
         effect.request_quiet = true;
       }
       // If port_tx_attached == false: 0 bytes emitted!
@@ -660,8 +721,41 @@ void ProtoEvil::handleLine(const LineContext& ctx, DispatchEffect& effect) {
 
   // PING
   if ((!framed && fmt::strEq(line, len, "PING")) || (framed && fmt::strEqZ(ftype, "PING"))) {
-    if (framed) sendFmt(port, "ACK|PING|%u|pong=1|fw=%s", static_cast<unsigned>(seq), C5C_FW_VERSION);
-    else sendFmt(port, "PONG %s=%s", C5C_PONG_KEY, C5C_FW_VERSION);
+    if (framed) {
+      sendFmt(port,
+              "ACK|PING|%u|pong=1|fw=%s|device=%s|gnss=%s",
+              static_cast<unsigned>(seq),
+              C5C_FW_VERSION,
+              C5C_DEVICE_ID,
+              C5C_GNSS_PROFILE);
+    } else {
+      sendFmt(port, "PONG %s=%s", C5C_PONG_KEY, C5C_FW_VERSION);
+    }
+    return;
+  }
+
+  // BAUD <115200|230400> (wired UART high-speed switching with automatic QUIET/idle fallback to 115200)
+  if ((!framed && fmt::strStartsWith(line, len, "BAUD ")) ||
+      (framed && fmt::strEqZ(ftype, "BAUD"))) {
+    const char* arg = framed ? (has_fpayload ? fpayload : "") : (line + 5);
+    uint32_t req_baud = 0U;
+    if (arg[0] != '\0' && parseStrictUint(arg, &req_baud) &&
+        (req_baud == 115200U || req_baud == 230400U)) {
+      if (framed) {
+        sendFmt(port, "ACK|BAUD|%u|baud=%lu",
+                static_cast<unsigned>(seq),
+                static_cast<unsigned long>(req_baud));
+      } else {
+        sendFmt(port, "OK BAUD %lu", static_cast<unsigned long>(req_baud));
+      }
+      effect.request_baud_rate = req_baud;
+    } else {
+      if (framed) {
+        sendFmt(port, "ERR|BAUD|%u|BAD_BAUD|115200_or_230400", static_cast<unsigned>(seq));
+      } else {
+        sendLine(port, "ERR BAD_BAUD 115200|230400");
+      }
+    }
     return;
   }
 
@@ -700,6 +794,9 @@ void ProtoEvil::handleLine(const LineContext& ctx, DispatchEffect& effect) {
     sys_.factoryResetStorage();
     if (framed) sendFmt(port, "ACK|FACTORY|%u|ok", static_cast<unsigned>(seq));
     else sendLine(port, "Factory reset. All state cleared.");
+    if (port == kPortUart1 && transport_.portBaudRate(kPortUart1) != kC5cUartDefaultBaud) {
+      effect.request_baud_rate = kC5cUartDefaultBaud;
+    }
     return;
   }
 
@@ -743,10 +840,22 @@ void ProtoEvil::handleLine(const LineContext& ctx, DispatchEffect& effect) {
     sendChannelList(port, framed, seq);
     return;
   }
-  if (!framed && fmt::strEq(line, len, "CHAN RESET")) {
+  if ((!framed && fmt::strEq(line, len, "CHAN RESET")) ||
+      (framed && fmt::strEqZ(ftype, "CHAN_RESET"))) {
+    if (framed && has_fpayload && fpayload[0] != '\0') {
+      sendFmt(port, "ERR|CHAN_RESET|%u|BAD_ARG|unexpected_payload", static_cast<unsigned>(seq));
+      return;
+    }
     resetActiveChannelsForBand(BandMode::All);
     persistSettings();
-    sendLine(port, "Channels reset.");
+    if (framed) {
+      sendFmt(port,
+              "ACK|CHAN_RESET|%u|band=ALL|count=%u",
+              static_cast<unsigned>(seq),
+              static_cast<unsigned>(active_channel_count_));
+    } else {
+      sendLine(port, "Channels reset.");
+    }
     return;
   }
   if (!framed && fmt::strEq(line, len, "CHAN CLEAR")) {
@@ -758,14 +867,31 @@ void ProtoEvil::handleLine(const LineContext& ctx, DispatchEffect& effect) {
     sendLine(port, "Channels cleared.");
     return;
   }
-  if (!framed && (fmt::strStartsWith(line, len, "CHAN SET ") ||
-                  fmt::strStartsWith(line, len, "MULTI CHAN_SET "))) {
-    const char* arg = fmt::strStartsWith(line, len, "CHAN SET ") ? (line + 9) : (line + 15);
-    if (parseChannelCsv(arg, true)) {
+  if ((!framed && (fmt::strStartsWith(line, len, "CHAN SET ") ||
+                   fmt::strStartsWith(line, len, "MULTI CHAN_SET "))) ||
+      (framed && fmt::strEqZ(ftype, "CHAN_SET"))) {
+    const char* arg = framed
+                          ? (has_fpayload ? fpayload : "")
+                          : (fmt::strStartsWith(line, len, "CHAN SET ") ? (line + 9) : (line + 15));
+    if (arg[0] != '\0' && parseChannelCsv(arg, true)) {
       persistSettings();
-      sendLine(port, "Channels set.");
+      if (framed) {
+        const char* band_str = (band_mode_ == BandMode::All) ? "ALL"
+                             : (band_mode_ == BandMode::Band2G) ? "2G" : "5G";
+        sendFmt(port,
+                "ACK|CHAN_SET|%u|band=%s|count=%u",
+                static_cast<unsigned>(seq),
+                band_str,
+                static_cast<unsigned>(active_channel_count_));
+      } else {
+        sendLine(port, "Channels set.");
+      }
     } else {
-      sendLine(port, "ERR BAD_CHAN invalid");
+      if (framed) {
+        sendFmt(port, "ERR|CHAN_SET|%u|BAD_CHAN|invalid", static_cast<unsigned>(seq));
+      } else {
+        sendLine(port, "ERR BAD_CHAN invalid");
+      }
     }
     return;
   }
