@@ -1687,11 +1687,13 @@ void test_qm02_ondemand_nimble_200ms_stagger_and_512_ble_dedup() {
   // Part E: Runtime <48KiB watchdog degradation + full teardown on all exits
   // -------------------------------------------------------------------------
   {
+    // Realistic ESP32-C5 4MB no-PSRAM heap profile: ~79 KiB free / ~61 KiB largest pre-BLE,
+    // ~38.5 KiB NimBLE cost -> ~40.5 KiB free / ~23.5 KiB largest post-BLE MUST stay active!
     MockHal hal;
     hal.ble_observer_supported_ = true;
-    hal.ble_heap_cost_bytes_ = 20000U;
-    hal.free_heap_ = 160000U;
-    hal.largest_free_block_override_ = 100000;
+    hal.ble_heap_cost_bytes_ = 38500U;
+    hal.free_heap_ = 79000U;
+    hal.largest_free_block_override_ = 61000;
     const uint8_t ap_mac[6] = {0xAA, 0x00, 0x00, 0x00, 0x00, 0x02};
     hal.canned_aps_.push_back(MockHal::makeAp(ap_mac, "AliveWifi", 6, -50));
 
@@ -1701,15 +1703,33 @@ void test_qm02_ondemand_nimble_200ms_stagger_and_512_ble_dedup() {
     eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>(p_on), strlen(p_on));
     assert(hal.ble_observer_active_ && eng.qm().isBleActive());
 
-    // Drop largest contiguous block below 48 KiB at runtime -> BLE unloads, @L emitted, @H drops +ble, Wi-Fi survives!
-    hal.largest_free_block_override_ = 49151;
+    // First verify realistic post-BLE fragmentation (~23.5 KiB largest block, >= 12 KiB runtime floor) stays active
+    {
+      MockHal rh;
+      rh.ble_observer_supported_ = true;
+      rh.ble_heap_cost_bytes_ = 38500U;
+      rh.free_heap_ = 79000U;
+      rh.largest_free_block_override_ = 61000;
+      CompanionEngine reng(rh, rh, rh);
+      reng.begin();
+      reng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>(p_on), strlen(p_on));
+      assert(rh.ble_observer_active_ && reng.qm().isBleActive());
+      rh.largest_free_block_override_ = 23500;
+      rh.now_ms_ += 60U;
+      reng.tick();
+      assert(rh.ble_observer_active_ && reng.qm().isBleActive());
+      assert(!reng.qm().isBleDisabledLowMem());
+    }
+
+    // Drop largest contiguous block below 12 KiB runtime floor -> BLE unloads, @L emitted, @H drops +ble, Wi-Fi survives!
+    hal.largest_free_block_override_ = 12287;
     hal.clearOutputs();
     hal.now_ms_ += 60U;
     eng.tick();
     assert(!hal.ble_observer_active_ && !eng.qm().isBleActive());
     assert(eng.qm().isBleDisabledLowMem());
     assert(hal.ble_stop_calls_ == 1);
-    assert(hal.free_heap_ == 160000U);  // Heap 100% reclaimed
+    assert(hal.free_heap_ == 79000U);  // Heap 100% reclaimed
     assert(hasPrefix(hal.usb_lines_, "@W,"));
     bool saw_rt_log = false;
     for (const auto& l : hal.usb_lines_) {
@@ -1719,6 +1739,25 @@ void test_qm02_ondemand_nimble_200ms_stagger_and_512_ble_dedup() {
     hal.clearOutputs();
     eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>("#HELLO\n"), 7);
     assert(hal.usb_lines_[1].find("+ble,") == std::string::npos);
+
+    // Also verify runtime free-heap floor (< 24 KiB) independently triggers unload
+    {
+      MockHal fh;
+      fh.ble_observer_supported_ = true;
+      fh.ble_heap_cost_bytes_ = 38500U;
+      fh.free_heap_ = 79000U;
+      fh.largest_free_block_override_ = 61000;
+      CompanionEngine feng(fh, fh, fh);
+      feng.begin();
+      feng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>(p_on), strlen(p_on));
+      assert(fh.ble_observer_active_ && feng.qm().isBleActive());
+      fh.largest_free_block_override_ = 20000;
+      fh.free_heap_ = 24575U;
+      fh.now_ms_ += 60U;
+      feng.tick();
+      assert(!fh.ble_observer_active_ && !feng.qm().isBleActive());
+      assert(feng.qm().isBleDisabledLowMem());
+    }
 
     // Exit checks: #STOP, #PLAN ble=0, 30s timeout, arbiter preemption (PING), #REBOOT
     auto checkTeardown = [&](const char* trigger_cmd, uint32_t advance_ms, bool preempt) {
@@ -1749,12 +1788,12 @@ void test_qm02_ondemand_nimble_200ms_stagger_and_512_ble_dedup() {
     checkTeardown(nullptr, 0U, true);
     checkTeardown("#REBOOT\n", 0U, false);
 
-    // Mid-BLE-window runtime <48KiB drop drains tail frames, unloads BLE, and advances slice cleanly
+    // Mid-BLE-window runtime <12KiB drop drains tail frames, unloads BLE, and advances slice cleanly
     MockHal wh;
     wh.ble_observer_supported_ = true;
-    wh.ble_heap_cost_bytes_ = 20000U;
-    wh.free_heap_ = 160000U;
-    wh.largest_free_block_override_ = 100000;
+    wh.ble_heap_cost_bytes_ = 38500U;
+    wh.free_heap_ = 79000U;
+    wh.largest_free_block_override_ = 61000;
     const uint8_t w_bmac[6] = {0xAA, 0xBB, 0x00, 0x00, 0x00, 0x09};
     CompanionEngine weng(wh, wh, wh);
     weng.begin();
@@ -1764,7 +1803,7 @@ void test_qm02_ondemand_nimble_200ms_stagger_and_512_ble_dedup() {
     weng.tick();  // slice 0 completes -> enters 200ms BLE window
     assert(weng.qm().isBleWindowPending());
     wh.pushMockBleFrame(w_bmac, 0U, -62, kBleAdvEvtInd, nullptr, 0U);
-    wh.largest_free_block_override_ = 49151;
+    wh.largest_free_block_override_ = 12287;
     wh.clearOutputs();
     wh.now_ms_ += 20U;
     weng.tick();

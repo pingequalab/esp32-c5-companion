@@ -261,7 +261,8 @@ bool ProtoQuartermaster::checkBleAdmissionHeap() const {
 }
 
 bool ProtoQuartermaster::checkBleRuntimeHeap() const {
-  return sys_.largestFreeBlockBytes() >= kBleMinLargestBlockBytes;
+  return sys_.largestFreeBlockBytes() >= kBleRuntimeMinLargestBlockBytes &&
+         sys_.freeHeapBytes() >= kBleRuntimeMinFreeHeapBytes;
 }
 
 void ProtoQuartermaster::teardownBleObserver() {
@@ -289,7 +290,12 @@ void ProtoQuartermaster::tryActivateBleObserver(PortId target) {
     return;
   }
   if (!radio_.startBleObserver()) {
-    degradeBleLowMemory(target);
+    if (!checkBleAdmissionHeap()) {
+      degradeBleLowMemory(target);
+    } else {
+      teardownBleObserver();
+      emitLog(target, "ble disabled: init failed");
+    }
     return;
   }
   ble_active_ = true;

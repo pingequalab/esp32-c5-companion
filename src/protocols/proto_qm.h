@@ -58,9 +58,13 @@ struct QmScanSlice {
 class ProtoQuartermaster final : public IProtocolAdapter {
  public:
   static constexpr uint8_t  kMaxSlices = 5U;
-  static constexpr uint32_t kBleMinLargestBlockBytes = 49152UL;  // 48 KiB
-  static constexpr uint32_t kBleMinFreeHeapBytes     = 65536UL;  // 64 KiB
-  static constexpr uint16_t kBleSliceDurationMs      = 200U;     // 200 ms stagger window
+  // Pre-start admission watermark (ensures headroom for ~38 KiB on-demand NimBLE bring-up)
+  static constexpr uint32_t kBleMinLargestBlockBytes        = 49152UL;  // 48 KiB
+  static constexpr uint32_t kBleMinFreeHeapBytes            = 65536UL;  // 64 KiB
+  // Post-start runtime safety floor (HIL-calibrated on ESP32-C5 4MB no-PSRAM: ~40.5 KiB free / ~23.5 KiB largest block)
+  static constexpr uint32_t kBleRuntimeMinLargestBlockBytes = 12288UL;  // 12 KiB
+  static constexpr uint32_t kBleRuntimeMinFreeHeapBytes     = 24576UL;  // 24 KiB
+  static constexpr uint16_t kBleSliceDurationMs             = 200U;     // 200 ms stagger window
   static constexpr uint8_t  kBleMetaAddrRandom       = (1U << 0);
   static constexpr uint8_t  kBleMetaReportedName     = (1U << 1);
   static constexpr uint8_t  kBleMetaReportedMfg      = (1U << 2);

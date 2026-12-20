@@ -901,12 +901,12 @@ bool Esp32C5Hal::startBleObserver() {
     return false;
   }
 
-  if (!btStartMode(BT_MODE_BLE)) {
-    free(ring);
-    return false;
-  }
-
-  if (nimble_port_init() != ESP_OK) {
+  // NOTE: Under ESP-IDF 5.x NimBLE (arduino-esp32 3.3.12 BLEDevice.cpp:414),
+  // nimble_port_init() initializes and enables the BLE controller internally;
+  // pre-calling btStartMode(BT_MODE_BLE) leaves the controller ENABLED and causes
+  // nimble_port_init() to fail with ESP_ERR_INVALID_STATE.
+  const esp_err_t init_err = nimble_port_init();
+  if (init_err != ESP_OK) {
     (void)btStop();
     free(ring);
     return false;
