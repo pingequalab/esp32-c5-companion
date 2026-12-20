@@ -66,6 +66,16 @@ class Esp32C5Hal : public IRadioHal,
   bool setRadioEnabled(bool enable) override;
   bool isRadioEnabled() const override { return radio_enabled_; }
   bool erasePhyCalData() override;
+  bool supportsBleObserver() const override;
+  bool startBleObserver() override;
+  void stopBleObserver() override;
+  bool isBleObserverActive() const override { return ble_observer_active_; }
+  bool startBleScanWindow(uint16_t duration_ms) override;
+  bool isBleScanWindowPending() const override;
+  void cancelBleScanWindow() override;
+  size_t drainBleObservations(RawBleObservation* out_buf, size_t max_count) override;
+  // Trampoline entrypoint invoked exclusively by NimBLE host task callback
+  void handleBleGapEventInternal(void* raw_event, uint32_t epoch);
 
   // ITransportHal
   bool writeLine(Origin target, const char* data, size_t len) override;
@@ -88,6 +98,7 @@ class Esp32C5Hal : public IRadioHal,
   // ISystemHal
   uint32_t millisNow() const override { return millis(); }
   uint32_t freeHeapBytes() const override { return esp_get_free_heap_size(); }
+  uint32_t largestFreeBlockBytes() const override;
   void getFactoryMac(uint8_t out_mac[6]) const override;
   void getLegacyEui64Mac(uint8_t out_mac[6]) const override;
   const char* chipRevisionStr() const override { return chip_rev_str_; }
@@ -104,6 +115,9 @@ class Esp32C5Hal : public IRadioHal,
                              int32_t event_id,
                              void* event_data);
   static void onPromiscuousRx(void* buf, wifi_promiscuous_pkt_type_t type);
+  static void onBleReset(int reason);
+  static void onBleSync(void);
+  static void bleHostTask(void* param);
   void disablePromiscuousInternal();
   void ensureEspNowReady(const uint8_t peer_mac[6], uint8_t home_ch);
   void applyLedState(bool on);
@@ -139,6 +153,16 @@ class Esp32C5Hal : public IRadioHal,
   uint32_t led_ident_until_ms_;
   bool     usb_stall_active_;
   uint32_t usb_stall_until_ms_;
+
+  // On-demand minimal passive NimBLE GAP Observer state (0 heap allocation when inactive)
+  portMUX_TYPE       ble_mux_;
+  RawBleObservation* ble_ring_;
+  uint8_t            ble_ring_head_;
+  uint8_t            ble_ring_tail_;
+  uint8_t            ble_ring_count_;
+  bool                  ble_observer_active_;
+  std::atomic<bool>     ble_scan_pending_;
+  std::atomic<uint32_t> ble_scan_epoch_;
 
   // Runtime SW_BOOT (GPIO28) 5s factory reset state
   bool     boot_guard_passed_;

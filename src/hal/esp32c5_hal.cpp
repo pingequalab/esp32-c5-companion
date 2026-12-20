@@ -8,6 +8,7 @@
 #include <WiFi.h>
 #include <atomic>
 #include <esp_chip_info.h>
+#include <esp_heap_caps.h>
 #include <esp_mac.h>
 #include <esp_now.h>
 #include <esp_phy_init.h>
@@ -19,7 +20,23 @@
 #include <soc/lp_aon_reg.h>
 #include <soc/soc.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+#if defined(CONFIG_BT_ENABLED) && defined(CONFIG_BT_NIMBLE_ENABLED)
+// Keeps BLE controller static segment available across initArduino() without booting the stack.
+// Verified in arduino-esp32 3.3.12 esp32-hal-misc.c:358 & esp32-hal-alloc-ble-mem.h.
+#include <esp32-hal-alloc-ble-mem.h>
+#include <esp32-hal-bt.h>
+#include <esp_bt.h>
+#include <host/ble_gap.h>
+#include <host/ble_hs.h>
+#include <host/ble_hs_id.h>
+#include <nimble/ble.h>
+#include <nimble/hci_common.h>
+#include <nimble/nimble_port.h>
+#include <nimble/nimble_port_freertos.h>
+#endif
 
 namespace c5c {
 
@@ -27,6 +44,14 @@ namespace {
 
 static std::atomic<uint32_t> g_uart1_rx_err_count{0U};
 static std::atomic<Esp32C5Hal*> g_promisc_hal{nullptr};
+static constexpr uint8_t kBleRingCap = 32U;
+#if defined(CONFIG_BT_ENABLED) && defined(CONFIG_BT_NIMBLE_ENABLED)
+static std::atomic<Esp32C5Hal*> g_ble_hal{nullptr};
+static std::atomic<uint32_t>    g_ble_cb_inflight{0U};
+static std::atomic<bool>        g_ble_synced{false};
+static std::atomic<bool>        g_ble_host_task_running{false};
+static std::atomic<uint8_t>     g_ble_own_addr_type{BLE_OWN_ADDR_PUBLIC};
+#endif
 
 static void onUart1RxError(hardwareSerial_error_t err) {
   // Count true line-level framing/parity/break errors; ignore buffer/FIFO backpressure overflows
@@ -148,6 +173,14 @@ Esp32C5Hal::Esp32C5Hal()
       led_ident_until_ms_(0),
       usb_stall_active_(false),
       usb_stall_until_ms_(0),
+      ble_mux_(portMUX_INITIALIZER_UNLOCKED),
+      ble_ring_(nullptr),
+      ble_ring_head_(0U),
+      ble_ring_tail_(0U),
+      ble_ring_count_(0U),
+      ble_observer_active_(false),
+      ble_scan_pending_(false),
+      ble_scan_epoch_(0U),
       boot_guard_passed_(false),
       boot_active_(false),
       boot_confirmed_(false),
@@ -756,6 +789,310 @@ bool Esp32C5Hal::erasePhyCalData() {
     return true;
   }
   return false;
+}
+
+uint32_t Esp32C5Hal::largestFreeBlockBytes() const {
+  return static_cast<uint32_t>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+}
+
+bool Esp32C5Hal::supportsBleObserver() const {
+#if defined(CONFIG_BT_ENABLED) && defined(CONFIG_BT_NIMBLE_ENABLED)
+  return true;
+#else
+  return false;
+#endif
+}
+
+void Esp32C5Hal::onBleReset(int reason) {
+  (void)reason;
+#if defined(CONFIG_BT_ENABLED) && defined(CONFIG_BT_NIMBLE_ENABLED)
+  g_ble_synced.store(false, std::memory_order_release);
+#endif
+}
+
+void Esp32C5Hal::onBleSync(void) {
+#if defined(CONFIG_BT_ENABLED) && defined(CONFIG_BT_NIMBLE_ENABLED)
+  uint8_t addr_type = BLE_OWN_ADDR_PUBLIC;
+  (void)ble_hs_id_infer_auto(0, &addr_type);
+  g_ble_own_addr_type.store(addr_type, std::memory_order_release);
+  g_ble_synced.store(true, std::memory_order_release);
+#endif
+}
+
+void Esp32C5Hal::bleHostTask(void* param) {
+  (void)param;
+#if defined(CONFIG_BT_ENABLED) && defined(CONFIG_BT_NIMBLE_ENABLED)
+  nimble_port_run();
+  g_ble_host_task_running.store(false, std::memory_order_release);
+  nimble_port_freertos_deinit();
+#endif
+}
+
+void Esp32C5Hal::handleBleGapEventInternal(void* raw_event, uint32_t epoch) {
+#if defined(CONFIG_BT_ENABLED) && defined(CONFIG_BT_NIMBLE_ENABLED)
+  auto* event = static_cast<struct ble_gap_event*>(raw_event);
+  if (!event) {
+    return;
+  }
+  if (epoch != ble_scan_epoch_.load(std::memory_order_acquire)) {
+    return;  // Ignore stale callbacks from a superseded or cancelled scan window
+  }
+  if (event->type == BLE_GAP_EVENT_DISC) {
+    const struct ble_gap_disc_desc& d = event->disc;
+    if (d.rssi == 127) {
+      return;  // RSSI unavailable per ble_gap.h:522
+    }
+    RawBleObservation obs{};
+    obs.seen_ms = millis();
+    // NimBLE stores bd_addr little-endian in addr.val[0..5]; reverse to big-endian network order
+    for (size_t i = 0; i < 6U; ++i) {
+      obs.addr[i] = d.addr.val[5U - i];
+    }
+    obs.addr_type = (d.addr.type == BLE_ADDR_PUBLIC || d.addr.type == BLE_ADDR_PUBLIC_ID) ? 0U : 1U;
+    obs.rssi = d.rssi;
+    obs.flags = mapBleAdvEventTypeToFlags(d.event_type);
+    parseBleAdvertisingData(d.data, d.length_data, &obs);
+
+    portENTER_CRITICAL(&ble_mux_);
+    if (ble_ring_ && ble_ring_count_ < kBleRingCap) {
+      ble_ring_[ble_ring_head_] = obs;
+      ble_ring_head_ = static_cast<uint8_t>((ble_ring_head_ + 1U) % kBleRingCap);
+      ble_ring_count_++;
+    }
+    portEXIT_CRITICAL(&ble_mux_);
+  } else if (event->type == BLE_GAP_EVENT_DISC_COMPLETE) {
+    if (epoch == ble_scan_epoch_.load(std::memory_order_acquire)) {
+      ble_scan_pending_.store(false, std::memory_order_release);
+    }
+  }
+#else
+  (void)raw_event;
+  (void)epoch;
+#endif
+}
+
+#if defined(CONFIG_BT_ENABLED) && defined(CONFIG_BT_NIMBLE_ENABLED)
+static int onBleGapEventTrampoline(struct ble_gap_event* event, void* arg) {
+  const uint32_t epoch = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg));
+  Esp32C5Hal* self = g_ble_hal.load(std::memory_order_acquire);
+  if (!self) {
+    return 0;
+  }
+  g_ble_cb_inflight.fetch_add(1U, std::memory_order_acq_rel);
+  // Double-check after incrementing inflight counter to synchronize with stopBleObserver()
+  self = g_ble_hal.load(std::memory_order_acquire);
+  if (self) {
+    self->handleBleGapEventInternal(event, epoch);
+  }
+  g_ble_cb_inflight.fetch_sub(1U, std::memory_order_acq_rel);
+  return 0;
+}
+#endif
+
+bool Esp32C5Hal::startBleObserver() {
+#if defined(CONFIG_BT_ENABLED) && defined(CONFIG_BT_NIMBLE_ENABLED)
+  if (ble_observer_active_) {
+    return true;
+  }
+
+  RawBleObservation* ring =
+      static_cast<RawBleObservation*>(calloc(kBleRingCap, sizeof(RawBleObservation)));
+  if (!ring) {
+    return false;
+  }
+
+  if (!btStartMode(BT_MODE_BLE)) {
+    free(ring);
+    return false;
+  }
+
+  if (nimble_port_init() != ESP_OK) {
+    (void)btStop();
+    free(ring);
+    return false;
+  }
+
+  // Strictly passive Observer: disable GATT server hooks, SMP bonding, and NVS store callbacks
+  ble_hs_cfg.gatts_register_cb = nullptr;
+  ble_hs_cfg.gatts_register_arg = nullptr;
+  ble_hs_cfg.store_gen_key_cb = nullptr;
+  ble_hs_cfg.store_read_cb = nullptr;
+  ble_hs_cfg.store_write_cb = nullptr;
+  ble_hs_cfg.store_delete_cb = nullptr;
+  ble_hs_cfg.store_status_cb = nullptr;
+  ble_hs_cfg.store_status_arg = nullptr;
+  ble_hs_cfg.sm_io_cap = BLE_HS_IO_NO_INPUT_OUTPUT;
+  ble_hs_cfg.sm_oob_data_flag = 0;
+  ble_hs_cfg.sm_bonding = 0;
+  ble_hs_cfg.sm_mitm = 0;
+  ble_hs_cfg.sm_sc = 0;
+  ble_hs_cfg.sm_sc_only = 0;
+  ble_hs_cfg.sm_our_key_dist = 0;
+  ble_hs_cfg.sm_their_key_dist = 0;
+  ble_hs_cfg.reset_cb = &Esp32C5Hal::onBleReset;
+  ble_hs_cfg.sync_cb = &Esp32C5Hal::onBleSync;
+
+  portENTER_CRITICAL(&ble_mux_);
+  ble_ring_ = ring;
+  ble_ring_head_ = 0U;
+  ble_ring_tail_ = 0U;
+  ble_ring_count_ = 0U;
+  portEXIT_CRITICAL(&ble_mux_);
+  ble_scan_pending_.store(false, std::memory_order_release);
+
+  g_ble_synced.store(false, std::memory_order_release);
+  g_ble_own_addr_type.store(BLE_OWN_ADDR_PUBLIC, std::memory_order_release);
+  g_ble_hal.store(this, std::memory_order_release);
+  g_ble_host_task_running.store(true, std::memory_order_release);
+  ble_observer_active_ = true;
+
+  nimble_port_freertos_init(&Esp32C5Hal::bleHostTask);
+
+  const uint32_t wait_start_ms = millis();
+  while (!g_ble_synced.load(std::memory_order_acquire) && (millis() - wait_start_ms) < 250UL) {
+    delay(2);
+  }
+  if (!g_ble_synced.load(std::memory_order_acquire)) {
+    stopBleObserver();
+    return false;
+  }
+  return true;
+#else
+  return false;
+#endif
+}
+
+void Esp32C5Hal::stopBleObserver() {
+#if defined(CONFIG_BT_ENABLED) && defined(CONFIG_BT_NIMBLE_ENABLED)
+  if (!ble_observer_active_) {
+    return;
+  }
+  cancelBleScanWindow();
+  // Invalidate callback trampoline and wait for any in-flight GAP callback to exit
+  g_ble_hal.store(nullptr, std::memory_order_release);
+  g_ble_synced.store(false, std::memory_order_release);
+
+  const uint32_t cb_wait_start = millis();
+  while (g_ble_cb_inflight.load(std::memory_order_acquire) != 0U &&
+         (millis() - cb_wait_start) < 200UL) {
+    vTaskDelay(1);
+  }
+  if (g_ble_cb_inflight.load(std::memory_order_acquire) != 0U) {
+    // Fail-safe: refuse to tear down NimBLE/ring while a callback is still active (prevent UAF)
+    return;
+  }
+
+  (void)nimble_port_stop();
+  const uint32_t wait_start_ms = millis();
+  while (g_ble_host_task_running.load(std::memory_order_acquire) &&
+         (millis() - wait_start_ms) < 500UL) {
+    vTaskDelay(1);
+  }
+  if (g_ble_host_task_running.load(std::memory_order_acquire)) {
+    // Fail-safe: refuse to deinit/free while NimBLE host task has not exited (prevent stack tear)
+    return;
+  }
+  // Allow FreeRTOS idle task to reclaim host task TCB/stack before tearing down NimBLE/controller
+  vTaskDelay(2);
+
+  (void)nimble_port_deinit();
+  // Return controller to IDLE (frees dynamic allocations) without irreversible btMemRelease()
+  (void)btStop();
+
+  RawBleObservation* ring_to_free = nullptr;
+  portENTER_CRITICAL(&ble_mux_);
+  ring_to_free = ble_ring_;
+  ble_ring_ = nullptr;
+  ble_ring_head_ = 0U;
+  ble_ring_tail_ = 0U;
+  ble_ring_count_ = 0U;
+  portEXIT_CRITICAL(&ble_mux_);
+  ble_scan_pending_.store(false, std::memory_order_release);
+
+  if (ring_to_free) {
+    free(ring_to_free);
+  }
+  ble_observer_active_ = false;
+#endif
+}
+
+bool Esp32C5Hal::startBleScanWindow(uint16_t duration_ms) {
+#if defined(CONFIG_BT_ENABLED) && defined(CONFIG_BT_NIMBLE_ENABLED)
+  if (!ble_observer_active_ || !g_ble_synced.load(std::memory_order_acquire) || duration_ms == 0U) {
+    return false;
+  }
+  cancelBleScanWindow();
+  if (ble_scan_pending_.load(std::memory_order_acquire)) {
+    return false;  // Previous scan did not stop cleanly
+  }
+
+  struct ble_gap_disc_params params;
+  memset(&params, 0, sizeof(params));
+  params.itvl = 0x0050U;   // 50 ms (units of 0.625 ms)
+  params.window = 0x0050U; // 50 ms (100% duty across 200 ms stagger slice, covering ch 37/38/39)
+  params.filter_policy = BLE_HCI_SCAN_FILT_NO_WL;
+  params.limited = 0;
+  params.passive = 1;      // Strictly passive Observer: zero SCAN_REQ transmissions
+  params.filter_duplicates = 0;
+  params.disable_observer_mode = 0;
+
+  const uint32_t epoch = ble_scan_epoch_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+  ble_scan_pending_.store(true, std::memory_order_release);
+
+  const uint8_t own_addr_type = g_ble_own_addr_type.load(std::memory_order_acquire);
+  const int rc = ble_gap_disc(own_addr_type,
+                              static_cast<int32_t>(duration_ms),
+                              &params,
+                              &onBleGapEventTrampoline,
+                              reinterpret_cast<void*>(static_cast<uintptr_t>(epoch)));
+  if (rc != 0) {
+    ble_scan_pending_.store(false, std::memory_order_release);
+    return false;
+  }
+  return true;
+#else
+  (void)duration_ms;
+  return false;
+#endif
+}
+
+bool Esp32C5Hal::isBleScanWindowPending() const {
+#if defined(CONFIG_BT_ENABLED) && defined(CONFIG_BT_NIMBLE_ENABLED)
+  return ble_observer_active_ && ble_scan_pending_.load(std::memory_order_acquire);
+#else
+  return false;
+#endif
+}
+
+void Esp32C5Hal::cancelBleScanWindow() {
+#if defined(CONFIG_BT_ENABLED) && defined(CONFIG_BT_NIMBLE_ENABLED)
+  if (!ble_observer_active_) {
+    return;
+  }
+  ble_scan_epoch_.fetch_add(1U, std::memory_order_acq_rel);
+  if (ble_gap_disc_active()) {
+    const int rc = ble_gap_disc_cancel();
+    if (rc != 0 && rc != BLE_HS_EALREADY && ble_gap_disc_active()) {
+      return;  // Keep ble_scan_pending_ true while controller scan remains active
+    }
+  }
+  ble_scan_pending_.store(false, std::memory_order_release);
+#endif
+}
+
+size_t Esp32C5Hal::drainBleObservations(RawBleObservation* out_buf, size_t max_count) {
+  if (!out_buf || max_count == 0U) {
+    return 0U;
+  }
+  size_t drained = 0U;
+  portENTER_CRITICAL(&ble_mux_);
+  while (ble_ring_ && ble_ring_count_ > 0U && drained < max_count) {
+    out_buf[drained++] = ble_ring_[ble_ring_tail_];
+    ble_ring_tail_ = static_cast<uint8_t>((ble_ring_tail_ + 1U) % kBleRingCap);
+    ble_ring_count_--;
+  }
+  portEXIT_CRITICAL(&ble_mux_);
+  return drained;
 }
 
 bool Esp32C5Hal::isUsbHostConnected() const {

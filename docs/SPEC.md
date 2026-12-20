@@ -57,7 +57,7 @@ All coexisting protocols evaluate lines strictly case-sensitively with **0 lexic
 
 | Priority | Protocol | Prefix / Token Rule | Case Rule | Collision Count |
 | :---: | :--- | :--- | :--- | :---: |
-| 10 | Quartermaster v1 | `#HELLO`, `#PLAN`, `#START`, `#STOP`, `#IDENT`, `#LED`, `#BOOTLOADER`, `#REBOOT`, `#HUB`/`#AIR` | `#` prefix + UPPERCASE | 0 |
+| 10 | Quartermaster v1 | `#HELLO`, `#PLAN`, `#START`, `#STOP`, `#IDENT`, `#LED`, `#BOOTLOADER`, `#REBOOT`, `#HUB`/`#AIR` (incl. `@I` 6B MAC migration, 2048 Wi-Fi / 512 BLE dedup in 32 KB pool, on-demand passive NimBLE `@B` gated at >=48 KiB contiguous / >=64 KiB free heap in 200 ms stagger windows) | `#` prefix + UPPERCASE | 0 |
 | 20 | **C5+ (This Spec)** | `C5+HELLO`, `C5+IDENT`, `C5+SCAN [ALL\|2G\|5G]`, `C5+STOP`, `C5+QUIET`, `C5+JSON [0\|1]`, `C5+HELLO\tv=2.0...`, `C5+BAUD\t...` | `C5+` prefix | 0 |
 | 30 | Evil V2 UART | `PING`, `IDENT`, `INFO`, `SCAN`, `BAND`, `CHAN`, `BAUD`, `START`, `STOP`, `QUIET`, `@SC\|<SEQ>\|<TYPE>[\|<PAYLOAD>]`, `CMD\|<TYPE>\|<SEQ>[\|<PAYLOAD>]` | STRICT UPPERCASE | 0 |
 | 40 | M5PORKCHOP | `ping`, `pork_caps`, `scan_networks`, `show_scan_results`, `stop`, `channel_view` | strict lowercase | 0 |

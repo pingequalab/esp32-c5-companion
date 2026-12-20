@@ -91,6 +91,39 @@ class MockHal : public IRadioHal, public ITransportHal, public ISystemHal {
   bool     erase_phy_called_while_radio_off_ = false;
   std::vector<RawApObservation> post_recal_aps_;
 
+  // On-demand NimBLE GAP Observer mock controls (defaults false to preserve legacy tests)
+  bool                           ble_observer_supported_ = false;
+  bool                           ble_observer_active_ = false;
+  bool                           ble_start_fail_ = false;
+  bool                           ble_window_pending_ = false;
+  bool                           ble_window_start_fail_ = false;
+  uint32_t                       ble_window_start_ms_ = 0U;
+  uint16_t                       ble_window_duration_ms_ = 0U;
+  uint32_t                       ble_heap_cost_bytes_ = 0U;
+  int64_t                        largest_free_block_override_ = -1;
+  int                            ble_start_calls_ = 0;
+  int                            ble_stop_calls_ = 0;
+  int                            ble_window_start_calls_ = 0;
+  int                            ble_window_cancel_calls_ = 0;
+  std::vector<RawBleObservation> ble_queue_;
+
+  void pushMockBleFrame(const uint8_t addr[6],
+                        uint8_t addr_type,
+                        int8_t rssi,
+                        uint8_t hci_evtype,
+                        const uint8_t* ad_data,
+                        size_t ad_len,
+                        uint32_t seen_ms_override = 0U) {
+    RawBleObservation obs{};
+    obs.seen_ms = (seen_ms_override != 0U) ? seen_ms_override : now_ms_;
+    memcpy(obs.addr, addr, 6U);
+    obs.addr_type = addr_type;
+    obs.rssi = rssi;
+    obs.flags = mapBleAdvEventTypeToFlags(hci_evtype);
+    parseBleAdvertisingData(ad_data, ad_len, &obs);
+    ble_queue_.push_back(obs);
+  }
+
   // Async scan mock controls (defaults to Sync mode to preserve legacy tests)
   bool          async_scan_mode_ = false;
   bool          async_start_fail_ = false;
@@ -248,6 +281,74 @@ class MockHal : public IRadioHal, public ITransportHal, public ISystemHal {
       async_abort_calls_++;
       async_state_ = AsyncScanPoll::Idle;
     }
+  }
+
+  bool supportsBleObserver() const override { return ble_observer_supported_; }
+
+  bool startBleObserver() override {
+    if (!ble_observer_supported_ || ble_start_fail_) {
+      return false;
+    }
+    if (ble_observer_active_) {
+      return true;
+    }
+    ble_start_calls_++;
+    ble_observer_active_ = true;
+    if (ble_heap_cost_bytes_ > 0U && free_heap_ >= ble_heap_cost_bytes_) {
+      free_heap_ -= ble_heap_cost_bytes_;
+    }
+    return true;
+  }
+
+  void stopBleObserver() override {
+    if (!ble_observer_active_) {
+      return;
+    }
+    ble_stop_calls_++;
+    ble_observer_active_ = false;
+    ble_window_pending_ = false;
+    if (ble_heap_cost_bytes_ > 0U) {
+      free_heap_ += ble_heap_cost_bytes_;
+    }
+  }
+
+  bool isBleObserverActive() const override { return ble_observer_active_; }
+
+  bool startBleScanWindow(uint16_t duration_ms) override {
+    if (!ble_observer_active_ || ble_window_start_fail_ || duration_ms == 0U) {
+      return false;
+    }
+    ble_window_start_calls_++;
+    ble_window_pending_ = true;
+    ble_window_start_ms_ = now_ms_;
+    ble_window_duration_ms_ = duration_ms;
+    return true;
+  }
+
+  bool isBleScanWindowPending() const override {
+    if (!ble_observer_active_ || !ble_window_pending_) {
+      return false;
+    }
+    return (now_ms_ - ble_window_start_ms_) < static_cast<uint32_t>(ble_window_duration_ms_);
+  }
+
+  void cancelBleScanWindow() override {
+    if (ble_window_pending_) {
+      ble_window_cancel_calls_++;
+      ble_window_pending_ = false;
+    }
+  }
+
+  size_t drainBleObservations(RawBleObservation* out_buf, size_t max_count) override {
+    if (!out_buf || max_count == 0U || ble_queue_.empty()) {
+      return 0U;
+    }
+    const size_t n = (ble_queue_.size() < max_count) ? ble_queue_.size() : max_count;
+    for (size_t i = 0U; i < n; ++i) {
+      out_buf[i] = ble_queue_[i];
+    }
+    ble_queue_.erase(ble_queue_.begin(), ble_queue_.begin() + static_cast<ptrdiff_t>(n));
+    return n;
   }
 
   bool espNowSendAp(const uint8_t peer_mac[6],
@@ -440,6 +541,12 @@ class MockHal : public IRadioHal, public ITransportHal, public ISystemHal {
   // ISystemHal
   uint32_t millisNow() const override { return now_ms_; }
   uint32_t freeHeapBytes() const override { return free_heap_; }
+  uint32_t largestFreeBlockBytes() const override {
+    if (largest_free_block_override_ >= 0) {
+      return static_cast<uint32_t>(largest_free_block_override_);
+    }
+    return free_heap_;
+  }
   void getFactoryMac(uint8_t out_mac[6]) const override { memcpy(out_mac, factory_mac_, 6); }
   void getLegacyEui64Mac(uint8_t out_mac[6]) const override {
     memcpy(out_mac, legacy_eui64_mac_, 6);

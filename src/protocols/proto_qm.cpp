@@ -179,6 +179,125 @@ void ProtoQuartermaster::lookupWifiDedupSlot(const uint8_t bssid[6],
   *out_found = false;
 }
 
+uint32_t ProtoQuartermaster::hashBleAddr(const uint8_t addr[6], uint8_t addr_type) {
+  uint32_t h = 2166136261UL;
+  for (size_t i = 0; i < 6U; ++i) {
+    h ^= static_cast<uint32_t>(addr[i]);
+    h *= 16777619UL;
+  }
+  h ^= static_cast<uint32_t>(addr_type != 0U ? 1U : 0U);
+  h *= 16777619UL;
+  h ^= h >> 16;
+  h *= 0x85EBCA6BUL;
+  h ^= h >> 13;
+  h *= 0xC2B2AE35UL;
+  h ^= h >> 16;
+  return h;
+}
+
+bool ProtoQuartermaster::isBleSlotUsed(size_t idx) const {
+  if (!pool_ || idx >= kC5cQmBleDedupSlots) return false;
+  return (pool_->ble_used[idx >> 5U] & (1UL << (idx & 31U))) != 0UL;
+}
+
+void ProtoQuartermaster::markBleSlotUsed(size_t idx) {
+  if (!pool_ || idx >= kC5cQmBleDedupSlots) return;
+  pool_->ble_used[idx >> 5U] |= (1UL << (idx & 31U));
+}
+
+size_t ProtoQuartermaster::bleDedupCount() const {
+  if (!pool_) return 0U;
+  size_t total = 0U;
+  for (size_t i = 0U; i < kC5cQmBleDedupSlots; ++i) {
+    if (isBleSlotUsed(i)) {
+      total++;
+    }
+  }
+  return total;
+}
+
+void ProtoQuartermaster::lookupBleDedupSlot(const uint8_t addr[6],
+                                            uint8_t addr_type,
+                                            uint32_t now_ms,
+                                            size_t* out_idx,
+                                            bool* out_found) const {
+  const bool is_random = (addr_type != 0U);
+  const size_t mask = kC5cQmBleDedupSlots - 1U;
+  const size_t start = static_cast<size_t>(hashBleAddr(addr, addr_type)) & mask;
+  size_t oldest_idx = start;
+  uint32_t oldest_age = 0U;
+  bool oldest_set = false;
+
+  for (size_t step = 0U; step < kC5cQmBleDedupSlots; ++step) {
+    const size_t idx = (start + step) & mask;
+    if (!isBleSlotUsed(idx)) {
+      *out_idx = idx;
+      *out_found = false;
+      return;
+    }
+    const QmBleDedupEntry& e = pool_->ble_entries[idx];
+    const bool entry_random = (pool_->ble_meta[idx] & kBleMetaAddrRandom) != 0U;
+    if (entry_random == is_random && memcmp(e.addr, addr, 6U) == 0) {
+      *out_idx = idx;
+      *out_found = true;
+      return;
+    }
+    const uint32_t age = now_ms - e.last_reported_ms;
+    if (!oldest_set || age > oldest_age || (age == oldest_age && idx < oldest_idx)) {
+      oldest_age = age;
+      oldest_idx = idx;
+      oldest_set = true;
+    }
+  }
+
+  // Table is 100% full (all 512 slots occupied) -> evict oldest last_reported_ms entry
+  *out_idx = oldest_idx;
+  *out_found = false;
+}
+
+bool ProtoQuartermaster::checkBleAdmissionHeap() const {
+  return sys_.largestFreeBlockBytes() >= kBleMinLargestBlockBytes &&
+         sys_.freeHeapBytes() >= kBleMinFreeHeapBytes;
+}
+
+bool ProtoQuartermaster::checkBleRuntimeHeap() const {
+  return sys_.largestFreeBlockBytes() >= kBleMinLargestBlockBytes;
+}
+
+void ProtoQuartermaster::teardownBleObserver() {
+  ble_window_pending_ = false;
+  ble_active_ = false;
+  radio_.cancelBleScanWindow();
+  radio_.stopBleObserver();
+}
+
+void ProtoQuartermaster::degradeBleLowMemory(PortId target) {
+  teardownBleObserver();
+  ble_disabled_low_mem_ = true;
+  emitLog(target, "ble disabled: low memory");
+}
+
+void ProtoQuartermaster::tryActivateBleObserver(PortId target) {
+  if (!radio_.supportsBleObserver()) {
+    emitLog(target, "ble disabled: no psram");
+    return;
+  }
+  if (ble_disabled_low_mem_ || !checkBleAdmissionHeap()) {
+    if (!ble_disabled_low_mem_) {
+      degradeBleLowMemory(target);
+    }
+    return;
+  }
+  if (!radio_.startBleObserver()) {
+    degradeBleLowMemory(target);
+    return;
+  }
+  ble_active_ = true;
+  if (!checkBleRuntimeHeap()) {
+    degradeBleLowMemory(target);
+  }
+}
+
 void ProtoQuartermaster::rebuildScanSlices() {
   memset(slices_, 0, sizeof(slices_));
   slice_count_ = 0U;
@@ -228,6 +347,7 @@ void ProtoQuartermaster::rebuildScanSlices() {
 }
 
 void ProtoQuartermaster::reset() {
+  teardownBleObserver();
   radio_.abortSweepByOwner(ProtocolId::Quartermaster);
   if (arbiter_) {
     arbiter_->release(ProtocolId::Quartermaster);
@@ -250,6 +370,8 @@ void ProtoQuartermaster::reset() {
   sweeps_completed_       = 0;
   last_full_sweep_ms_     = 0;
   networks_reported_      = 0;
+  devices_reported_       = 0;
+  ble_window_start_ms_    = 0;
   last_host_line_ms_      = 0;
   last_status_ms_         = 0;
   last_hello_ms_          = 0;
@@ -260,12 +382,16 @@ void ProtoQuartermaster::reset() {
   slices_cover_dual_band_ = false;
   has_completed_cycle_    = false;
   sweep_pending_          = false;
+  ble_active_             = false;
+  ble_window_pending_     = false;
+  ble_disabled_low_mem_   = false;
   reset_note_emitted_     = false;
 }
 
 void ProtoQuartermaster::onSessionEnter(PortId port, void* scratch_pool, size_t pool_bytes) {
   active_port_ = port;
   session_active_ = true;
+  ble_disabled_low_mem_ = false;
   const uintptr_t addr = reinterpret_cast<uintptr_t>(scratch_pool);
   const bool aligned = (addr % alignof(QmScratchPoolLayout)) == 0U;
   if (scratch_pool && aligned && pool_bytes >= sizeof(QmScratchPoolLayout)) {
@@ -278,10 +404,12 @@ void ProtoQuartermaster::onSessionEnter(PortId port, void* scratch_pool, size_t 
 
 void ProtoQuartermaster::onSessionExit() {
   stopSession();
+  ble_disabled_low_mem_ = false;
   pool_ = nullptr;
 }
 
 void ProtoQuartermaster::stopSession() {
+  teardownBleObserver();
   radio_.abortSweepByOwner(ProtocolId::Quartermaster);
   sweep_pending_ = false;
   slice_idx_ = 0U;
@@ -440,6 +568,13 @@ void ProtoQuartermaster::emitHello(PortId target) {
 
   emitIdentityIfDiverged(target, mac, node_id);
 
+  char caps_buf[48];
+  if (radio_.supportsBleObserver() && !ble_disabled_low_mem_) {
+    snprintf(caps_buf, sizeof(caps_buf), "%s+ble", C5C_QM_CAPABILITIES);
+  } else {
+    snprintf(caps_buf, sizeof(caps_buf), "%s", C5C_QM_CAPABILITIES);
+  }
+
   // @H has 11 fields after type letter:
   // 1,node_id,fw,chip_rev,flash_mb,psram_mb,board,capabilities,country,plan_ver,state
   char body[kC5cMaxLineBytes];
@@ -451,7 +586,7 @@ void ProtoQuartermaster::emitHello(PortId target) {
            static_cast<unsigned>(C5C_FLASH_MB),
            static_cast<unsigned>(C5C_PSRAM_MB),
            C5C_QM_BOARD_NAME,
-           C5C_QM_CAPABILITIES,
+           caps_buf,
            plan_.country,
            static_cast<unsigned long>(has_plan_ ? plan_.version : 0UL),
            running_ ? "run" : "idle");
@@ -488,18 +623,122 @@ void ProtoQuartermaster::emitStatus(PortId target, uint32_t now_ms) {
   // @S: seq,uptime_ms,sweeps,last_sweep_ms,networks_reported,devices_reported,lines_dropped,plan_ver,free_heap,state
   char body[kC5cMaxLineBytes];
   snprintf(body, sizeof(body),
-           "S,%lu,%lu,%lu,%lu,%lu,0,%lu,%lu,%lu,%s",
+           "S,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%s",
            static_cast<unsigned long>(seq_++),
            static_cast<unsigned long>(now_ms),
            static_cast<unsigned long>(sweeps_completed_),
            static_cast<unsigned long>(last_full_sweep_ms_),
            static_cast<unsigned long>(networks_reported_),
+           static_cast<unsigned long>(devices_reported_),
            static_cast<unsigned long>(lines_dropped_),
            static_cast<unsigned long>(has_plan_ ? plan_.version : 0UL),
            static_cast<unsigned long>(sys_.freeHeapBytes()),
            running_ ? "run" : "idle");
   sendFramed(target, body);
   last_status_ms_ = now_ms;
+}
+
+void ProtoQuartermaster::emitBleSightingIfDue(PortId target,
+                                              const RawBleObservation& obs,
+                                              uint32_t emit_ms) {
+  bool should_report = false;
+  bool found = false;
+  size_t dedup_idx = 0U;
+
+  if (pool_) {
+    lookupBleDedupSlot(obs.addr, obs.addr_type, emit_ms, &dedup_idx, &found);
+    if (!found) {
+      should_report = true;
+    } else {
+      const QmBleDedupEntry& st = pool_->ble_entries[dedup_idx];
+      const uint8_t meta = pool_->ble_meta[dedup_idx];
+      if (obs.rssi > st.strongest_rssi) {
+        should_report = true;
+      } else if (obs.rssi < st.weakest_rssi && obs.rssi >= kC5cQmWeakFloorDbm) {
+        should_report = true;
+      } else if ((emit_ms - st.last_reported_ms) >= kC5cQmReReportMs) {
+        should_report = true;
+      } else if (obs.name_len > 0U && (meta & kBleMetaReportedName) == 0U) {
+        should_report = true;
+      } else if (obs.has_mfg_id && (meta & kBleMetaReportedMfg) == 0U) {
+        should_report = true;
+      }
+    }
+  } else {
+    should_report = true;
+  }
+
+  if (!should_report) return;
+
+  char addr_str[18];
+  formatMacUpper(obs.addr, addr_str);
+  char mfg_str[5];
+  if (obs.has_mfg_id) {
+    snprintf(mfg_str, sizeof(mfg_str), "%04x", static_cast<unsigned>(obs.mfg_id));
+  } else {
+    mfg_str[0] = '\0';
+  }
+  const size_t safe_name_len = (obs.name_len <= kBleMaxNameBytes) ? obs.name_len : kBleMaxNameBytes;
+  char name_hex[kBleMaxNameBytes * 2U + 1U];
+  encodeHexLower(obs.name, safe_name_len, name_hex, sizeof(name_hex));
+
+  const uint32_t age_delta = emit_ms - obs.seen_ms;
+  const uint32_t age_ms = (age_delta < 0x80000000UL) ? age_delta : 0UL;
+
+  // @B: seq,age_ms,addr,addr_type,rssi,flags_hex,mfg_id_4hex_or_empty,name_hex
+  char body[kC5cMaxLineBytes];
+  snprintf(body, sizeof(body),
+           "B,%lu,%lu,%s,%u,%d,%x,%s,%s",
+           static_cast<unsigned long>(seq_++),
+           static_cast<unsigned long>(age_ms),
+           addr_str,
+           static_cast<unsigned>(obs.addr_type != 0U ? 1U : 0U),
+           static_cast<int>(obs.rssi),
+           static_cast<unsigned>(obs.flags),
+           mfg_str,
+           name_hex);
+  if (sendFramed(target, body)) {
+    if (!found || !pool_) {
+      devices_reported_++;
+    }
+    if (pool_) {
+      QmBleDedupEntry& st = pool_->ble_entries[dedup_idx];
+      if (!found) {
+        markBleSlotUsed(dedup_idx);
+        memcpy(st.addr, obs.addr, 6U);
+        st.strongest_rssi = obs.rssi;
+        st.weakest_rssi = obs.rssi;
+        // Clear any stale metadata bits from an evicted slot before writing new flags
+        pool_->ble_meta[dedup_idx] = (obs.addr_type != 0U) ? kBleMetaAddrRandom : 0U;
+      } else {
+        if (obs.rssi > st.strongest_rssi) st.strongest_rssi = obs.rssi;
+        if (obs.rssi < st.weakest_rssi) st.weakest_rssi = obs.rssi;
+      }
+      if (obs.name_len > 0U) {
+        pool_->ble_meta[dedup_idx] |= kBleMetaReportedName;
+      }
+      if (obs.has_mfg_id) {
+        pool_->ble_meta[dedup_idx] |= kBleMetaReportedMfg;
+      }
+      st.last_reported_ms = emit_ms;
+    }
+  }
+}
+
+void ProtoQuartermaster::drainAndEmitBleObservations(uint32_t emit_ms) {
+  if (!ble_active_) return;
+  RawBleObservation buf[8];
+  for (uint8_t round = 0U; round < 4U; ++round) {
+    const size_t n = radio_.drainBleObservations(buf, 8U);
+    if (n == 0U) break;
+    for (size_t i = 0U; i < n; ++i) {
+      emitBleSightingIfDue(active_port_, buf[i], emit_ms);
+    }
+    if (n < 8U) break;
+  }
+  if (active_port_ == kPortUart1 && transport_.isUartTxAttached()) {
+    transport_.uartTxFlush();
+  }
 }
 
 void ProtoQuartermaster::emitSightingIfDue(PortId target,
@@ -646,7 +885,8 @@ void ProtoQuartermaster::handlePlan(PortId target, const char* args) {
     return;
   }
 
-  // Stop any in-flight scan (including a preempted background Evil slice) only after validation
+  // Stop any in-flight scan (including a preempted background Evil slice) and teardown BLE only after validation
+  teardownBleObserver();
   if (radio_.isSweepInProgress()) {
     radio_.abortSweep();
   }
@@ -671,7 +911,16 @@ void ProtoQuartermaster::handlePlan(PortId target, const char* args) {
   snprintf(ver_buf, sizeof(ver_buf), "%lu", static_cast<unsigned long>(ver));
   emitAck(target, "PLAN", true, ver_buf);
   if (plan_.ble_requested) {
-    emitLog(target, "ble disabled: no psram");
+    if (!radio_.supportsBleObserver()) {
+      emitLog(target, "ble disabled: no psram");
+    } else if (!checkBleAdmissionHeap()) {
+      if (!ble_disabled_low_mem_) {
+        degradeBleLowMemory(target);
+      }
+    } else if (!ble_disabled_low_mem_ && running_) {
+      // Only initialize NimBLE while actively scanning (idle stays strictly 0 host/heap allocation)
+      tryActivateBleObserver(target);
+    }
   }
 }
 
@@ -858,6 +1107,7 @@ void ProtoQuartermaster::handleLine(const LineContext& ctx, DispatchEffect& effe
       emitAck(ctx.port, "START", false, "busy");
       return;
     }
+    teardownBleObserver();
     radio_.abortSweep();
     sweep_pending_ = false;
     // Always re-apply QM's active country rule even if has_plan_==true (guards against another
@@ -868,6 +1118,7 @@ void ProtoQuartermaster::handleLine(const LineContext& ctx, DispatchEffect& effe
       plan_.active_min_ms = 30;
       plan_.active_max_ms = 80;
       plan_.passive_ms    = 110;
+      plan_.ble_requested = false;
     }
     radio_.clearApTable();
     clearPool();
@@ -877,7 +1128,11 @@ void ProtoQuartermaster::handleLine(const LineContext& ctx, DispatchEffect& effe
     last_cycle_end_ms_ = 0;
     has_completed_cycle_ = false;
     emitAck(ctx.port, "START", true, "");
+    if (has_plan_ && plan_.ble_requested && radio_.supportsBleObserver()) {
+      tryActivateBleObserver(ctx.port);
+    }
   } else if (fmt::strEqZ(cmd, "STOP")) {
+    teardownBleObserver();
     radio_.abortSweepByOwner(ProtocolId::Quartermaster);
     sweep_pending_ = false;
     slice_idx_ = 0U;
@@ -891,6 +1146,7 @@ void ProtoQuartermaster::handleLine(const LineContext& ctx, DispatchEffect& effe
   } else if (fmt::strEqZ(cmd, "LED")) {
     handleLed(ctx.port, args);
   } else if (fmt::strEqZ(cmd, "BOOTLOADER")) {
+    teardownBleObserver();
     radio_.abortSweepByOwner(ProtocolId::Quartermaster);
     sweep_pending_ = false;
     slice_idx_ = 0U;
@@ -902,6 +1158,7 @@ void ProtoQuartermaster::handleLine(const LineContext& ctx, DispatchEffect& effe
     if (ctx.port == kPortUart1) transport_.uartTxFlush();
     sys_.requestBootloader();
   } else if (fmt::strEqZ(cmd, "REBOOT")) {
+    teardownBleObserver();
     radio_.abortSweepByOwner(ProtocolId::Quartermaster);
     sweep_pending_ = false;
     slice_idx_ = 0U;
@@ -963,11 +1220,28 @@ void ProtoQuartermaster::launchAsyncSlice(uint32_t now_ms) {
                          sl.passive);
 }
 
+bool ProtoQuartermaster::advanceSliceAfterWifiOrBle(uint32_t end_ms) {
+  slice_idx_++;
+  if (slice_idx_ >= slice_count_) {
+    slice_idx_ = 0U;
+    sweeps_completed_++;
+    last_full_sweep_ms_ = end_ms - cycle_start_ms_;
+    last_cycle_end_ms_ = end_ms;
+    has_completed_cycle_ = true;
+    if (slices_cover_dual_band_ && !cycle_had_error_ && cycle_observed_count_ == 0U) {
+      (void)radio_.tryOneShotPhyRecalOnEmptyDualBand();
+    }
+    return true;
+  }
+  return false;
+}
+
 void ProtoQuartermaster::onTick(uint32_t now_ms) {
   if (!session_active_) return;
 
   // 30s host silence timeout while running (PROTOCOL.md line 54)
   if (running_ && (now_ms - last_host_line_ms_) >= kC5cQmHostTimeoutMs) {
+    teardownBleObserver();
     radio_.abortSweepByOwner(ProtocolId::Quartermaster);
     sweep_pending_ = false;
     slice_idx_ = 0U;
@@ -981,10 +1255,17 @@ void ProtoQuartermaster::onTick(uint32_t now_ms) {
 
   // Do not emit periodic idle @H onto a detached QUIET_HIZ UART1 port
   if (active_port_ == kPortUart1 && !transport_.isUartTxAttached()) {
+    teardownBleObserver();
     if (sweep_pending_) {
       radio_.abortSweepByOwner(ProtocolId::Quartermaster);
       sweep_pending_ = false;
       slice_idx_ = 0U;
+    }
+    if (running_) {
+      running_ = false;
+      if (arbiter_) {
+        arbiter_->release(ProtocolId::Quartermaster);
+      }
     }
     return;
   }
@@ -998,6 +1279,7 @@ void ProtoQuartermaster::onTick(uint32_t now_ms) {
   if (!running_ || slice_count_ == 0U) return;
 
   if (arbiter_ && arbiter_->currentOwner() != ProtocolId::Quartermaster) {
+    teardownBleObserver();
     radio_.abortSweepByOwner(ProtocolId::Quartermaster);
     sweep_pending_ = false;
     slice_idx_ = 0U;
@@ -1005,12 +1287,53 @@ void ProtoQuartermaster::onTick(uint32_t now_ms) {
     return;
   }
 
-  // Bounded <=550ms sliced scan driver + immediate per-slice @W streaming.
-  // Unified loop handles both Async HALs (breaks when next slice stays Pending) and Sync host mocks.
+  // Runtime 48 KiB contiguous-heap watchdog: unload BLE immediately while keeping dual-band Wi-Fi alive
+  if (ble_active_ && !checkBleRuntimeHeap()) {
+    const bool was_ble_window = ble_window_pending_;
+    if (was_ble_window) {
+      drainAndEmitBleObservations(now_ms);
+    }
+    degradeBleLowMemory(active_port_);
+    if (was_ble_window) {
+      const bool cycle_done = advanceSliceAfterWifiOrBle(now_ms);
+      if (cycle_done) {
+        if ((now_ms - last_status_ms_) >= kC5cQmStatusIntervalMs) {
+          emitStatus(active_port_, now_ms);
+        }
+        return;
+      }
+    }
+  }
+
   uint32_t status_now = now_ms;
+  if (ble_window_pending_) {
+    drainAndEmitBleObservations(now_ms);
+    if ((now_ms - ble_window_start_ms_) < kBleSliceDurationMs &&
+        radio_.isBleScanWindowPending()) {
+      if ((now_ms - last_status_ms_) >= kC5cQmStatusIntervalMs) {
+        emitStatus(active_port_, now_ms);
+      }
+      return;
+    }
+    radio_.cancelBleScanWindow();
+    const uint32_t ble_end_ms = sys_.millisNow();
+    drainAndEmitBleObservations(ble_end_ms);
+    ble_window_pending_ = false;
+    status_now = ble_end_ms;
+    const bool cycle_done = advanceSliceAfterWifiOrBle(ble_end_ms);
+    if (cycle_done) {
+      if ((status_now - last_status_ms_) >= kC5cQmStatusIntervalMs) {
+        emitStatus(active_port_, status_now);
+      }
+      return;
+    }
+  }
+
+  // Bounded <=550ms sliced scan driver + immediate per-slice @W streaming + 200ms staggered BLE window.
+  // Unified loop handles both Async HALs (breaks when next slice stays Pending) and Sync host mocks.
   if (!sweep_pending_ &&
-      (slice_idx_ > 0U || !has_completed_cycle_ || (now_ms - last_cycle_end_ms_) >= 50U)) {
-    launchAsyncSlice(now_ms);
+      (slice_idx_ > 0U || !has_completed_cycle_ || (status_now - last_cycle_end_ms_) >= 50U)) {
+    launchAsyncSlice(status_now);
   }
 
   for (uint8_t guard = 0U; guard < slice_count_ && sweep_pending_; ++guard) {
@@ -1020,16 +1343,19 @@ void ProtoQuartermaster::onTick(uint32_t now_ms) {
       const uint32_t slice_end_ms = sys_.millisNow();
       status_now = slice_end_ms;
       processSliceCompletion(st);
-      slice_idx_++;
-      if (slice_idx_ >= slice_count_) {
-        slice_idx_ = 0U;
-        sweeps_completed_++;
-        last_full_sweep_ms_ = slice_end_ms - cycle_start_ms_;
-        last_cycle_end_ms_ = slice_end_ms;
-        has_completed_cycle_ = true;
-        if (slices_cover_dual_band_ && !cycle_had_error_ && cycle_observed_count_ == 0U) {
-          (void)radio_.tryOneShotPhyRecalOnEmptyDualBand();
+
+      // Interleave a 200 ms passive BLE Observer slice between Wi-Fi slices when active
+      if (ble_active_) {
+        if (!checkBleRuntimeHeap()) {
+          degradeBleLowMemory(active_port_);
+        } else if (radio_.startBleScanWindow(kBleSliceDurationMs)) {
+          ble_window_pending_ = true;
+          ble_window_start_ms_ = slice_end_ms;
+          break;
         }
+      }
+
+      if (advanceSliceAfterWifiOrBle(slice_end_ms)) {
         break;
       }
       launchAsyncSlice(slice_end_ms);

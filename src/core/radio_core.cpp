@@ -282,6 +282,7 @@ uint32_t RadioCore::allocGeneration() {
 
 void RadioCore::reset() {
   abortSweep();
+  radio_.stopBleObserver();
   if (promiscuous_active_) {
     radio_.setPromiscuous(false, 0U);
     promiscuous_active_ = false;
@@ -313,6 +314,7 @@ bool RadioCore::setRadioPowerInternal(bool enable, bool abort_active_sweep) {
     if (abort_active_sweep) {
       abortSweep();
     }
+    radio_.stopBleObserver();
     if (!radio_enabled_) {
       return true;
     }
@@ -1128,6 +1130,107 @@ bool RadioCore::transmitRaw80211(uint8_t ch,
   (void)en_sys_seq;
   return false;
 #endif
+}
+
+uint8_t mapBleAdvEventTypeToFlags(uint8_t hci_evtype) {
+  // PROTOCOL.md line 41: bit0 connectable, bit1 scannable, bit2 scan response.
+  // Scan response reports bits 1 and 2 set, with bit 0 strictly 0.
+  switch (hci_evtype) {
+    case kBleAdvEvtInd:
+      return static_cast<uint8_t>(kBleFlagConnectable | kBleFlagScannable);
+    case kBleAdvEvtDirInd:
+      return kBleFlagConnectable;
+    case kBleAdvEvtScanInd:
+      return kBleFlagScannable;
+    case kBleAdvEvtNonconnInd:
+      return 0x00U;
+    case kBleAdvEvtScanRsp:
+      return static_cast<uint8_t>(kBleFlagScannable | kBleFlagScanResponse);
+    default:
+      return 0x00U;
+  }
+}
+
+void parseBleAdvertisingData(const uint8_t* data, size_t data_len, RawBleObservation* out_obs) {
+  if (!out_obs) {
+    return;
+  }
+  out_obs->has_mfg_id = false;
+  out_obs->mfg_id = 0U;
+  out_obs->name_len = 0U;
+  if (!data || data_len == 0U) {
+    return;
+  }
+
+  bool has_complete_name = false;
+  size_t pos = 0U;
+  while (pos < data_len) {
+    const uint8_t field_len = data[pos];
+    if (field_len == 0U) {
+      break;  // Core Spec zero padding terminates AD structures
+    }
+    const size_t total_len = 1U + static_cast<size_t>(field_len);
+    if (total_len > (data_len - pos)) {
+      break;  // Malformed truncated AD element; stop safely without OOB read
+    }
+    const uint8_t ad_type = data[pos + 1U];
+    const uint8_t* payload = data + pos + 2U;
+    const size_t payload_len = static_cast<size_t>(field_len) - 1U;
+
+    if (ad_type == 0xFFU) {
+      if (!out_obs->has_mfg_id && payload_len >= 2U) {
+        out_obs->mfg_id = static_cast<uint16_t>(payload[0]) |
+                          static_cast<uint16_t>(static_cast<uint16_t>(payload[1]) << 8U);
+        out_obs->has_mfg_id = true;
+      }
+    } else if (ad_type == 0x09U) {
+      if (!has_complete_name && payload_len > 0U) {
+        const size_t copy_len = (payload_len < kBleMaxNameBytes) ? payload_len : kBleMaxNameBytes;
+        memcpy(out_obs->name, payload, copy_len);
+        out_obs->name_len = static_cast<uint8_t>(copy_len);
+        has_complete_name = true;
+      }
+    } else if (ad_type == 0x08U) {
+      if (!has_complete_name && out_obs->name_len == 0U && payload_len > 0U) {
+        const size_t copy_len = (payload_len < kBleMaxNameBytes) ? payload_len : kBleMaxNameBytes;
+        memcpy(out_obs->name, payload, copy_len);
+        out_obs->name_len = static_cast<uint8_t>(copy_len);
+      }
+    }
+    pos += total_len;
+  }
+}
+
+bool RadioCore::supportsBleObserver() const {
+  return radio_.supportsBleObserver();
+}
+
+bool RadioCore::startBleObserver() {
+  return radio_.startBleObserver();
+}
+
+void RadioCore::stopBleObserver() {
+  radio_.stopBleObserver();
+}
+
+bool RadioCore::isBleObserverActive() const {
+  return radio_.isBleObserverActive();
+}
+
+bool RadioCore::startBleScanWindow(uint16_t duration_ms) {
+  return radio_.startBleScanWindow(duration_ms);
+}
+
+bool RadioCore::isBleScanWindowPending() const {
+  return radio_.isBleScanWindowPending();
+}
+
+void RadioCore::cancelBleScanWindow() {
+  radio_.cancelBleScanWindow();
+}
+
+size_t RadioCore::drainBleObservations(RawBleObservation* out_buf, size_t max_count) {
+  return radio_.drainBleObservations(out_buf, max_count);
 }
 
 }  // namespace c5c

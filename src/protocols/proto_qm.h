@@ -57,7 +57,13 @@ struct QmScanSlice {
 // Implemented strictly from public PROTOCOL.md (zero GPL code).
 class ProtoQuartermaster final : public IProtocolAdapter {
  public:
-  static constexpr uint8_t kMaxSlices = 5U;
+  static constexpr uint8_t  kMaxSlices = 5U;
+  static constexpr uint32_t kBleMinLargestBlockBytes = 49152UL;  // 48 KiB
+  static constexpr uint32_t kBleMinFreeHeapBytes     = 65536UL;  // 64 KiB
+  static constexpr uint16_t kBleSliceDurationMs      = 200U;     // 200 ms stagger window
+  static constexpr uint8_t  kBleMetaAddrRandom       = (1U << 0);
+  static constexpr uint8_t  kBleMetaReportedName     = (1U << 1);
+  static constexpr uint8_t  kBleMetaReportedMfg      = (1U << 2);
 
   ProtoQuartermaster(RadioCore& radio,
                      ITransportHal& transport,
@@ -95,6 +101,7 @@ class ProtoQuartermaster final : public IProtocolAdapter {
   static bool isRecognizedCommand(const char* cmd, size_t clen);
   static bool isAllowedC5LedGpio(int gpio);
   static uint32_t hashMac6(const uint8_t mac[6]);
+  static uint32_t hashBleAddr(const uint8_t addr[6], uint8_t addr_type);
 
   bool isRunning() const { return running_; }
   bool hasScratchPool() const { return pool_ != nullptr; }
@@ -105,7 +112,12 @@ class ProtoQuartermaster final : public IProtocolAdapter {
   uint32_t sweepsCompleted() const { return sweeps_completed_; }
   uint32_t lastFullSweepMs() const { return last_full_sweep_ms_; }
   uint32_t networksReported() const { return networks_reported_; }
+  uint32_t devicesReported() const { return devices_reported_; }
   size_t wifiDedupCount() const;
+  size_t bleDedupCount() const;
+  bool isBleActive() const { return ble_active_; }
+  bool isBleDisabledLowMem() const { return ble_disabled_low_mem_; }
+  bool isBleWindowPending() const { return ble_window_pending_; }
 
  private:
   void clearPool();
@@ -115,6 +127,21 @@ class ProtoQuartermaster final : public IProtocolAdapter {
                            uint32_t now_ms,
                            size_t* out_idx,
                            bool* out_found) const;
+  bool isBleSlotUsed(size_t idx) const;
+  void markBleSlotUsed(size_t idx);
+  void lookupBleDedupSlot(const uint8_t addr[6],
+                          uint8_t addr_type,
+                          uint32_t now_ms,
+                          size_t* out_idx,
+                          bool* out_found) const;
+  bool checkBleAdmissionHeap() const;
+  bool checkBleRuntimeHeap() const;
+  void teardownBleObserver();
+  void degradeBleLowMemory(PortId target);
+  void tryActivateBleObserver(PortId target);
+  void drainAndEmitBleObservations(uint32_t emit_ms);
+  void emitBleSightingIfDue(PortId target, const RawBleObservation& obs, uint32_t emit_ms);
+  bool advanceSliceAfterWifiOrBle(uint32_t end_ms);
   void rebuildScanSlices();
   bool sendFramed(PortId target, const char* body_without_at_and_star);
   void emitIdentityIfDiverged(PortId target,
@@ -157,6 +184,8 @@ class ProtoQuartermaster final : public IProtocolAdapter {
   uint32_t sweeps_completed_;
   uint32_t last_full_sweep_ms_;
   uint32_t networks_reported_;
+  uint32_t devices_reported_;
+  uint32_t ble_window_start_ms_;
   uint32_t last_host_line_ms_;
   uint32_t last_status_ms_;
   uint32_t last_hello_ms_;
@@ -167,6 +196,9 @@ class ProtoQuartermaster final : public IProtocolAdapter {
   bool     slices_cover_dual_band_;
   bool     has_completed_cycle_;
   bool     sweep_pending_;
+  bool     ble_active_;
+  bool     ble_window_pending_;
+  bool     ble_disabled_low_mem_;
   bool     reset_note_emitted_;
 };
 

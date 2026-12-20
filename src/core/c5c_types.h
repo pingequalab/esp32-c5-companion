@@ -124,6 +124,32 @@ static constexpr uint16_t kApFlag11ac   = (1U << 6);
 static constexpr uint16_t kApFlag11ax   = (1U << 7);
 static constexpr uint16_t kApFlagFtm    = (1U << 8);
 
+// Quartermaster @B flags bitmask (PROTOCOL.md line 41)
+static constexpr uint8_t kBleFlagConnectable  = (1U << 0);
+static constexpr uint8_t kBleFlagScannable    = (1U << 1);
+static constexpr uint8_t kBleFlagScanResponse = (1U << 2);
+
+// Standard BLE HCI legacy advertising report event types (nimble/hci_common.h:2799-2803)
+static constexpr uint8_t kBleAdvEvtInd        = 0U;
+static constexpr uint8_t kBleAdvEvtDirInd     = 1U;
+static constexpr uint8_t kBleAdvEvtScanInd    = 2U;
+static constexpr uint8_t kBleAdvEvtNonconnInd = 3U;
+static constexpr uint8_t kBleAdvEvtScanRsp    = 4U;
+
+static constexpr size_t kBleMaxNameBytes = 64U;
+
+struct RawBleObservation {
+  uint32_t seen_ms;
+  uint16_t mfg_id;
+  uint8_t  addr[6];    // Big-endian network byte order: addr[0]=AA .. addr[5]=FF
+  uint8_t  addr_type;  // 0 = public, 1 = random
+  int8_t   rssi;
+  uint8_t  flags;      // kBleFlag*
+  bool     has_mfg_id;
+  uint8_t  name_len;   // 0..kBleMaxNameBytes
+  uint8_t  name[kBleMaxNameBytes];
+};
+
 struct RawApObservation {
   uint8_t    bssid[6];
   uint8_t    ssid[32];
@@ -237,5 +263,9 @@ const char* authToC5pName(AuthMode auth);
 const char* rfRecalStateName(RfRecalState state);
 void formatMacUpper(const uint8_t bssid[6], char out[18]);
 void formatNodeIdLower(const uint8_t mac[6], char out[13]);
+
+// Single-source-of-truth BLE legacy advertising helpers (shared by ESP32-C5 NimBLE HAL & host tests)
+uint8_t mapBleAdvEventTypeToFlags(uint8_t hci_evtype);
+void parseBleAdvertisingData(const uint8_t* data, size_t data_len, RawBleObservation* out_obs);
 
 }  // namespace c5c

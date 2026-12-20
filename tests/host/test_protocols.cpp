@@ -1278,9 +1278,502 @@ void test_qm01_identity_2048_dedup_and_5_slice_streaming() {
     empty_eng.tick();
     assert(empty_eng.qm().sweepsCompleted() == 1U);
     assert(empty_hal.erase_phy_cal_calls_ == 1);
+
+    // Negative check (QM-01 NOTE): single-band 2.4G-only 0-AP QM cycle MUST NOT trigger PHY recal
+    MockHal single_hal;
+    CompanionEngine single_eng(single_hal, single_hal, single_hal);
+    single_eng.begin();
+    const char* single_plan = "#PLAN,1,US,0040,0001,30,80,110,0\n#START\n";
+    single_eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>(single_plan), strlen(single_plan));
+    single_hal.now_ms_ += 100U;
+    single_eng.tick();
+    assert(single_eng.qm().sweepsCompleted() == 1U);
+    assert(single_hal.erase_phy_cal_calls_ == 0);
   }
 
   printf("  [PASS] test_qm01_identity_2048_dedup_and_5_slice_streaming\n");
+}
+
+void test_qm02_ondemand_nimble_200ms_stagger_and_512_ble_dedup() {
+  // -------------------------------------------------------------------------
+  // Part A: Single-source BLE AD parser & malformed TLV bounds safety (ASan)
+  // -------------------------------------------------------------------------
+  {
+    assert(mapBleAdvEventTypeToFlags(kBleAdvEvtInd) == 0x03U);
+    assert(mapBleAdvEventTypeToFlags(kBleAdvEvtDirInd) == 0x01U);
+    assert(mapBleAdvEventTypeToFlags(kBleAdvEvtScanInd) == 0x02U);
+    assert(mapBleAdvEventTypeToFlags(kBleAdvEvtNonconnInd) == 0x00U);
+    assert(mapBleAdvEventTypeToFlags(kBleAdvEvtScanRsp) == 0x06U);
+    assert((mapBleAdvEventTypeToFlags(kBleAdvEvtScanRsp) & kBleFlagConnectable) == 0U);
+    assert(mapBleAdvEventTypeToFlags(0xFFU) == 0x00U);
+
+    // Short name (0x08) followed by Complete name (0x09) + Apple LE mfg_id (0x4C, 0x00 -> 0x004C)
+    const uint8_t ad_full[] = {
+        3, 0x08, 'H', 'i',
+        6, 0x09, 'S', 'c', 'o', 'u', 't',
+        5, 0xFF, 0x4C, 0x00, 0x02, 0x15,
+        0,  // zero padding terminator
+        4, 0xFF, 0xAA, 0xBB, 0xCC,
+    };
+    RawBleObservation obs{};
+    parseBleAdvertisingData(ad_full, sizeof(ad_full), &obs);
+    assert(obs.has_mfg_id && obs.mfg_id == 0x004CU);
+    assert(obs.name_len == 5U && memcmp(obs.name, "Scout", 5U) == 0);
+
+    // Truncated / malformed AD payloads must stop safely without OOB read
+    const uint8_t ad_trunc1[] = {10, 0x09, 'A', 'B'};
+    parseBleAdvertisingData(ad_trunc1, sizeof(ad_trunc1), &obs);
+    assert(!obs.has_mfg_id && obs.name_len == 0U);
+
+    const uint8_t ad_trunc_mfg[] = {2, 0xFF, 0x4C};  // payload_len == 1 < 2
+    parseBleAdvertisingData(ad_trunc_mfg, sizeof(ad_trunc_mfg), &obs);
+    assert(!obs.has_mfg_id);
+
+    const uint8_t ad_len_one[] = {1, 0x09};
+    parseBleAdvertisingData(ad_len_one, sizeof(ad_len_one), &obs);
+    assert(obs.name_len == 0U);
+
+    // Overlong Complete Local Name (> 64 bytes): exact 64B kept, 65B truncated to 64B
+    uint8_t ad_64[66];
+    ad_64[0] = 65;
+    ad_64[1] = 0x09;
+    memset(ad_64 + 2, 'Y', 64);
+    parseBleAdvertisingData(ad_64, sizeof(ad_64), &obs);
+    assert(obs.name_len == 64U && obs.name[63] == 'Y');
+
+    uint8_t ad_long[72];
+    ad_long[0] = 71;
+    ad_long[1] = 0x09;
+    memset(ad_long + 2, 'Z', 70);
+    parseBleAdvertisingData(ad_long, sizeof(ad_long), &obs);
+    assert(obs.name_len == kBleMaxNameBytes && obs.name[63] == 'Z');
+
+    // Short name (0x08) placed AFTER Complete name (0x09) MUST NOT overwrite Complete name
+    const uint8_t ad_complete_first[] = {5, 0x09, 'F', 'u', 'l', 'l', 3, 0x08, 'S', 'h'};
+    parseBleAdvertisingData(ad_complete_first, sizeof(ad_complete_first), &obs);
+    assert(obs.name_len == 4U && memcmp(obs.name, "Full", 4U) == 0);
+
+    // field_len == 255 overflow guard, empty buffer, and nullptr out_obs
+    const uint8_t ad_255[] = {255, 0x09, 'A', 'B'};
+    parseBleAdvertisingData(ad_255, sizeof(ad_255), &obs);
+    assert(obs.name_len == 0U && !obs.has_mfg_id);
+    parseBleAdvertisingData(ad_255, 0U, &obs);
+    assert(obs.name_len == 0U && !obs.has_mfg_id);
+    parseBleAdvertisingData(nullptr, 10, &obs);
+    assert(obs.name_len == 0U && !obs.has_mfg_id);
+    parseBleAdvertisingData(ad_full, sizeof(ad_full), nullptr);
+  }
+
+  // -------------------------------------------------------------------------
+  // Part B: 0 RAM tax when inactive + dual 48KiB/64KiB admission watchdog
+  // -------------------------------------------------------------------------
+  {
+    MockHal hal;
+    hal.ble_observer_supported_ = true;
+    hal.ble_heap_cost_bytes_ = 32768U;
+    hal.free_heap_ = 160000U;
+    hal.largest_free_block_override_ = 90000;
+    CompanionEngine eng(hal, hal, hal);
+    eng.begin();
+    assert(hal.ble_start_calls_ == 0);
+    assert(!hal.ble_observer_active_);
+
+    // Non-BLE session (#HELLO + #PLAN ble=0 + #PLAN ble=1 while idle) -> still 0 BLE init!
+    hal.clearOutputs();
+    eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>("#HELLO\n"), 7);
+    assert(hal.usb_lines_.size() == 2U);
+    assert(hal.usb_lines_[1].find("+ble,") != std::string::npos);
+    assert(hal.ble_start_calls_ == 0);
+
+    const char* p_off = "#PLAN,1,US,0040,0001,30,80,110,0\n#START\n";
+    eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>(p_off), strlen(p_off));
+    hal.now_ms_ += 100U;
+    eng.tick();
+    assert(hal.ble_start_calls_ == 0);
+    assert(!eng.qm().isBleActive());
+
+    const char* stop_cmd = "#STOP\n";
+    eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>(stop_cmd), strlen(stop_cmd));
+    const char* p_idle_on = "#PLAN,2,US,0040,0001,30,80,110,1\n";
+    eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>(p_idle_on), strlen(p_idle_on));
+    assert(hal.ble_start_calls_ == 0);  // Idle MUST keep 0 RAM tax even after #PLAN ble=1
+
+    // Guard 1: freeHeap < 64 KiB (65535) with ample largest block (60000) -> REFUSED
+    hal.free_heap_ = 65535U;
+    hal.largest_free_block_override_ = 60000;
+    hal.clearOutputs();
+    eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>("#START\n"), 7);
+    assert(hal.ble_start_calls_ == 0);
+    assert(eng.qm().isBleDisabledLowMem());
+    bool saw_low_mem = false;
+    for (const auto& l : hal.usb_lines_) {
+      if (l.find(",ble disabled: low memory*") != std::string::npos) saw_low_mem = true;
+    }
+    assert(saw_low_mem);
+
+    // @H MUST strip "+ble" immediately after low-memory degradation
+    hal.clearOutputs();
+    eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>("#HELLO\n"), 7);
+    assert(hal.usb_lines_[1].find("+ble,") == std::string::npos);
+  }
+
+  {
+    // Guard 2: freeHeap ample (90000), largestBlock < 48 KiB (49151) -> REFUSED
+    MockHal hal;
+    hal.ble_observer_supported_ = true;
+    hal.ble_heap_cost_bytes_ = 32768U;
+    hal.free_heap_ = 90000U;
+    hal.largest_free_block_override_ = 49151;
+    CompanionEngine eng(hal, hal, hal);
+    eng.begin();
+    const char* p_try2 = "#PLAN,3,US,0040,0001,30,80,110,1\n#START\n";
+    eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>(p_try2), strlen(p_try2));
+    assert(hal.ble_start_calls_ == 0);
+    assert(eng.qm().isBleDisabledLowMem());
+  }
+
+  {
+    // Exact threshold PASS: freeHeap == 65536, largestBlock == 49152 -> ALLOWED
+    MockHal hal;
+    hal.ble_observer_supported_ = true;
+    hal.ble_heap_cost_bytes_ = 0U;
+    hal.free_heap_ = 65536U;
+    hal.largest_free_block_override_ = 49152;
+    CompanionEngine eng(hal, hal, hal);
+    eng.begin();
+    const char* p_pass = "#PLAN,4,US,0040,0001,30,80,110,1\n#START\n";
+    eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>(p_pass), strlen(p_pass));
+    assert(hal.ble_start_calls_ == 1);
+    assert(eng.qm().isBleActive());
+    assert(!eng.qm().isBleDisabledLowMem());
+  }
+
+  // -------------------------------------------------------------------------
+  // Part C: 200ms stagger window + ADV_IND/SCAN_RSP separate @B lines + no Wi-Fi preemption
+  // -------------------------------------------------------------------------
+  {
+    MockHal hal;
+    hal.ble_observer_supported_ = true;
+    hal.async_scan_mode_ = true;
+    hal.ble_heap_cost_bytes_ = 32768U;
+    hal.free_heap_ = 160000U;
+    hal.largest_free_block_override_ = -1;
+    CompanionEngine eng(hal, hal, hal);
+    eng.begin();
+
+    const uint8_t ap_mac[6] = {0xAA, 0xBB, 0xCC, 0x00, 0x00, 0x01};
+    const uint8_t b_mac[6]  = {0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01};
+    hal.canned_aps_.push_back(MockHal::makeAp(ap_mac, "StagAp", 6, -55));
+
+    // Dual-slice US plan: slice 0 (2.4G ch6 Active), slice 1 (5G ch36 Active)
+    const char* p_stag = "#PLAN,1,US,0040,0002,30,80,110,1\n#START\n";
+    eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>(p_stag), strlen(p_stag));
+    assert(eng.qm().sliceCount() == 2U);
+    assert(eng.qm().isBleActive());
+
+    // Launch Wi-Fi slice 0
+    eng.tick();
+    assert(hal.async_start_calls_ == 1);
+    assert(hal.ble_window_start_calls_ == 0);
+
+    // Complete Wi-Fi slice 0 -> emits @W and enters 200ms BLE stagger window (NO Wi-Fi slice 1 yet!)
+    hal.clearOutputs();
+    hal.now_ms_ += 120U;
+    hal.completeAsyncScanNow(true);
+    eng.tick();
+    assert(hasPrefix(hal.usb_lines_, "@W,"));
+    assert(hal.ble_window_start_calls_ == 1);
+    assert(hal.ble_window_duration_ms_ == 200U);
+    assert(hal.async_start_calls_ == 1);  // MUST NOT start slice 1 during BLE window
+
+    // Mid-window (+100ms): push ADV_IND (no name/mfg) and SCAN_RSP (with name + mfg 0x004C)
+    hal.now_ms_ += 100U;
+    const uint8_t ad_empty[] = {2, 0x01, 0x06};
+    const uint8_t ad_rsp[]   = {6, 0x09, 'P', 'i', 'n', 'g', '1', 5, 0xFF, 0x4C, 0x00, 0x10, 0x05};
+    hal.pushMockBleFrame(b_mac, 1U, -65, kBleAdvEvtInd, ad_empty, sizeof(ad_empty), hal.now_ms_ - 40U);
+    hal.pushMockBleFrame(b_mac, 1U, -65, kBleAdvEvtScanRsp, ad_rsp, sizeof(ad_rsp), hal.now_ms_ - 20U);
+
+    hal.clearOutputs();
+    eng.tick();
+    assert(hal.async_start_calls_ == 1);  // Still inside 200ms BLE window!
+    size_t b_cnt = 0U;
+    bool saw_ind = false;
+    bool saw_rsp = false;
+    for (const auto& l : hal.usb_lines_) {
+      assert(verifyQmFrameXor(l));
+      if (l.rfind("@B,", 0) == 0) {
+        b_cnt++;
+        if (l.find(",40,DE:AD:BE:EF:00:01,1,-65,3,,*") != std::string::npos) saw_ind = true;
+        if (l.find(",20,DE:AD:BE:EF:00:01,1,-65,6,004c,50696e6731*") != std::string::npos) saw_rsp = true;
+      }
+    }
+    assert(b_cnt == 2U && saw_ind && saw_rsp);
+    assert(eng.qm().devicesReported() == 1U);
+
+    // Finish 200ms BLE window (+105ms -> total 205ms) -> MUST now launch Wi-Fi slice 1
+    hal.now_ms_ += 105U;
+    hal.clearOutputs();
+    eng.tick();
+    assert(hal.async_start_calls_ == 2);
+    assert(!eng.qm().isBleWindowPending());
+  }
+
+  // -------------------------------------------------------------------------
+  // Part D: 512-slot BLE dedup, Public/Random isolation, name/mfg补报, -92dBm, 30s, backpressure, eviction & @S
+  // -------------------------------------------------------------------------
+  {
+    MockHal hal;
+    hal.ble_observer_supported_ = true;
+    hal.free_heap_ = 200000U;
+    hal.largest_free_block_override_ = 160000;
+    CompanionEngine eng(hal, hal, hal);
+    eng.begin();
+
+    const char* p_d = "#PLAN,1,US,0040,0001,30,80,110,1\n#START\n";
+    eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>(p_d), strlen(p_d));
+    hal.clearOutputs();
+
+    auto makeBleMac = [](uint32_t idx, uint8_t out[6]) {
+      out[0] = 0xC0U;
+      out[1] = 0x42U;
+      out[2] = 0x4CU;
+      out[3] = static_cast<uint8_t>((idx >> 16) & 0xFFU);
+      out[4] = static_cast<uint8_t>((idx >> 8) & 0xFFU);
+      out[5] = static_cast<uint8_t>(idx & 0xFFU);
+    };
+
+    // Helper: push frames and run a 200ms stagger tick window
+    auto flushBleFrames = [&](uint32_t dt_ms) {
+      hal.now_ms_ += dt_ms;
+      hal.clearOutputs();
+      eng.tick();  // runs Wi-Fi slice + starts 200ms BLE window
+      hal.now_ms_ += 10U;
+      eng.tick();  // drains BLE queue
+      std::vector<std::string> out = hal.usb_lines_;
+      hal.now_ms_ += 210U;
+      eng.tick();  // ends BLE window
+      return out;
+    };
+
+    // Fill all 512 slots across 32 batches of 16 devices (addr=0..511, public=0, no name/mfg)
+    size_t total_b = 0U;
+    for (uint32_t batch = 0U; batch < 32U; ++batch) {
+      for (uint32_t j = 0U; j < 16U; ++j) {
+        uint8_t mac[6];
+        makeBleMac(batch * 16U + j, mac);
+        hal.pushMockBleFrame(mac, 0U, -70, kBleAdvEvtInd, nullptr, 0U);
+      }
+      if ((batch % 8U) == 7U) {
+        eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>("#HELLO\n"), 7);
+      }
+      auto lines = flushBleFrames(60U);
+      for (const auto& l : lines) {
+        if (l.rfind("@B,", 0) == 0) total_b++;
+      }
+    }
+    assert(total_b == 512U);
+    assert(eng.qm().bleDedupCount() == 512U);
+    assert(eng.qm().devicesReported() == 512U);
+
+    // Re-observing device #100 with same addr_type/RSSI & no new name/mfg -> suppressed
+    uint8_t mac100[6];
+    makeBleMac(100U, mac100);
+    hal.pushMockBleFrame(mac100, 0U, -70, kBleAdvEvtInd, nullptr, 0U);
+    assert(!hasPrefix(flushBleFrames(60U), "@B,"));
+
+    // First name discovery on device #100 -> immediately re-reported with exact payload (devicesReported stays 512!)
+    const uint8_t ad_name[] = {4, 0x09, 'B', 'o', 'x'};
+    hal.pushMockBleFrame(mac100, 0U, -70, kBleAdvEvtScanRsp, ad_name, sizeof(ad_name));
+    auto name_lines = flushBleFrames(60U);
+    bool saw_name_b = false;
+    for (const auto& l : name_lines) {
+      if (l.find(",C0:42:4C:00:00:64,0,-70,6,,426f78*") != std::string::npos) saw_name_b = true;
+    }
+    assert(saw_name_b);
+    assert(eng.qm().devicesReported() == 512U);
+    // Repeat name -> suppressed
+    hal.pushMockBleFrame(mac100, 0U, -70, kBleAdvEvtScanRsp, ad_name, sizeof(ad_name));
+    assert(!hasPrefix(flushBleFrames(60U), "@B,"));
+
+    // First mfg_id discovery on device #100 -> immediately re-reported with exact LE mfg_id 004c
+    const uint8_t ad_mfg[] = {4, 0xFF, 0x4C, 0x00, 0x01};
+    hal.pushMockBleFrame(mac100, 0U, -70, kBleAdvEvtInd, ad_mfg, sizeof(ad_mfg));
+    auto mfg_lines = flushBleFrames(60U);
+    bool saw_mfg_b = false;
+    for (const auto& l : mfg_lines) {
+      if (l.find(",C0:42:4C:00:00:64,0,-70,3,004c,*") != std::string::npos) saw_mfg_b = true;
+    }
+    assert(saw_mfg_b);
+    assert(eng.qm().devicesReported() == 512U);
+    // Repeat mfg_id -> suppressed
+    hal.pushMockBleFrame(mac100, 0U, -70, kBleAdvEvtInd, ad_mfg, sizeof(ad_mfg));
+    assert(!hasPrefix(flushBleFrames(60U), "@B,"));
+
+    // Weaker below -92 floor (-93) -> suppressed; weaker >= -92 (-90) -> reported; stronger (-55) -> reported
+    hal.pushMockBleFrame(mac100, 0U, -93, kBleAdvEvtInd, nullptr, 0U);
+    assert(!hasPrefix(flushBleFrames(60U), "@B,"));
+    hal.pushMockBleFrame(mac100, 0U, -90, kBleAdvEvtInd, nullptr, 0U);
+    auto weak_lines = flushBleFrames(60U);
+    bool saw_weak_b = false;
+    for (const auto& l : weak_lines) {
+      if (l.find(",C0:42:4C:00:00:64,0,-90,3,,*") != std::string::npos) saw_weak_b = true;
+    }
+    assert(saw_weak_b);
+    hal.pushMockBleFrame(mac100, 0U, -55, kBleAdvEvtInd, nullptr, 0U);
+    auto strong_lines = flushBleFrames(60U);
+    bool saw_strong_b = false;
+    for (const auto& l : strong_lines) {
+      if (l.find(",C0:42:4C:00:00:64,0,-55,3,,*") != std::string::npos) saw_strong_b = true;
+    }
+    assert(saw_strong_b);
+
+    // Backpressure full on new device #512 -> drops without inserting or incrementing devicesReported
+    uint8_t mac512[6];
+    makeBleMac(512U, mac512);
+    const uint32_t drops_before = eng.qm().linesDropped();
+    hal.pushMockBleFrame(mac512, 0U, -60, kBleAdvEvtInd, nullptr, 0U);
+    hal.usb_backpressure_full_ = true;
+    auto bp_lines = flushBleFrames(60U);
+    hal.usb_backpressure_full_ = false;
+    assert(!hasPrefix(bp_lines, "@B,"));
+    assert(eng.qm().linesDropped() > drops_before);
+    assert(eng.qm().devicesReported() == 512U);
+
+    // Clear backpressure -> device #512 emits, evicts oldest slot (from batch 0), devicesReported == 513
+    hal.pushMockBleFrame(mac512, 0U, -60, kBleAdvEvtInd, nullptr, 0U);
+    assert(hasPrefix(flushBleFrames(60U), "@B,"));
+    assert(eng.qm().bleDedupCount() == 512U);
+    assert(eng.qm().devicesReported() == 513U);
+
+    // Same 6 bytes as mac512 with addr_type=1 (Random) is a distinct entry (isolates Public vs Random!)
+    hal.pushMockBleFrame(mac512, 1U, -60, kBleAdvEvtInd, nullptr, 0U);
+    assert(hasPrefix(flushBleFrames(60U), "@B,"));
+    assert(eng.qm().devicesReported() == 514U);
+
+    // 30s re-report rule on mac512 (public)
+    hal.now_ms_ += 15000U;
+    eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>("#HELLO\n"), 7);
+    hal.now_ms_ += 16000U;  // >= 30s elapsed
+    hal.pushMockBleFrame(mac512, 0U, -60, kBleAdvEvtInd, nullptr, 0U);
+    auto re30_lines = flushBleFrames(60U);
+    assert(hasPrefix(re30_lines, "@B,"));
+
+    // Wire @S exact 6th data field (index 6 after "@S") equals devices_reported == 514
+    hal.clearOutputs();
+    hal.now_ms_ += 2100U;
+    eng.tick();
+    bool saw_s_514 = false;
+    for (const auto& l : hal.usb_lines_) {
+      if (l.rfind("@S,", 0) == 0) {
+        assert(verifyQmFrameXor(l));
+        size_t pos = 0U;
+        std::vector<std::string> fields;
+        while (true) {
+          const size_t comma = l.find(',', pos);
+          if (comma == std::string::npos) {
+            fields.push_back(l.substr(pos));
+            break;
+          }
+          fields.push_back(l.substr(pos, comma - pos));
+          pos = comma + 1U;
+        }
+        if (fields.size() == 11U && fields[6] == "514") saw_s_514 = true;
+      }
+    }
+    assert(saw_s_514);
+  }
+
+  // -------------------------------------------------------------------------
+  // Part E: Runtime <48KiB watchdog degradation + full teardown on all exits
+  // -------------------------------------------------------------------------
+  {
+    MockHal hal;
+    hal.ble_observer_supported_ = true;
+    hal.ble_heap_cost_bytes_ = 20000U;
+    hal.free_heap_ = 160000U;
+    hal.largest_free_block_override_ = 100000;
+    const uint8_t ap_mac[6] = {0xAA, 0x00, 0x00, 0x00, 0x00, 0x02};
+    hal.canned_aps_.push_back(MockHal::makeAp(ap_mac, "AliveWifi", 6, -50));
+
+    CompanionEngine eng(hal, hal, hal);
+    eng.begin();
+    const char* p_on = "#PLAN,1,US,0040,0001,30,80,110,1\n#START\n";
+    eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>(p_on), strlen(p_on));
+    assert(hal.ble_observer_active_ && eng.qm().isBleActive());
+
+    // Drop largest contiguous block below 48 KiB at runtime -> BLE unloads, @L emitted, @H drops +ble, Wi-Fi survives!
+    hal.largest_free_block_override_ = 49151;
+    hal.clearOutputs();
+    hal.now_ms_ += 60U;
+    eng.tick();
+    assert(!hal.ble_observer_active_ && !eng.qm().isBleActive());
+    assert(eng.qm().isBleDisabledLowMem());
+    assert(hal.ble_stop_calls_ == 1);
+    assert(hal.free_heap_ == 160000U);  // Heap 100% reclaimed
+    assert(hasPrefix(hal.usb_lines_, "@W,"));
+    bool saw_rt_log = false;
+    for (const auto& l : hal.usb_lines_) {
+      if (l.find(",ble disabled: low memory*") != std::string::npos) saw_rt_log = true;
+    }
+    assert(saw_rt_log);
+    hal.clearOutputs();
+    eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>("#HELLO\n"), 7);
+    assert(hal.usb_lines_[1].find("+ble,") == std::string::npos);
+
+    // Exit checks: #STOP, #PLAN ble=0, 30s timeout, arbiter preemption (PING), #REBOOT
+    auto checkTeardown = [&](const char* trigger_cmd, uint32_t advance_ms, bool preempt) {
+      MockHal th;
+      th.ble_observer_supported_ = true;
+      th.ble_heap_cost_bytes_ = 20000U;
+      th.free_heap_ = 160000U;
+      th.largest_free_block_override_ = 100000;
+      CompanionEngine teng(th, th, th);
+      teng.begin();
+      teng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>(p_on), strlen(p_on));
+      assert(th.ble_observer_active_);
+      if (trigger_cmd) {
+        teng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>(trigger_cmd), strlen(trigger_cmd));
+      } else if (preempt) {
+        teng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>("PING\n"), 5);
+      } else {
+        th.now_ms_ += advance_ms;
+        teng.tick();
+      }
+      assert(!th.ble_observer_active_);
+      assert(th.ble_stop_calls_ == 1);
+      assert(th.free_heap_ == 160000U);
+    };
+    checkTeardown("#STOP\n", 0U, false);
+    checkTeardown("#PLAN,2,US,0040,0001,30,80,110,0\n", 0U, false);
+    checkTeardown(nullptr, kC5cQmHostTimeoutMs + 100U, false);
+    checkTeardown(nullptr, 0U, true);
+    checkTeardown("#REBOOT\n", 0U, false);
+
+    // Mid-BLE-window runtime <48KiB drop drains tail frames, unloads BLE, and advances slice cleanly
+    MockHal wh;
+    wh.ble_observer_supported_ = true;
+    wh.ble_heap_cost_bytes_ = 20000U;
+    wh.free_heap_ = 160000U;
+    wh.largest_free_block_override_ = 100000;
+    const uint8_t w_bmac[6] = {0xAA, 0xBB, 0x00, 0x00, 0x00, 0x09};
+    CompanionEngine weng(wh, wh, wh);
+    weng.begin();
+    const char* p_2s = "#PLAN,1,US,0040,0002,30,80,110,1\n#START\n";
+    weng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>(p_2s), strlen(p_2s));
+    wh.now_ms_ += 60U;
+    weng.tick();  // slice 0 completes -> enters 200ms BLE window
+    assert(weng.qm().isBleWindowPending());
+    wh.pushMockBleFrame(w_bmac, 0U, -62, kBleAdvEvtInd, nullptr, 0U);
+    wh.largest_free_block_override_ = 49151;
+    wh.clearOutputs();
+    wh.now_ms_ += 20U;
+    weng.tick();
+    assert(!wh.ble_observer_active_ && !weng.qm().isBleWindowPending());
+    assert(weng.qm().isBleDisabledLowMem());
+    assert(hasPrefix(wh.usb_lines_, "@B,"));  // tail frame drained before teardown
+  }
+
+  printf("  [PASS] test_qm02_ondemand_nimble_200ms_stagger_and_512_ble_dedup\n");
 }
 
 #else
@@ -1379,6 +1872,7 @@ int main() {
   test_companion_engine_settings_nvs_persistence();
   test_base01_c5p_evil_extensions_and_baud_fallback();
   test_qm01_identity_2048_dedup_and_5_slice_streaming();
+  test_qm02_ondemand_nimble_200ms_stagger_and_512_ble_dedup();
 #else
   test_compiled_protocol_subset_pruning();
 #endif

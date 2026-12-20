@@ -128,6 +128,16 @@ class RadioCore {
   bool everObservedAp() const { return ever_observed_ap_; }
   bool tryOneShotPhyRecalOnEmptyDualBand();
 
+  // On-demand minimal passive NimBLE GAP Observer forwarding
+  bool supportsBleObserver() const;
+  bool startBleObserver();
+  void stopBleObserver();
+  bool isBleObserverActive() const;
+  bool startBleScanWindow(uint16_t duration_ms);
+  bool isBleScanWindowPending() const;
+  void cancelBleScanWindow();
+  size_t drainBleObservations(RawBleObservation* out_buf, size_t max_count);
+
  private:
   enum class SweepState : uint8_t {
     Idle = 0,

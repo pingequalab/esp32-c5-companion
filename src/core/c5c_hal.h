@@ -121,6 +121,24 @@ class IRadioHal {
   // Erase only the ESP-IDF "phy" NVS calibration namespace (preserves user "c5c" settings).
   // Used as a one-shot boot self-heal when initial dual-band scan returns 0 APs.
   virtual bool erasePhyCalData() { return false; }
+
+  // On-demand minimal passive NimBLE GAP Observer (0 RAM tax when inactive).
+  // Default no-ops preserve compatibility with Wi-Fi-only host mocks/boards.
+  virtual bool supportsBleObserver() const { return false; }
+  virtual bool startBleObserver() { return false; }
+  virtual void stopBleObserver() {}
+  virtual bool isBleObserverActive() const { return false; }
+  virtual bool startBleScanWindow(uint16_t duration_ms) {
+    (void)duration_ms;
+    return false;
+  }
+  virtual bool isBleScanWindowPending() const { return false; }
+  virtual void cancelBleScanWindow() {}
+  virtual size_t drainBleObservations(RawBleObservation* out_buf, size_t max_count) {
+    (void)out_buf;
+    (void)max_count;
+    return 0U;
+  }
 };
 
 class ITransportHal {
@@ -186,6 +204,8 @@ class ISystemHal {
 
   virtual uint32_t millisNow() const = 0;
   virtual uint32_t freeHeapBytes() const = 0;
+  // Largest contiguous allocatable 8-bit heap block (defaults to freeHeapBytes() for simple mocks).
+  virtual uint32_t largestFreeBlockBytes() const { return freeHeapBytes(); }
   virtual void getFactoryMac(uint8_t out_mac[6]) const = 0;
   // Optional 6-byte prefix of legacy 8-byte EUI-64 default eFuse MAC (ESP32-C5/C6 IEEE 802.15.4).
   // Defaults to copying getFactoryMac() so platforms/mocks without EUI-64 divergence emit no @I.
