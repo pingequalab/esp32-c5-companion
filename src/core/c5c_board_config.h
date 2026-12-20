@@ -34,13 +34,20 @@
 #define C5C_ENABLE_RESEARCH_TX 1
 #endif
 
+// Fallback guard if a custom board config omits C5C_QM_LOCK_LED_NONE
+#ifndef C5C_QM_LOCK_LED_NONE
+#define C5C_QM_LOCK_LED_NONE 0
+#endif
+
 // Hard architectural limits (zero dynamic heap allocation)
 static constexpr uint16_t kC5cMaxLineBytes          = 240;
 static constexpr uint16_t kC5cApTableCapacity       = 256;
 static constexpr uint8_t  kC5cMaxChannels           = 64;
 static constexpr uint8_t  kC5cMaxPorts              = 4;
 static constexpr uint8_t  kC5cMaxProtocols          = 12;
-static constexpr uint16_t kC5cSessionPoolBytes      = 4096;
+static constexpr size_t   kC5cSessionPoolBytes      = 32768U;
+static constexpr size_t   kC5cQmWifiDedupSlots      = 2048U;
+static constexpr size_t   kC5cQmBleDedupSlots       = 512U;
 static constexpr uint32_t kC5cUartIdleQuietMs       = 30000U;
 static constexpr uint32_t kC5cUartDefaultBaud       = 115200U;
 static constexpr uint32_t kC5cUartMinBaud           = 9600U;

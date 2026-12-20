@@ -47,6 +47,11 @@ bool SettingsStore::isValidLedConfig(const LedConfig& cfg) {
   if (cfg.kind == LedKind::None) {
     return cfg.gpio == -1;
   }
+#if C5C_QM_LOCK_LED_NONE
+  // Hardware-locked no-LED cap boards forbid persisting or loading any GPIO/WS2812 LED
+  // (protects top-port shared pins and BL1532MSOP USB4 SEL GPIO24 across OTA upgrades).
+  return false;
+#else
   // ESP32-C5 safe external LED GPIO range (matches Quartermaster PROTOCOL.md & proto_qm.cpp):
   // 0..10 and 23..28 only (excludes GPIO11..12, USB-CDC GPIO13..14, and internal SPI Flash GPIO15..22).
   const bool in_c5_safe_range =
@@ -65,6 +70,7 @@ bool SettingsStore::isValidLedConfig(const LedConfig& cfg) {
   }
 #endif
   return true;
+#endif
 }
 
 void SettingsStore::fillDefaults(C5cSettings& out) {
@@ -165,9 +171,31 @@ bool SettingsStore::load() {
   C5cSettings candidate;
   memset(&candidate, 0, sizeof(candidate));
   const size_t n = hal_->loadBlob(&candidate, sizeof(candidate));
-  if (n == sizeof(C5cSettings) && validate(candidate)) {
-    data_ = candidate;
-    return true;
+  if (n == sizeof(C5cSettings)) {
+#if C5C_QM_LOCK_LED_NONE
+    // Sanitize pre-upgrade NVS blobs carrying a non-None LED pin on locked no-LED boards
+    if (candidate.magic == kC5cSettingsMagic &&
+        candidate.schema_ver == C5C_NVS_SCHEMA_VER &&
+        candidate.payload_size == sizeof(C5cSettings) &&
+        candidate.crc32 == computeCrc32(candidate) &&
+        (candidate.led_kind != static_cast<uint8_t>(LedKind::None) ||
+         candidate.led_gpio != -1 ||
+         candidate.led_active_low != 0U)) {
+      candidate.led_kind = static_cast<uint8_t>(LedKind::None);
+      candidate.led_gpio = -1;
+      candidate.led_active_low = 0U;
+      candidate.crc32 = computeCrc32(candidate);
+      if (validate(candidate)) {
+        data_ = candidate;
+        (void)hal_->saveBlob(&data_, sizeof(data_));
+        return true;
+      }
+    }
+#endif
+    if (validate(candidate)) {
+      data_ = candidate;
+      return true;
+    }
   }
 
   // Fallback to compile-time defaults, then attempt one-way legacy LED migration

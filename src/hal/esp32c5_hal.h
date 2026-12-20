@@ -89,6 +89,7 @@ class Esp32C5Hal : public IRadioHal,
   uint32_t millisNow() const override { return millis(); }
   uint32_t freeHeapBytes() const override { return esp_get_free_heap_size(); }
   void getFactoryMac(uint8_t out_mac[6]) const override;
+  void getLegacyEui64Mac(uint8_t out_mac[6]) const override;
   const char* chipRevisionStr() const override { return chip_rev_str_; }
   const char* resetReasonNote() const override;
   bool saveLedConfig(const LedConfig& cfg) override;
@@ -132,6 +133,7 @@ class Esp32C5Hal : public IRadioHal,
   uint8_t  espnow_peer_ch_;
   uint8_t  espnow_peer_mac_[6];
   uint8_t  factory_mac_[6];
+  uint8_t  legacy_eui64_mac_[6];
   char     chip_rev_str_[12];
   LedConfig led_cfg_;
   uint32_t led_ident_until_ms_;

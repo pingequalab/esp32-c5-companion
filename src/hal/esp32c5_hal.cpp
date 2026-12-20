@@ -159,6 +159,7 @@ Esp32C5Hal::Esp32C5Hal()
       boot_wait_rel_start_ms_(0) {
   memset(espnow_peer_mac_, 0, sizeof(espnow_peer_mac_));
   memset(factory_mac_, 0, sizeof(factory_mac_));
+  memset(legacy_eui64_mac_, 0, sizeof(legacy_eui64_mac_));
   strcpy(chip_rev_str_, "1.0");
   led_cfg_.kind = static_cast<LedKind>(C5C_LED_KIND);
   led_cfg_.gpio = C5C_LED_PIN;
@@ -172,7 +173,17 @@ void Esp32C5Hal::begin() {
   snprintf(chip_rev_str_, sizeof(chip_rev_str_), "%u.%u",
            static_cast<unsigned>(cinfo.revision / 100U),
            static_cast<unsigned>(cinfo.revision % 100U));
-  esp_read_mac(factory_mac_, ESP_MAC_WIFI_STA);
+  if (esp_read_mac(factory_mac_, ESP_MAC_EFUSE_FACTORY) != ESP_OK) {
+    esp_read_mac(factory_mac_, ESP_MAC_WIFI_STA);
+  }
+  // On IEEE 802.15.4-capable SoCs (ESP32-C5/C6/H2), esp_efuse_mac_get_default() writes an
+  // 8-byte EUI-64 buffer whose first 6 bytes diverge from the 6-byte MAC-48 factory MAC.
+  uint8_t eui64_buf[8] = {0};
+  if (esp_efuse_mac_get_default(eui64_buf) == ESP_OK) {
+    memcpy(legacy_eui64_mac_, eui64_buf, 6);
+  } else {
+    memcpy(legacy_eui64_mac_, factory_mac_, 6);
+  }
 
   // BOOT runtime factory-reset pin (internal/external pull-up, active-LOW)
   pinMode(C5C_BOOT_BTN_PIN, INPUT_PULLUP);
@@ -881,6 +892,10 @@ void Esp32C5Hal::getFactoryMac(uint8_t out_mac[6]) const {
   memcpy(out_mac, factory_mac_, 6);
 }
 
+void Esp32C5Hal::getLegacyEui64Mac(uint8_t out_mac[6]) const {
+  memcpy(out_mac, legacy_eui64_mac_, 6);
+}
+
 const char* Esp32C5Hal::resetReasonNote() const {
   switch (esp_reset_reason()) {
     case ESP_RST_PANIC:      return "reset: panic";
@@ -894,6 +909,10 @@ const char* Esp32C5Hal::resetReasonNote() const {
 }
 
 void Esp32C5Hal::applyLedState(bool on) {
+#if C5C_QM_LOCK_LED_NONE
+  (void)on;
+  return;
+#else
   if (led_cfg_.kind == LedKind::Gpio && led_cfg_.gpio >= 0) {
     pinMode(led_cfg_.gpio, OUTPUT);
     const bool level = led_cfg_.active_low ? !on : on;
@@ -903,6 +922,7 @@ void Esp32C5Hal::applyLedState(bool on) {
     rgbLedWrite(led_cfg_.gpio, on ? 0 : 0, on ? 24 : 0, on ? 24 : 0);
 #endif
   }
+#endif
 }
 
 size_t Esp32C5Hal::loadBlob(void* out_buf, size_t max_len) {
@@ -942,6 +962,10 @@ void Esp32C5Hal::clearBlob() {
 }
 
 bool Esp32C5Hal::loadLegacyLedConfig(LedConfig* out_cfg) {
+#if C5C_QM_LOCK_LED_NONE
+  (void)out_cfg;
+  return false;
+#else
   if (!out_cfg) return false;
   if (!prefs_.begin("c5c", true)) {
     return false;
@@ -962,6 +986,7 @@ bool Esp32C5Hal::loadLegacyLedConfig(LedConfig* out_cfg) {
   out_cfg->gpio = gpio;
   out_cfg->active_low = alow;
   return true;
+#endif
 }
 
 bool Esp32C5Hal::saveLedConfig(const LedConfig& cfg) {
@@ -977,7 +1002,12 @@ bool Esp32C5Hal::saveLedConfig(const LedConfig& cfg) {
 }
 
 void Esp32C5Hal::setLedIdent(uint16_t seconds) {
+#if C5C_QM_LOCK_LED_NONE
+  (void)seconds;
+  led_ident_until_ms_ = 0U;
+#else
   led_ident_until_ms_ = millis() + static_cast<uint32_t>(seconds) * 1000UL;
+#endif
 }
 
 void Esp32C5Hal::pollLedIdent() {

@@ -32,6 +32,7 @@
     "flash_url": "https://github.com/pingequalab/esp32-c5-companion",
     "support_url": "https://github.com/pingequalab/esp32-c5-companion",
     "qm_board_name": "c5",
+    "qm_lock_led_none": true,
     "pong_key": "fw",
     "info_fw_key": "fwVersion",
     "marauder_hint": "Marauder-Lite is recon-only. Flash dedicated ESP32Marauder firmware for active ops."

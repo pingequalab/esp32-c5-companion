@@ -31,7 +31,8 @@
     "bin_prefix_template": "scout-cap-v{version}",
     "flash_url": "https://flash.pingequa.com/devices/scout-cap",
     "support_url": "https://www.pingequa.com",
-    "qm_board_name": "scout-cap",
+    "qm_board_name": "scout-c5",
+    "qm_lock_led_none": true,
     "pong_key": "scoutCapFw",
     "info_fw_key": "scoutCapFw",
     "marauder_hint": "Marauder-Lite is recon-only. Flash dedicated firmware at flash.pingequa.com"

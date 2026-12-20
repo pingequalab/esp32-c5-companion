@@ -85,7 +85,7 @@ LineContext makeCtx(const char* line,
 
 void test_purified_radiocore_generation_and_lru() {
   static_assert(sizeof(ApRecord) <= 64, "ApRecord must stay compact and pure");
-  static_assert(sizeof(SessionScratchPool) == 4096, "Pool must be exact 4KB");
+  static_assert(sizeof(SessionScratchPool) == 32768U, "Pool must be exact 32KB");
   static_assert(sizeof(C5cSettings) <= 128, "Settings must stay <= 128B");
 
   MockHal hal;
@@ -216,7 +216,47 @@ void test_qm_scratch_pool_and_generation_anti_crosstalk() {
   }
   assert(saw_b);
 
-  // 4. QM #LED integrates with SettingsStore AND rolls back cleanly on persistence failure
+  // 4. QM #LED lock / SettingsStore NVS transactional rollback
+#if C5C_QM_LOCK_LED_NONE
+  // On top-port no-LED cap targets, non-"none" #LED must be hard-rejected with err,gpio (zero NVS writes)
+  const int saves_before_lock = settings_hal.save_calls;
+  hal.clearOutputs();
+  qm.handleLine(makeCtx("#LED,gpio,9,1", kPortUsb, hal.now_ms_, true, true), eff);
+  assert(hasPrefix(hal.usb_lines_, "@A,"));
+  bool saw_gpio_lock = false;
+  for (const auto& s : hal.usb_lines_) {
+    if (s.find(",LED,err,gpio") != std::string::npos) saw_gpio_lock = true;
+  }
+  assert(saw_gpio_lock);
+  assert(settings_hal.save_calls == saves_before_lock);
+
+  // SettingsStore itself MUST reject any non-None LED config on locked no-LED boards
+  C5cSettings illegal_gpio24 = settings.data();
+  SettingsStore::setLedConfig(illegal_gpio24, LedConfig{LedKind::Gpio, 24, true});
+  assert(!settings.apply(illegal_gpio24, true));
+  assert(settings.data().led_kind == static_cast<uint8_t>(LedKind::None));
+  assert(settings.data().led_gpio == -1);
+
+  // #LED,none is permitted and invokes hardware saveLedConfig(None)
+  const int hw_led_saves_before = hal.led_save_calls_;
+  hal.clearOutputs();
+  qm.handleLine(makeCtx("#LED,none", kPortUsb, hal.now_ms_, true, true), eff);
+  assert(settings.data().led_kind == static_cast<uint8_t>(LedKind::None));
+  assert(settings.data().led_gpio == -1);
+  assert(hal.led_save_calls_ == hw_led_saves_before + 1);
+
+  // Hardware saveLedConfig failure surfaces honestly as LED,err,storage
+  hal.led_save_ok_ = false;
+  hal.clearOutputs();
+  qm.handleLine(makeCtx("#LED,none", kPortUsb, hal.now_ms_, true, true), eff);
+  bool saw_storage_err = false;
+  for (const auto& s : hal.usb_lines_) {
+    if (s.find(",LED,err,storage") != std::string::npos) saw_storage_err = true;
+  }
+  assert(saw_storage_err);
+  assert(!settings.isDirty());
+  hal.led_save_ok_ = true;
+#else
   hal.clearOutputs();
   qm.handleLine(makeCtx("#LED,gpio,9,1", kPortUsb, hal.now_ms_, true, true), eff);
   assert(hasPrefix(hal.usb_lines_, "@A,"));
@@ -250,6 +290,7 @@ void test_qm_scratch_pool_and_generation_anti_crosstalk() {
   assert(settings.data().led_active_low == 1U);
   assert(!settings.isDirty());
   hal.led_save_ok_ = true;
+#endif
 
   // 5. External arbiter preemption converges QM running_ state on next onTick
   arbiter.forceRelease();
@@ -572,11 +613,19 @@ void test_companion_engine_settings_nvs_persistence() {
 
     const char* cmds = "BAND 5G\nDWELL 40 95 140\n#LED,gpio,4,1\n";
     eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>(cmds), strlen(cmds));
+#if C5C_QM_LOCK_LED_NONE
+    assert(nvs.save_calls == 2);
+    assert(nvs.blob.size() == sizeof(C5cSettings));
+    assert(hal.led_save_calls_ == 0);
+    assert(eng.settings().data().led_kind == static_cast<uint8_t>(LedKind::None));
+    assert(eng.settings().data().led_gpio == -1);
+#else
     assert(nvs.save_calls >= 3);
     assert(nvs.blob.size() == sizeof(C5cSettings));
     assert(hal.saved_led_.kind == LedKind::Gpio);
     assert(hal.saved_led_.gpio == 4);
     assert(hal.saved_led_.active_low == true);
+#endif
   }
 
   // Boot 2: fresh CompanionEngine loads cfg_v2 blob and restores Evil + LED config
@@ -588,9 +637,16 @@ void test_companion_engine_settings_nvs_persistence() {
     assert(eng.settings().data().active_min_ms == 40U);
     assert(eng.settings().data().active_max_ms == 95U);
     assert(eng.settings().data().passive_ms == 140U);
+#if C5C_QM_LOCK_LED_NONE
+    assert(eng.settings().data().led_kind == static_cast<uint8_t>(LedKind::None));
+    assert(eng.settings().data().led_gpio == -1);
+    assert(hal.saved_led_.kind == LedKind::None);
+    assert(hal.saved_led_.gpio == -1);
+#else
     assert(hal.saved_led_.kind == LedKind::Gpio);
     assert(hal.saved_led_.gpio == 4);
     assert(hal.saved_led_.active_low == true);
+#endif
 
     // FACTORY clears persistent blob
     const char* factory = "FACTORY\n";
@@ -600,7 +656,7 @@ void test_companion_engine_settings_nvs_persistence() {
     assert(eng.evil().bandMode() == BandMode::All);
   }
 
-  // Boot 3: legacy individual LED key one-way migration into cfg_v2 on CompanionEngine::begin()
+  // Boot 3: legacy individual LED key migration & pre-upgrade NVS gpio=24 sanitization
   {
     MemorySettingsHal legacy_nvs;
     legacy_nvs.has_legacy_led = true;
@@ -608,11 +664,38 @@ void test_companion_engine_settings_nvs_persistence() {
     MockHal hal;
     CompanionEngine eng(hal, hal, hal, &legacy_nvs);
     eng.begin();
+#if C5C_QM_LOCK_LED_NONE
+    assert(!eng.settings().wasMigratedFromLegacy());
+    assert(hal.led_save_calls_ == 0);
+    assert(eng.settings().data().led_kind == static_cast<uint8_t>(LedKind::None));
+    assert(eng.settings().data().led_gpio == -1);
+
+    // Pre-upgrade cfg_v2 blob carrying gpio=24 (BL1532MSOP SEL) + active_low=1 MUST be sanitized on boot
+    MemorySettingsHal ota_nvs;
+    C5cSettings stale_led;
+    SettingsStore::fillDefaults(stale_led);
+    stale_led.band_mode = static_cast<uint8_t>(BandMode::Band5G);
+    stale_led.led_kind = static_cast<uint8_t>(LedKind::Gpio);
+    stale_led.led_gpio = 24;
+    stale_led.led_active_low = 1U;
+    stale_led.crc32 = SettingsStore::computeCrc32(stale_led);
+    ota_nvs.blob.assign(reinterpret_cast<const uint8_t*>(&stale_led),
+                        reinterpret_cast<const uint8_t*>(&stale_led) + sizeof(stale_led));
+    MockHal hal_ota;
+    CompanionEngine eng_ota(hal_ota, hal_ota, hal_ota, &ota_nvs);
+    eng_ota.begin();
+    assert(eng_ota.evil().bandMode() == BandMode::Band5G);
+    assert(eng_ota.settings().data().led_kind == static_cast<uint8_t>(LedKind::None));
+    assert(eng_ota.settings().data().led_gpio == -1);
+    assert(hal_ota.saved_led_.kind == LedKind::None);
+    assert(hal_ota.saved_led_.gpio == -1);
+#else
     assert(eng.settings().wasMigratedFromLegacy());
     assert(legacy_nvs.blob.size() == sizeof(C5cSettings));
     assert(hal.saved_led_.kind == LedKind::Ws2812);
     assert(hal.saved_led_.gpio == 8);
     assert(hal.saved_led_.active_low == false);
+#endif
   }
 
   // Boot 4: 30s UART1 QUIET_HIZ auto-detach must NOT kill an active USB session,
@@ -841,6 +924,365 @@ void test_base01_c5p_evil_extensions_and_baud_fallback() {
   printf("  [PASS] test_base01_c5p_evil_extensions_and_baud_fallback\n");
 }
 
+bool verifyQmFrameXor(const std::string& line) {
+  if (line.size() < 6 || line[0] != '@' || line.back() != '\n') return false;
+  const size_t star = line.rfind('*');
+  if (star == std::string::npos || star + 4 != line.size()) return false;
+  const uint8_t x = ProtoQuartermaster::computeXor(line.data() + 1, star - 1);
+  char hex[4];
+  snprintf(hex, sizeof(hex), "%02X", static_cast<unsigned>(x));
+  return line[star + 1] == hex[0] && line[star + 2] == hex[1];
+}
+
+void test_qm01_identity_2048_dedup_and_5_slice_streaming() {
+  static_assert(sizeof(QmWifiDedupEntry) == 12, "QmWifiDedupEntry must be 12B");
+  static_assert(sizeof(QmBleDedupEntry) == 12, "QmBleDedupEntry must be 12B");
+  static_assert(sizeof(QmScratchPoolLayout) <= 32768U, "QmScratchPoolLayout must fit 32KB");
+
+  // -------------------------------------------------------------------------
+  // Part A: @I 6-byte factory MAC vs legacy 8-byte EUI-64 prefix migration frame
+  // -------------------------------------------------------------------------
+  {
+    MockHal hal;
+    CompanionEngine eng(hal, hal, hal);
+    eng.begin();
+    hal.clearOutputs();
+
+    // 1) Identical factory & legacy MAC -> no @I emitted
+    eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>("#HELLO\n"), 7);
+    assert(hal.usb_lines_.size() == 2U);
+    assert(hal.usb_lines_[0].rfind("@A,0,HELLO,ok,*", 0) == 0);
+    assert(hal.usb_lines_[1].rfind("@H,1,44bd8ddb4914,", 0) == 0);
+    assert(eng.qm().nextSeq() == 1U);
+
+    // 2) Diverged ESP32-C5 EUI-64 6B prefix -> @I emitted immediately before @H without consuming seq_
+    const uint8_t legacy_eui64_prefix[6] = {0x44, 0xBD, 0x8D, 0xFF, 0xFE, 0xDB};
+    hal.setLegacyEui64Mac(legacy_eui64_prefix);
+    hal.clearOutputs();
+    eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>("#HELLO\n"), 7);
+    assert(hal.usb_lines_.size() == 3U);
+    assert(verifyQmFrameXor(hal.usb_lines_[0]));
+    assert(verifyQmFrameXor(hal.usb_lines_[1]));
+    assert(verifyQmFrameXor(hal.usb_lines_[2]));
+    assert(hal.usb_lines_[0].rfind("@A,1,HELLO,ok,*", 0) == 0);
+    assert(hal.usb_lines_[1].rfind("@I,1,44bd8ddb4914,44bd8dfffedb,efuse6*", 0) == 0);
+    assert(hal.usb_lines_[2].rfind("@H,1,44bd8ddb4914,", 0) == 0);
+    // seq_ MUST remain 2 (only incremented once by @A, never by @I or @H)
+    assert(eng.qm().nextSeq() == 2U);
+
+    // Next command ACK proves seq_ == 2
+    hal.clearOutputs();
+    eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>("#IDENT,2\n"), 9);
+    assert(hal.usb_lines_.size() == 1U);
+    assert(hal.usb_lines_[0].rfind("@A,2,IDENT,ok,2*", 0) == 0);
+    assert(eng.qm().nextSeq() == 3U);
+
+    // Periodic 10s idle @H heartbeat MUST also emit @I immediately before @H without touching seq_
+    hal.clearOutputs();
+    hal.now_ms_ += kC5cQmHelloIdleMs + 50U;
+    eng.tick();
+    assert(hal.usb_lines_.size() == 2U);
+    assert(hal.usb_lines_[0].rfind("@I,1,44bd8ddb4914,44bd8dfffedb,efuse6*", 0) == 0);
+    assert(hal.usb_lines_[1].rfind("@H,1,44bd8ddb4914,", 0) == 0);
+    assert(eng.qm().nextSeq() == 3U);
+  }
+
+  // -------------------------------------------------------------------------
+  // Part B: 32KB pool 2048-slot Wi-Fi hash dedup, RSSI rules, backpressure & oldest eviction
+  // -------------------------------------------------------------------------
+  {
+    MockHal hal;
+    CompanionEngine eng(hal, hal, hal);
+    eng.begin();
+    hal.clearOutputs();
+
+    // Single-slice plan (2.4G ch6 only) so each tick runs exactly 1 active scan
+    eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>("#PLAN,1,US,0040,0001,30,80,110,0\n#START\n"), 40);
+    assert(eng.qm().isRunning());
+    assert(eng.qm().sliceCount() == 1U);
+    hal.clearOutputs();
+
+    auto makeIdxMac = [](uint32_t idx, uint8_t out[6]) {
+      out[0] = 0x02U;
+      out[1] = 0x51U;
+      out[2] = 0x4DU;
+      out[3] = static_cast<uint8_t>((idx >> 16) & 0xFFU);
+      out[4] = static_cast<uint8_t>((idx >> 8) & 0xFFU);
+      out[5] = static_cast<uint8_t>(idx & 0xFFU);
+    };
+
+    // Insert all 2,048 distinct BSSIDs across 64 batches of 32 APs (8x RadioCore's 256-slot table!)
+    size_t total_w_emitted = 0U;
+    for (uint32_t batch = 0U; batch < 64U; ++batch) {
+      hal.canned_aps_.clear();
+      for (uint32_t j = 0U; j < 32U; ++j) {
+        uint8_t mac[6];
+        makeIdxMac(batch * 32U + j, mac);
+        hal.canned_aps_.push_back(MockHal::makeAp(mac, "D", 6, -70));
+      }
+      hal.clearOutputs();
+      hal.now_ms_ += 60U;
+      // Keep host alive well within 30s timeout
+      if ((batch % 16U) == 15U) {
+        eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>("#HELLO\n"), 7);
+        hal.clearOutputs();
+      }
+      eng.tick();
+      for (const auto& l : hal.usb_lines_) {
+        if (l.rfind("@W,", 0) == 0) total_w_emitted++;
+      }
+    }
+    assert(total_w_emitted == 2048U);
+    assert(eng.qm().wifiDedupCount() == 2048U);
+    assert(eng.qm().networksReported() == 2048U);
+
+    // Re-observing ALL 2,048 BSSIDs at identical RSSI (-70) within 30s MUST emit ZERO @W frames!
+    for (uint32_t batch = 0U; batch < 64U; ++batch) {
+      hal.canned_aps_.clear();
+      for (uint32_t j = 0U; j < 32U; ++j) {
+        uint8_t mac[6];
+        makeIdxMac(batch * 32U + j, mac);
+        hal.canned_aps_.push_back(MockHal::makeAp(mac, "D", 6, -70));
+      }
+      hal.clearOutputs();
+      hal.now_ms_ += 60U;
+      if ((batch % 16U) == 15U) {
+        eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>("#HELLO\n"), 7);
+        hal.clearOutputs();
+      }
+      eng.tick();
+      assert(!hasPrefix(hal.usb_lines_, "@W,"));
+    }
+
+    // RSSI rules on entry #500 (still in 2048-slot table, originally reported at -70):
+    // 1) Weaker below -92 floor (-93) -> suppressed
+    uint8_t mac500[6];
+    makeIdxMac(500U, mac500);
+    hal.canned_aps_.clear();
+    hal.canned_aps_.push_back(MockHal::makeAp(mac500, "D", 6, -93));
+    hal.clearOutputs();
+    hal.now_ms_ += 60U;
+    eng.tick();
+    assert(!hasPrefix(hal.usb_lines_, "@W,"));
+
+    // 2) Weaker >= -92 (-88 < -70) -> immediately reported
+    hal.canned_aps_[0].rssi = -88;
+    hal.clearOutputs();
+    hal.now_ms_ += 60U;
+    eng.tick();
+    assert(hasPrefix(hal.usb_lines_, "@W,"));
+
+    // 3) Stronger (-58 > -70) -> immediately reported
+    hal.canned_aps_[0].rssi = -58;
+    hal.clearOutputs();
+    hal.now_ms_ += 60U;
+    eng.tick();
+    assert(hasPrefix(hal.usb_lines_, "@W,"));
+
+    // 4) Backpressure full when 2049th new BSSID arrives: MUST increment lines_dropped_
+    //    and MUST NOT insert into dedup table or evict any existing slot!
+    uint8_t mac2048[6];
+    makeIdxMac(2048U, mac2048);
+    hal.canned_aps_.clear();
+    hal.canned_aps_.push_back(MockHal::makeAp(mac2048, "New2048", 6, -64));
+    const uint32_t drops_before = eng.qm().linesDropped();
+    const uint32_t rep_before = eng.qm().networksReported();
+    hal.usb_backpressure_full_ = true;
+    hal.clearOutputs();
+    hal.now_ms_ += 60U;
+    eng.tick();
+    hal.usb_backpressure_full_ = false;
+    assert(eng.qm().linesDropped() > drops_before);
+    assert(eng.qm().networksReported() == rep_before);
+
+    // Clear backpressure -> mac2048 is now emitted AND evicts the oldest batch-0 slot (idx 0..31)!
+    hal.clearOutputs();
+    hal.now_ms_ += 60U;
+    eng.tick();
+    assert(hasPrefix(hal.usb_lines_, "@W,"));
+    assert(eng.qm().wifiDedupCount() == 2048U);
+    assert(eng.qm().networksReported() == rep_before + 1U);
+
+    // Re-scanning mac2048 right away -> deduplicated (0 @W)
+    hal.clearOutputs();
+    hal.now_ms_ += 60U;
+    eng.tick();
+    assert(!hasPrefix(hal.usb_lines_, "@W,"));
+
+    // Re-scanning batch 63 (newest, idx 2016..2047) -> all 32 still in table (0 @W)
+    hal.canned_aps_.clear();
+    for (uint32_t j = 0U; j < 32U; ++j) {
+      uint8_t mac[6];
+      makeIdxMac(63U * 32U + j, mac);
+      hal.canned_aps_.push_back(MockHal::makeAp(mac, "D", 6, -70));
+    }
+    hal.clearOutputs();
+    hal.now_ms_ += 60U;
+    eng.tick();
+    assert(!hasPrefix(hal.usb_lines_, "@W,"));
+
+    // Re-scanning batch 0 (oldest, idx 0..31, shared oldest timestamp) -> exactly 1 evicted entry re-emits @W!
+    hal.canned_aps_.clear();
+    for (uint32_t j = 0U; j < 32U; ++j) {
+      uint8_t mac[6];
+      makeIdxMac(j, mac);
+      hal.canned_aps_.push_back(MockHal::makeAp(mac, "D", 6, -70));
+    }
+    hal.clearOutputs();
+    hal.now_ms_ += 60U;
+    eng.tick();
+    size_t re_emitted_from_batch0 = 0U;
+    for (const auto& l : hal.usb_lines_) {
+      if (l.rfind("@W,", 0) == 0) re_emitted_from_batch0++;
+    }
+    assert(re_emitted_from_batch0 == 1U);
+
+    // 5) 30,000 ms periodic re-report rule (keep host session alive with #HELLO at +15s)
+    hal.canned_aps_.clear();
+    hal.canned_aps_.push_back(MockHal::makeAp(mac2048, "New2048", 6, -64));
+    hal.now_ms_ += 15000U;
+    eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>("#HELLO\n"), 7);
+    hal.now_ms_ += 16000U;  // Total 31s >= 30s since mac2048 was last reported
+    hal.clearOutputs();
+    eng.tick();
+    assert(hasPrefix(hal.usb_lines_, "@W,"));
+  }
+
+  // -------------------------------------------------------------------------
+  // Part C: <=550ms 5-slice async scheduler + exact per-slice midpoint age_ms streaming
+  // -------------------------------------------------------------------------
+  {
+    MockHal hal;
+    hal.async_scan_mode_ = true;
+    CompanionEngine eng(hal, hal, hal);
+    eng.begin();
+
+    // JP full dual-band plan activates all 5 non-empty slices:
+    //   [0] 2.4G Active (1..11)
+    //   [1] 2.4G Passive (12..14)
+    //   [2] 5G UNII-1/3 Active (36..48)
+    //   [3] 5G DFS UNII-2A/2C-Low Passive (52..64, 100..112)
+    //   [4] 5G DFS UNII-2C-High/UNII-4 Passive (116..144)
+    const uint8_t m0[6] = {0x12, 0x00, 0x00, 0x00, 0x00, 0x00};
+    const uint8_t m1[6] = {0x12, 0x00, 0x00, 0x00, 0x00, 0x01};
+    const uint8_t m2[6] = {0x12, 0x00, 0x00, 0x00, 0x00, 0x02};
+    const uint8_t m3[6] = {0x12, 0x00, 0x00, 0x00, 0x00, 0x03};
+    const uint8_t m4[6] = {0x12, 0x00, 0x00, 0x00, 0x00, 0x04};
+    hal.canned_aps_.push_back(MockHal::makeAp(m0, "S0", 6,   -50));
+    hal.canned_aps_.push_back(MockHal::makeAp(m1, "S1", 13,  -55));
+    hal.canned_aps_.push_back(MockHal::makeAp(m2, "S2", 36,  -60));
+    hal.canned_aps_.push_back(MockHal::makeAp(m3, "S3", 52,  -65));
+    hal.canned_aps_.push_back(MockHal::makeAp(m4, "S4", 140, -70));
+
+    const char* plan_cmd = "#PLAN,5,JP,7ffe,001ffffe,30,80,110,0\n#START\n";
+    eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>(plan_cmd), strlen(plan_cmd));
+    assert(eng.qm().isRunning());
+    assert(eng.qm().sliceCount() == 5U);
+    assert(!eng.qm().sliceAt(0).passive);
+    assert(eng.qm().sliceAt(1).passive);
+    assert(!eng.qm().sliceAt(2).passive);
+    assert(eng.qm().sliceAt(3).passive);
+    assert(eng.qm().sliceAt(4).passive);
+
+    // Kick off slice 0
+    hal.clearOutputs();
+    eng.tick();
+    assert(hal.async_state_ == AsyncScanPoll::Pending);
+    assert(!hasPrefix(hal.usb_lines_, "@W,"));
+    assert(eng.qm().sweepsCompleted() == 0U);
+
+    const uint32_t slice_durs[5] = {200U, 330U, 240U, 440U, 500U};  // all <= 550ms
+    const char* expected_needle[5] = {
+        ",100,12:00:00:00:00:00,-50,6,2437,",
+        ",165,12:00:00:00:00:01,-55,13,2472,",
+        ",120,12:00:00:00:00:02,-60,36,5180,",
+        ",220,12:00:00:00:00:03,-65,52,5260,",
+        ",250,12:00:00:00:00:04,-70,140,5700,",
+    };
+
+    for (uint8_t s = 0U; s < 5U; ++s) {
+      hal.clearOutputs();
+      hal.now_ms_ += slice_durs[s];
+      hal.completeAsyncScanNow(true);
+      eng.tick();
+
+      // @W for slice s MUST stream immediately upon slice completion with exact midpoint age_ms
+      size_t w_cnt = 0U;
+      bool matched = false;
+      for (const auto& l : hal.usb_lines_) {
+        assert(verifyQmFrameXor(l));
+        if (l.rfind("@W,", 0) == 0) {
+          w_cnt++;
+          if (l.find(expected_needle[s]) != std::string::npos) {
+            matched = true;
+          }
+        }
+      }
+      assert(w_cnt == 1U);
+      assert(matched);
+
+      if (s < 4U) {
+        // Sweep counter MUST NOT increment until all 5 slices finish; next slice already in-flight
+        assert(eng.qm().sweepsCompleted() == 0U);
+        assert(hal.async_state_ == AsyncScanPoll::Pending);
+      } else {
+        assert(eng.qm().sweepsCompleted() == 1U);
+        assert(eng.qm().lastFullSweepMs() == (200U + 330U + 240U + 440U + 500U));
+      }
+    }
+
+    // Advance past 2000ms status interval and verify wire @S frame embeds sweeps=1,last_sweep_ms=1710,networks_reported=5
+    hal.clearOutputs();
+    hal.now_ms_ += 400U;
+    eng.tick();
+    bool saw_wire_s = false;
+    for (const auto& l : hal.usb_lines_) {
+      if (l.rfind("@S,", 0) == 0) {
+        assert(verifyQmFrameXor(l));
+        if (l.find(",1,1710,5,0,") != std::string::npos) {
+          saw_wire_s = true;
+        }
+      }
+    }
+    assert(saw_wire_s);
+  }
+
+  // -------------------------------------------------------------------------
+  // Part D: Cross-protocol country restore on #START & 5-slice 0-AP PHY recal self-heal
+  // -------------------------------------------------------------------------
+  {
+    MockHal hal;
+    const uint8_t m_jp13[6] = {0x34, 0x00, 0x00, 0x00, 0x00, 0x13};
+    hal.canned_aps_.push_back(MockHal::makeAp(m_jp13, "JpCh13", 13, -55));
+    CompanionEngine eng(hal, hal, hal);
+    eng.begin();
+
+    // Configure QM with JP (ch13 allowed), mutate RadioCore country to US externally (ch13 disallowed),
+    // then re-enter QM with bare #START -> QM MUST re-apply JP so ch13 is scanned and reported!
+    eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>("#PLAN,2,JP,2000,0001,30,80,110,0\n"), 33);
+    assert(const_cast<RadioCore&>(eng.radio()).setCountry("US"));
+    assert(strcmp(eng.radio().currentCountry().cc, "US") == 0);
+    hal.clearOutputs();
+    eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>("#START\n"), 7);
+    assert(strcmp(eng.radio().currentCountry().cc, "JP") == 0);
+    hal.now_ms_ += 100U;
+    eng.tick();
+    assert(hasPrefix(hal.usb_lines_, "@W,"));
+
+    // Boot 0-AP dual-band 5-slice QM cycle triggers one-shot PHY calibration self-heal
+    MockHal empty_hal;
+    CompanionEngine empty_eng(empty_hal, empty_hal, empty_hal);
+    empty_eng.begin();
+    empty_eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>("#START\n"), 7);
+    empty_hal.now_ms_ += 100U;
+    empty_eng.tick();
+    assert(empty_eng.qm().sweepsCompleted() == 1U);
+    assert(empty_hal.erase_phy_cal_calls_ == 1);
+  }
+
+  printf("  [PASS] test_qm01_identity_2048_dedup_and_5_slice_streaming\n");
+}
+
 #else
 
 void test_compiled_protocol_subset_pruning() {
@@ -936,6 +1378,7 @@ int main() {
   test_bundle_registry_zero_collision_and_arbiter_coordination();
   test_companion_engine_settings_nvs_persistence();
   test_base01_c5p_evil_extensions_and_baud_fallback();
+  test_qm01_identity_2048_dedup_and_5_slice_streaming();
 #else
   test_compiled_protocol_subset_pruning();
 #endif

@@ -1,0 +1,40 @@
+{
+  "target": "valleytech-palpack",
+  "macro": "C5C_TARGET_VALLEYTECH_PALPACK",
+  "legacy_board_macro": "C5C_BOARD_VALLEYTECH_PALPACK",
+  "board_slug": "valleytech-palpack",
+  "brand_scout_cap": false,
+  "fqbn": "esp32:esp32:esp32c5:CDCOnBoot=cdc,CPUFreq=240,FlashFreq=80,FlashMode=dio,FlashSize=4M,PartitionScheme=huge_app,PSRAM=disabled,DebugLevel=none,EraseFlash=none,JTAGAdapter=default,ZigbeeMode=default,MatterNetwork=default",
+  "pins": {
+    "uart1_rx": 12,
+    "uart1_tx": 11,
+    "uart1_quiet_hiz": true,
+    "boot_btn": 28,
+    "led_kind": "gpio",
+    "led_pin": 27,
+    "led_active_low": true
+  },
+  "hardware": {
+    "chip": "esp32c5",
+    "flash_mb": 4,
+    "psram_mb": 0,
+    "hardware_name": "ESP32-C5-4MB",
+    "hw_rev": "generic",
+    "gnss_profile": "none"
+  },
+  "identity": {
+    "ident_prefix": "C5COMPANION",
+    "brand_name": "ValleyTech",
+    "product_name": "PALPack",
+    "device_id": "palpack",
+    "app_desc_name": "c5c-valleytech-palpack",
+    "bin_prefix_template": "c5c-valleytech-palpack-v{version}",
+    "flash_url": "https://github.com/pingequalab/esp32-c5-companion",
+    "support_url": "https://github.com/pingequalab/esp32-c5-companion",
+    "qm_board_name": "c5",
+    "qm_lock_led_none": false,
+    "pong_key": "fw",
+    "info_fw_key": "fwVersion",
+    "marauder_hint": "Marauder-Lite is recon-only. Flash dedicated ESP32Marauder firmware for active ops."
+  }
+}

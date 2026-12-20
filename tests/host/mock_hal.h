@@ -47,6 +47,7 @@ class MockHal : public IRadioHal, public ITransportHal, public ISystemHal {
         reset_reason_note_(nullptr) {
     const uint8_t mac[6] = {0x44, 0xBD, 0x8D, 0xDB, 0x49, 0x14};
     memcpy(factory_mac_, mac, 6);
+    memcpy(legacy_eui64_mac_, mac, 6);
     memset(&last_country_, 0, sizeof(last_country_));
     memset(&saved_led_, 0, sizeof(saved_led_));
   }
@@ -110,6 +111,7 @@ class MockHal : public IRadioHal, public ITransportHal, public ISystemHal {
 
   const char* reset_reason_note_;
   uint8_t  factory_mac_[6];
+  uint8_t  legacy_eui64_mac_[6];
   CountryRule last_country_;
   LedConfig saved_led_;
   bool     led_save_ok_ = true;
@@ -439,6 +441,10 @@ class MockHal : public IRadioHal, public ITransportHal, public ISystemHal {
   uint32_t millisNow() const override { return now_ms_; }
   uint32_t freeHeapBytes() const override { return free_heap_; }
   void getFactoryMac(uint8_t out_mac[6]) const override { memcpy(out_mac, factory_mac_, 6); }
+  void getLegacyEui64Mac(uint8_t out_mac[6]) const override {
+    memcpy(out_mac, legacy_eui64_mac_, 6);
+  }
+  void setLegacyEui64Mac(const uint8_t mac[6]) { memcpy(legacy_eui64_mac_, mac, 6); }
   const char* chipRevisionStr() const override { return "1.0"; }
   const char* resetReasonNote() const override { return reset_reason_note_; }
   bool saveLedConfig(const LedConfig& cfg) override {

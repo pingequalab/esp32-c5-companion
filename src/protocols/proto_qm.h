@@ -12,28 +12,53 @@
 
 namespace c5c {
 
-// Per-AP QM reporting state stored inside the shared 4KB SessionScratchPool (zero persistent RAM).
-struct QmSlotState {
-  uint32_t generation;
+// Compact 12-byte Wi-Fi BSSID deduplication entry stored inside the 32KB SessionScratchPool.
+struct QmWifiDedupEntry {
   uint32_t last_reported_ms;
-  int8_t   reported_strongest_rssi;
-  int8_t   reported_weakest_rssi;
-  uint8_t  reported_once;
-  uint8_t  reserved;
+  uint8_t  bssid[6];
+  int8_t   strongest_rssi;
+  int8_t   weakest_rssi;
 };
-static_assert(sizeof(QmSlotState) == 12,
-              "QmSlotState must stay compact at 12 bytes");
+static_assert(sizeof(QmWifiDedupEntry) == 12,
+              "QmWifiDedupEntry must stay compact at 12 bytes");
+
+// Compact 12-byte BLE address deduplication entry (reserved for QM-02 on-demand NimBLE @B).
+struct QmBleDedupEntry {
+  uint32_t last_reported_ms;
+  uint8_t  addr[6];
+  int8_t   strongest_rssi;
+  int8_t   weakest_rssi;
+};
+static_assert(sizeof(QmBleDedupEntry) == 12,
+              "QmBleDedupEntry must stay compact at 12 bytes");
 
 struct QmScratchPoolLayout {
-  QmSlotState slots[kC5cApTableCapacity];
+  QmWifiDedupEntry wifi_entries[kC5cQmWifiDedupSlots];     // 2048 * 12 = 24,576 B
+  QmBleDedupEntry  ble_entries[kC5cQmBleDedupSlots];       //  512 * 12 =  6,144 B
+  uint32_t         wifi_used[kC5cQmWifiDedupSlots / 32U];  //   64 *  4 =    256 B
+  uint32_t         ble_used[kC5cQmBleDedupSlots / 32U];    //   16 *  4 =     64 B
+  uint8_t          ble_meta[kC5cQmBleDedupSlots];          //  512 *  1 =    512 B
 };
 static_assert(sizeof(QmScratchPoolLayout) <= kC5cSessionPoolBytes,
-              "QmScratchPoolLayout must fit within the 4KB SessionScratchPool");
+              "QmScratchPoolLayout must fit within the 32KB SessionScratchPool");
+static_assert(kC5cQmWifiDedupSlots > 0U &&
+                  (kC5cQmWifiDedupSlots & (kC5cQmWifiDedupSlots - 1U)) == 0U,
+              "kC5cQmWifiDedupSlots must be a power of two");
+static_assert(kC5cQmBleDedupSlots > 0U &&
+                  (kC5cQmBleDedupSlots & (kC5cQmBleDedupSlots - 1U)) == 0U,
+              "kC5cQmBleDedupSlots must be a power of two");
+
+struct QmScanSlice {
+  ChannelBitmap bitmap;
+  bool          passive;
+};
 
 // Clean-room wired subset of Quartermaster Node serial protocol v1
 // Implemented strictly from public PROTOCOL.md (zero GPL code).
 class ProtoQuartermaster final : public IProtocolAdapter {
  public:
+  static constexpr uint8_t kMaxSlices = 5U;
+
   ProtoQuartermaster(RadioCore& radio,
                      ITransportHal& transport,
                      ISystemHal& sys,
@@ -69,21 +94,39 @@ class ProtoQuartermaster final : public IProtocolAdapter {
 
   static bool isRecognizedCommand(const char* cmd, size_t clen);
   static bool isAllowedC5LedGpio(int gpio);
+  static uint32_t hashMac6(const uint8_t mac[6]);
 
   bool isRunning() const { return running_; }
   bool hasScratchPool() const { return pool_ != nullptr; }
   uint32_t linesDropped() const { return lines_dropped_; }
   uint32_t nextSeq() const { return seq_; }
+  uint8_t sliceCount() const { return slice_count_; }
+  const QmScanSlice& sliceAt(uint8_t idx) const { return slices_[idx]; }
+  uint32_t sweepsCompleted() const { return sweeps_completed_; }
+  uint32_t lastFullSweepMs() const { return last_full_sweep_ms_; }
+  uint32_t networksReported() const { return networks_reported_; }
+  size_t wifiDedupCount() const;
 
  private:
   void clearPool();
+  bool isWifiSlotUsed(size_t idx) const;
+  void markWifiSlotUsed(size_t idx);
+  void lookupWifiDedupSlot(const uint8_t bssid[6],
+                           uint32_t now_ms,
+                           size_t* out_idx,
+                           bool* out_found) const;
+  void rebuildScanSlices();
   bool sendFramed(PortId target, const char* body_without_at_and_star);
+  void emitIdentityIfDiverged(PortId target,
+                              const uint8_t factory_mac[6],
+                              const char factory_hex12[13]);
   void emitHello(PortId target);
   void emitAck(PortId target, const char* cmd, bool ok, const char* detail);
   void emitLog(PortId target, const char* note);
   void emitStatus(PortId target, uint32_t now_ms);
-  void emitSightingIfDue(PortId target, size_t slot_idx, const ApRecord& ap, uint32_t now_ms);
-  void processSweepCompletion(const SweepStats& st, uint32_t now_ms);
+  void emitSightingIfDue(PortId target, const ApRecord& ap, uint32_t emit_ms);
+  void processSliceCompletion(const SweepStats& st);
+  void launchAsyncSlice(uint32_t now_ms);
   void handlePlan(PortId target, const char* args);
   void handleIdent(PortId target, const char* args);
   void handleLed(PortId target, const char* args);
@@ -100,18 +143,29 @@ class ProtoQuartermaster final : public IProtocolAdapter {
   SettingsStore*       settings_;
   QmScratchPoolLayout* pool_;
 
-  PortId   active_port_;
-  bool     session_active_;
-  bool     running_;
-  bool     has_plan_;
-  ScanPlan plan_;
+  PortId      active_port_;
+  bool        session_active_;
+  bool        running_;
+  bool        has_plan_;
+  ScanPlan    plan_;
+  QmScanSlice slices_[kMaxSlices];
+  uint8_t     slice_count_;
+  uint8_t     slice_idx_;
 
   uint32_t seq_;
   uint32_t lines_dropped_;
+  uint32_t sweeps_completed_;
+  uint32_t last_full_sweep_ms_;
+  uint32_t networks_reported_;
   uint32_t last_host_line_ms_;
   uint32_t last_status_ms_;
   uint32_t last_hello_ms_;
-  uint32_t last_sweep_tick_ms_;
+  uint32_t cycle_start_ms_;
+  uint32_t last_cycle_end_ms_;
+  uint32_t cycle_observed_count_;
+  bool     cycle_had_error_;
+  bool     slices_cover_dual_band_;
+  bool     has_completed_cycle_;
   bool     sweep_pending_;
   bool     reset_note_emitted_;
 };

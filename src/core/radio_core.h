@@ -126,6 +126,7 @@ class RadioCore {
   RfRecalState rfRecalState() const { return rf_recal_state_; }
   bool rfRecalAttempted() const { return rf_recal_attempted_; }
   bool everObservedAp() const { return ever_observed_ap_; }
+  bool tryOneShotPhyRecalOnEmptyDualBand();
 
  private:
   enum class SweepState : uint8_t {

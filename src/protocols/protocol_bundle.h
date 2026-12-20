@@ -33,14 +33,14 @@
 
 namespace c5c {
 
-// Shared 4KB static scratch pool borrowed by mutually exclusive foreground session protocols.
+// Shared 32KB static scratch pool borrowed by mutually exclusive foreground session protocols.
 struct alignas(8) SessionScratchPool {
   uint8_t bytes[kC5cSessionPoolBytes];
 
   void clear() { memset(bytes, 0, sizeof(bytes)); }
 };
 static_assert(sizeof(SessionScratchPool) == kC5cSessionPoolBytes,
-              "SessionScratchPool must remain exactly 4096 bytes");
+              "SessionScratchPool must match kC5cSessionPoolBytes (32KB)");
 static_assert(alignof(SessionScratchPool) >= 8,
               "SessionScratchPool must be at least 8-byte aligned");
 

@@ -25,10 +25,12 @@
     !defined(C5C_TARGET_CARDPUTER_ADV_EXT_CAP_SCOUTCAP) && \
     !defined(C5C_TARGET_ESP32_C5_DEVKITC_1) && \
     !defined(C5C_TARGET_SEEED_XIAO_ESP32C5) && \
-    !defined(C5C_TARGET_WAVESHARE_C5_WIFI6_KIT)
+    !defined(C5C_TARGET_WAVESHARE_C5_WIFI6_KIT) && \
+    !defined(C5C_TARGET_VALLEYTECH_PALPACK)
   #if ((defined(C5C_BOARD_CARDPUTER_ADV_EXT_CAP) ? 1 : 0) + \
       (defined(C5C_BOARD_ESP32_C5_DEVKITC_1) ? 1 : 0) + \
       (defined(C5C_BOARD_SEEED_XIAO_ESP32C5) ? 1 : 0) + \
+      (defined(C5C_BOARD_VALLEYTECH_PALPACK) ? 1 : 0) + \
       (defined(C5C_BOARD_WAVESHARE_C5_WIFI6_KIT) ? 1 : 0)) > 1
     #error "At most one legacy C5C_BOARD_* macro may be defined"
   #endif
@@ -40,6 +42,8 @@
     #define C5C_TARGET_ESP32_C5_DEVKITC_1 1
   #elif defined(C5C_BOARD_SEEED_XIAO_ESP32C5)
     #define C5C_TARGET_SEEED_XIAO_ESP32C5 1
+  #elif defined(C5C_BOARD_VALLEYTECH_PALPACK)
+    #define C5C_TARGET_VALLEYTECH_PALPACK 1
   #elif defined(C5C_BOARD_WAVESHARE_C5_WIFI6_KIT)
     #define C5C_TARGET_WAVESHARE_C5_WIFI6_KIT 1
   #elif C5C_BRAND_SCOUT_CAP
@@ -54,7 +58,8 @@
     (defined(C5C_TARGET_CARDPUTER_ADV_EXT_CAP_SCOUTCAP) ? 1 : 0) + \
     (defined(C5C_TARGET_ESP32_C5_DEVKITC_1) ? 1 : 0) + \
     (defined(C5C_TARGET_SEEED_XIAO_ESP32C5) ? 1 : 0) + \
-    (defined(C5C_TARGET_WAVESHARE_C5_WIFI6_KIT) ? 1 : 0)) != 1
+    (defined(C5C_TARGET_WAVESHARE_C5_WIFI6_KIT) ? 1 : 0) + \
+    (defined(C5C_TARGET_VALLEYTECH_PALPACK) ? 1 : 0)) != 1
   #error "Exactly one C5C_TARGET_* board configuration must be defined"
 #endif
 
@@ -82,6 +87,7 @@
   #define C5C_APP_DESC_NAME     "esp32-c5-companion"
   #define C5C_QM_BOARD_NAME     "c5"
   #define C5C_QM_CAPABILITIES   "wifi24+wifi5+compat+noled"
+  #define C5C_QM_LOCK_LED_NONE  1
   #define C5C_PONG_KEY          "fw"
   #define C5C_INFO_FW_KEY       "fwVersion"
   #define C5C_MARAUDER_HINT     "Marauder-Lite is recon-only. Flash dedicated ESP32Marauder firmware for active ops."
@@ -109,8 +115,9 @@
   #define C5C_FLASH_URL         "https://flash.pingequa.com/devices/scout-cap"
   #define C5C_SUPPORT_URL       "https://www.pingequa.com"
   #define C5C_APP_DESC_NAME     "PINGEQUA-scout-cap"
-  #define C5C_QM_BOARD_NAME     "scout-cap"
+  #define C5C_QM_BOARD_NAME     "scout-c5"
   #define C5C_QM_CAPABILITIES   "wifi24+wifi5+compat+noled"
+  #define C5C_QM_LOCK_LED_NONE  1
   #define C5C_PONG_KEY          "scoutCapFw"
   #define C5C_INFO_FW_KEY       "scoutCapFw"
   #define C5C_MARAUDER_HINT     "Marauder-Lite is recon-only. Flash dedicated firmware at flash.pingequa.com"
@@ -140,6 +147,7 @@
   #define C5C_APP_DESC_NAME     "esp32-c5-companion"
   #define C5C_QM_BOARD_NAME     "c5"
   #define C5C_QM_CAPABILITIES   "wifi24+wifi5+compat"
+  #define C5C_QM_LOCK_LED_NONE  0
   #define C5C_PONG_KEY          "fw"
   #define C5C_INFO_FW_KEY       "fwVersion"
   #define C5C_MARAUDER_HINT     "Marauder-Lite is recon-only. Flash dedicated ESP32Marauder firmware for active ops."
@@ -169,6 +177,7 @@
   #define C5C_APP_DESC_NAME     "esp32-c5-companion"
   #define C5C_QM_BOARD_NAME     "c5"
   #define C5C_QM_CAPABILITIES   "wifi24+wifi5+compat"
+  #define C5C_QM_LOCK_LED_NONE  0
   #define C5C_PONG_KEY          "fw"
   #define C5C_INFO_FW_KEY       "fwVersion"
   #define C5C_MARAUDER_HINT     "Marauder-Lite is recon-only. Flash dedicated ESP32Marauder firmware for active ops."
@@ -198,6 +207,37 @@
   #define C5C_APP_DESC_NAME     "esp32-c5-companion"
   #define C5C_QM_BOARD_NAME     "c5"
   #define C5C_QM_CAPABILITIES   "wifi24+wifi5+compat"
+  #define C5C_QM_LOCK_LED_NONE  0
+  #define C5C_PONG_KEY          "fw"
+  #define C5C_INFO_FW_KEY       "fwVersion"
+  #define C5C_MARAUDER_HINT     "Marauder-Lite is recon-only. Flash dedicated ESP32Marauder firmware for active ops."
+  #undef C5C_BRAND_SCOUT_CAP
+  #define C5C_BRAND_SCOUT_CAP   0
+#elif defined(C5C_TARGET_VALLEYTECH_PALPACK)
+  #define C5C_TARGET_NAME       "valleytech-palpack"
+  #define C5C_BOARD_SLUG        "valleytech-palpack"
+  #define C5C_UART1_RX_PIN      12
+  #define C5C_UART1_TX_PIN      11
+  #define C5C_UART1_QUIET_HIZ   1
+  #define C5C_BOOT_BTN_PIN      28
+  #define C5C_LED_KIND          C5C_LED_KIND_GPIO
+  #define C5C_LED_PIN           (27)
+  #define C5C_LED_ACTIVE_LOW    1
+  #define C5C_FLASH_MB          4
+  #define C5C_PSRAM_MB          0
+  #define C5C_IDENT_PREFIX      "C5COMPANION"
+  #define C5C_BRAND_NAME        "ValleyTech"
+  #define C5C_PRODUCT_NAME      "PALPack"
+  #define C5C_DEVICE_ID         "palpack"
+  #define C5C_HARDWARE_NAME     "ESP32-C5-4MB"
+  #define C5C_HW_REV            "generic"
+  #define C5C_GNSS_PROFILE      "none"
+  #define C5C_FLASH_URL         "https://github.com/pingequalab/esp32-c5-companion"
+  #define C5C_SUPPORT_URL       "https://github.com/pingequalab/esp32-c5-companion"
+  #define C5C_APP_DESC_NAME     "c5c-valleytech-palpack"
+  #define C5C_QM_BOARD_NAME     "c5"
+  #define C5C_QM_CAPABILITIES   "wifi24+wifi5+compat"
+  #define C5C_QM_LOCK_LED_NONE  0
   #define C5C_PONG_KEY          "fw"
   #define C5C_INFO_FW_KEY       "fwVersion"
   #define C5C_MARAUDER_HINT     "Marauder-Lite is recon-only. Flash dedicated ESP32Marauder firmware for active ops."

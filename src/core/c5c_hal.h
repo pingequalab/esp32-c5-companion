@@ -187,6 +187,11 @@ class ISystemHal {
   virtual uint32_t millisNow() const = 0;
   virtual uint32_t freeHeapBytes() const = 0;
   virtual void getFactoryMac(uint8_t out_mac[6]) const = 0;
+  // Optional 6-byte prefix of legacy 8-byte EUI-64 default eFuse MAC (ESP32-C5/C6 IEEE 802.15.4).
+  // Defaults to copying getFactoryMac() so platforms/mocks without EUI-64 divergence emit no @I.
+  virtual void getLegacyEui64Mac(uint8_t out_mac[6]) const {
+    getFactoryMac(out_mac);
+  }
   virtual const char* chipRevisionStr() const = 0;
   virtual const char* resetReasonNote() const = 0;  // nullptr if normal reset
 

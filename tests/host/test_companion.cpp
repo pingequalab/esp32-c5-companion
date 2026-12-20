@@ -315,7 +315,7 @@ void test_quartermaster_protocol_v1_full() {
   assert(hal.uart_lines_[1].rfind("@H,1,44bd8ddb4914,", 0) == 0);
   assert(std::string(C5C_QM_BOARD_NAME) != "stamp-c5");
 #if C5C_BRAND_SCOUT_CAP
-  assert(std::string(C5C_QM_BOARD_NAME) == "scout-cap");
+  assert(std::string(C5C_QM_BOARD_NAME) == "scout-c5");
 #else
   assert(std::string(C5C_QM_BOARD_NAME) == "c5");
 #endif
@@ -409,12 +409,12 @@ void test_quartermaster_protocol_v1_full() {
     }
   }
   assert(w_count == 2);
-  // Active phase took 60ms (mid=+30ms) then passive phase took 120ms (mid=+120ms, end=+180ms):
-  // active AP age_ms == 150, passive DFS AP age_ms == 60.
+  // Active slice took 60ms (mid=+30ms, streamed immediately at +60ms -> age_ms == 30);
+  // passive DFS slice took 120ms (mid=+60ms, streamed immediately at +120ms -> age_ms == 60).
   bool found_act_mid = false;
   bool found_dfs_mid = false;
   for (const auto& l : hal.uart_lines_) {
-    if (l.find(",150,10:20:30:40:50:01,-61,6,2437,") != std::string::npos) found_act_mid = true;
+    if (l.find(",30,10:20:30:40:50:01,-61,6,2437,") != std::string::npos) found_act_mid = true;
     if (l.find(",60,10:20:30:40:50:02,-70,100,5500,") != std::string::npos) found_dfs_mid = true;
   }
   assert(found_act_mid);
@@ -448,17 +448,17 @@ void test_quartermaster_protocol_v1_full() {
   }
   assert(stronger_reported);
 
-  // 32-bit millis() wraparound: active mid_ms=0xFFFFFFAE > after_ms=0x00000044 -> exact age_ms=150
+  // 32-bit millis() wraparound: active slice (60ms -> age_ms=30), passive slice crosses 0 (120ms -> age_ms=60)
   hal.now_ms_ = 0xFFFFFF86U;
   hal.clearOutputs();
   sendStr(eng, Origin::Uart, "#START\n");
   hal.clearOutputs();
-  hal.now_ms_ += 10U;  // 0xFFFFFF90U -> active(60ms) mid=0xFFFFFFAEU, passive(120ms) end=0x00000044U
+  hal.now_ms_ += 10U;  // 0xFFFFFF90U -> active(60ms) end=0xFFFFFFCCU, passive(120ms) end=0x00000044U
   eng.tick();
   bool wrap_act_ok = false;
   bool wrap_dfs_ok = false;
   for (const auto& l : hal.uart_lines_) {
-    if (l.find(",150,10:20:30:40:50:01,-45,6,2437,") != std::string::npos) wrap_act_ok = true;
+    if (l.find(",30,10:20:30:40:50:01,-45,6,2437,") != std::string::npos) wrap_act_ok = true;
     if (l.find(",60,10:20:30:40:50:02,-70,100,5500,") != std::string::npos) wrap_dfs_ok = true;
   }
   assert(wrap_act_ok);
@@ -482,7 +482,8 @@ void test_quartermaster_protocol_v1_full() {
   sendStr(eng, Origin::Uart, "#HUB,6,0123456789abcdef0123456789abcdef\n");
   assert(hal.uart_lines_[0].find(",HUB,err,unsupported*") != std::string::npos);
 
-  // #LED forbids board UART1 TX pin AND GPIO28 (BOOT button)
+  // #LED forbids board UART1 TX pin AND GPIO28 (BOOT button);
+  // on C5C_QM_LOCK_LED_NONE boards (Scout Cap / top-port caps), only #LED,none returns ok.
   hal.clearOutputs();
   char led_uart_cmd[32];
   snprintf(led_uart_cmd, sizeof(led_uart_cmd), "#LED,gpio,%d,0\n", C5C_UART1_TX_PIN);
@@ -492,9 +493,29 @@ void test_quartermaster_protocol_v1_full() {
   sendStr(eng, Origin::Uart, "#LED,gpio,28,0\n");
   assert(hal.uart_lines_[0].find(",LED,err,gpio*") != std::string::npos);
   hal.clearOutputs();
+#if C5C_QM_LOCK_LED_NONE
+  const int saves_before_lock = hal.led_save_calls_;
+  sendStr(eng, Origin::Uart, "#LED,gpio,2,1\n");
+  assert(hal.uart_lines_[0].find(",LED,err,gpio*") != std::string::npos);
+  hal.clearOutputs();
+  sendStr(eng, Origin::Uart, "#LED,gpio,24,0\n");  // Protects future BL1532MSOP SEL GPIO24
+  assert(hal.uart_lines_[0].find(",LED,err,gpio*") != std::string::npos);
+  hal.clearOutputs();
+  sendStr(eng, Origin::Uart, "#LED,ws2812,27\n");
+  assert(hal.uart_lines_[0].find(",LED,err,gpio*") != std::string::npos);
+  hal.clearOutputs();
+  sendStr(eng, Origin::Uart, "#LED,none,1\n");
+  assert(hal.uart_lines_[0].find(",LED,err,gpio*") != std::string::npos);
+  assert(hal.led_save_calls_ == saves_before_lock);
+  hal.clearOutputs();
+  sendStr(eng, Origin::Uart, "#LED,none\n");
+  assert(hal.uart_lines_[0].find(",LED,ok,*") != std::string::npos);
+  assert(hal.saved_led_.kind == LedKind::None && hal.saved_led_.gpio == -1);
+#else
   sendStr(eng, Origin::Uart, "#LED,gpio,2,1\n");
   assert(hal.uart_lines_[0].find(",LED,ok,*") != std::string::npos);
   assert(hal.saved_led_.gpio == 2 && hal.saved_led_.active_low);
+#endif
 
   // Verify valid *hh #STOP executes cleanly
   hal.clearOutputs();

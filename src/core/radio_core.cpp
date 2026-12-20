@@ -530,7 +530,7 @@ void RadioCore::ingestPhaseObservations(int n,
   for (size_t i = 0; i < count; ++i) {
     RawApObservation obs = scratch_buf_[i];
     if (obs.seen_ms == 0U) {
-      obs.seen_ms = mid_ms;
+      obs.seen_ms = (mid_ms != 0U) ? mid_ms : 1U;
     }
     const int idx = upsertObservation(obs);
     if (idx >= 0) {
@@ -560,6 +560,28 @@ void RadioCore::finishSweepAndRecord(uint32_t now_ms) {
   total_sweeps_++;
   last_sweep_ms_ = sweep_stats_.sweep_duration_ms;
   sweep_state_ = SweepState::Completed;
+}
+
+bool RadioCore::tryOneShotPhyRecalOnEmptyDualBand() {
+  if (ever_observed_ap_ || rf_recal_attempted_) {
+    return false;
+  }
+  rf_recal_attempted_ = true;
+  if (!setRadioPowerInternal(false, false)) {
+    rf_recal_state_ = RfRecalState::EraseError;
+    return false;
+  }
+  if (!radio_.erasePhyCalData()) {
+    rf_recal_state_ = RfRecalState::EraseError;
+    (void)setRadioPowerInternal(true, false);
+    return false;
+  }
+  if (!setRadioPowerInternal(true, false)) {
+    rf_recal_state_ = RfRecalState::PendingReboot;
+    return false;
+  }
+  rf_recal_state_ = RfRecalState::Recovered;
+  return true;
 }
 
 void RadioCore::advanceAfterPhaseComplete(uint32_t now_ms) {

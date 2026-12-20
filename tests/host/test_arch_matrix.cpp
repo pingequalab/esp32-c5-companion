@@ -548,13 +548,14 @@ void test_session_scratch_pool_zeroing_and_crosstalk_isolation() {
   assert(eng.registryMut().registerAdapter(&plugin_b));
   assert(eng.registry().count() == 7U);
 
-  // 1. Session A enters on USB -> gets clean 4KB zeroed pool, fills all 4096 bytes with 0xA5
+  // 1. Session A enters on USB -> gets clean 32KB zeroed pool, fills all 32768 bytes with 0xA5
   sendStr(eng, kPortUsb, "XA+FILL\n");
   assert(eng.activeSessionProtocol() == desc_a.id);
   assert(plugin_a.enter_count_ == 1);
+  assert(plugin_a.pool_bytes_ == 32768U);
   assert(plugin_a.saw_all_zero_on_enter_);
 
-  // 2. Switch directly to Session B -> A exits, 4KB pool MUST be zeroed before B enters
+  // 2. Switch directly to Session B -> A exits, 32KB pool MUST be zeroed before B enters
   sendStr(eng, kPortUsb, "XB+FILL\n");
   assert(eng.activeSessionProtocol() == desc_b.id);
   assert(plugin_a.exit_count_ == 1);
@@ -756,6 +757,20 @@ void test_settings_store_nvs_boundaries_and_disabled_proto_mask() {
     MemorySettingsHal nvs;
     SettingsStore s1(&nvs);
     C5cSettings cfg = s1.data();
+#if C5C_QM_LOCK_LED_NONE
+    cfg.band_mode = static_cast<uint8_t>(BandMode::Band5G);
+    assert(!SettingsStore::isValidLedConfig(LedConfig{LedKind::Gpio, 4, true}));
+    assert(s1.apply(cfg));
+
+    nvs.has_legacy_led = true;
+    nvs.legacy_led = LedConfig{LedKind::Ws2812, 8, false};
+    SettingsStore s2(&nvs);
+    assert(s2.load());
+    assert(!s2.wasMigratedFromLegacy());
+    assert(s2.data().band_mode == static_cast<uint8_t>(BandMode::Band5G));
+    assert(s2.data().led_kind == static_cast<uint8_t>(LedKind::None));
+    assert(s2.data().led_gpio == -1);
+#else
     SettingsStore::setLedConfig(cfg, LedConfig{LedKind::Gpio, 4, true});
     assert(s1.apply(cfg));
 
@@ -766,6 +781,7 @@ void test_settings_store_nvs_boundaries_and_disabled_proto_mask() {
     assert(!s2.wasMigratedFromLegacy());
     assert(s2.data().led_kind == static_cast<uint8_t>(LedKind::Gpio));
     assert(s2.data().led_gpio == 4);
+#endif
   }
 
   // 4. End-to-end CompanionEngine disabled_proto_mask enforcement across reboot

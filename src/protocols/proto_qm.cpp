@@ -27,6 +27,16 @@ int hexNibble(char c) {
   return -1;
 }
 
+// 5 GHz passive slice bitmasks (wifi_5g_channel_bit_t BIT(5)..BIT(20), BIT(26)..BIT(28)):
+// - Low slice : UNII-2A (52..64, BIT(5)..BIT(8)) + UNII-2C-Low (100..112, BIT(9)..BIT(12)) = 8 ch
+// - High slice: UNII-2C-High (116..144, BIT(13)..BIT(20)) + UNII-4 (169..177, BIT(26)..BIT(28))
+static constexpr uint32_t kMask5gPasLow  = 0x00001FE0UL;
+static constexpr uint32_t kMask5gPasHigh = 0x1C1FE000UL;
+static_assert((kMask5gPasLow & kMask5gPasHigh) == 0UL,
+              "5G passive slices must be disjoint");
+static_assert((kMask5gPasLow | kMask5gPasHigh) == 0x1C1FFFE0UL,
+              "5G passive slices must cover all DFS and UNII-4 passive channels");
+
 }  // namespace
 
 ProtoQuartermaster::ProtoQuartermaster(RadioCore& radio,
@@ -98,29 +108,159 @@ void ProtoQuartermaster::clearPool() {
   }
 }
 
+uint32_t ProtoQuartermaster::hashMac6(const uint8_t mac[6]) {
+  uint32_t h = 2166136261UL;
+  for (size_t i = 0; i < 6U; ++i) {
+    h ^= static_cast<uint32_t>(mac[i]);
+    h *= 16777619UL;
+  }
+  h ^= h >> 16;
+  h *= 0x85EBCA6BUL;
+  h ^= h >> 13;
+  h *= 0xC2B2AE35UL;
+  h ^= h >> 16;
+  return h;
+}
+
+bool ProtoQuartermaster::isWifiSlotUsed(size_t idx) const {
+  if (!pool_ || idx >= kC5cQmWifiDedupSlots) return false;
+  return (pool_->wifi_used[idx >> 5U] & (1UL << (idx & 31U))) != 0UL;
+}
+
+void ProtoQuartermaster::markWifiSlotUsed(size_t idx) {
+  if (!pool_ || idx >= kC5cQmWifiDedupSlots) return;
+  pool_->wifi_used[idx >> 5U] |= (1UL << (idx & 31U));
+}
+
+size_t ProtoQuartermaster::wifiDedupCount() const {
+  if (!pool_) return 0U;
+  size_t total = 0U;
+  for (size_t i = 0U; i < kC5cQmWifiDedupSlots; ++i) {
+    if (isWifiSlotUsed(i)) {
+      total++;
+    }
+  }
+  return total;
+}
+
+void ProtoQuartermaster::lookupWifiDedupSlot(const uint8_t bssid[6],
+                                             uint32_t now_ms,
+                                             size_t* out_idx,
+                                             bool* out_found) const {
+  const size_t mask = kC5cQmWifiDedupSlots - 1U;
+  const size_t start = static_cast<size_t>(hashMac6(bssid)) & mask;
+  size_t oldest_idx = start;
+  uint32_t oldest_age = 0U;
+  bool oldest_set = false;
+
+  for (size_t step = 0U; step < kC5cQmWifiDedupSlots; ++step) {
+    const size_t idx = (start + step) & mask;
+    if (!isWifiSlotUsed(idx)) {
+      *out_idx = idx;
+      *out_found = false;
+      return;
+    }
+    const QmWifiDedupEntry& e = pool_->wifi_entries[idx];
+    if (memcmp(e.bssid, bssid, 6U) == 0) {
+      *out_idx = idx;
+      *out_found = true;
+      return;
+    }
+    const uint32_t age = now_ms - e.last_reported_ms;
+    if (!oldest_set || age > oldest_age || (age == oldest_age && idx < oldest_idx)) {
+      oldest_age = age;
+      oldest_idx = idx;
+      oldest_set = true;
+    }
+  }
+
+  // Table is 100% full (all 2048 slots occupied) -> evict oldest last_reported_ms entry
+  *out_idx = oldest_idx;
+  *out_found = false;
+}
+
+void ProtoQuartermaster::rebuildScanSlices() {
+  memset(slices_, 0, sizeof(slices_));
+  slice_count_ = 0U;
+  slice_idx_ = 0U;
+
+  const CountryRule* rule = findCountryRule(plan_.country);
+  const CountryRule& eff_rule = rule ? *rule : radio_.currentCountry();
+
+  ChannelBitmap act_bm{};
+  ChannelBitmap pas_bm{};
+  RadioCore::splitActivePassive(plan_.bitmap, eff_rule, act_bm, pas_bm);
+
+  const uint16_t act_2g = RadioCore::bitmapHas2g(act_bm)
+                              ? static_cast<uint16_t>(act_bm.ghz_2_channels & 0x7FFEU)
+                              : 0U;
+  const uint16_t pas_2g = RadioCore::bitmapHas2g(pas_bm)
+                              ? static_cast<uint16_t>(pas_bm.ghz_2_channels & 0x7FFEU)
+                              : 0U;
+  const uint32_t act_5g = RadioCore::bitmapHas5g(act_bm)
+                              ? (act_bm.ghz_5_channels & 0x1FFFFFFEUL)
+                              : 0UL;
+  const uint32_t pas_5g = RadioCore::bitmapHas5g(pas_bm)
+                              ? (pas_bm.ghz_5_channels & 0x1FFFFFFEUL)
+                              : 0UL;
+
+  // Up to 5 bounded non-empty sub-scan slices:
+  // 1. [2.4G Active], 2. [2.4G Passive], 3. [5G UNII-1/3 Active],
+  // 4. [5G DFS UNII-2A/2C-Low Passive], 5. [5G DFS UNII-2C-High/UNII-4 Passive]
+  if (act_2g != 0U) {
+    slices_[slice_count_++] = QmScanSlice{ChannelBitmap{act_2g, 0x00000001UL}, false};
+  }
+  if (pas_2g != 0U) {
+    slices_[slice_count_++] = QmScanSlice{ChannelBitmap{pas_2g, 0x00000001UL}, true};
+  }
+  if (act_5g != 0U) {
+    slices_[slice_count_++] = QmScanSlice{ChannelBitmap{0x0001U, act_5g}, false};
+  }
+  const uint32_t pas_5g_low = pas_5g & kMask5gPasLow;
+  if (pas_5g_low != 0UL) {
+    slices_[slice_count_++] = QmScanSlice{ChannelBitmap{0x0001U, pas_5g_low}, true};
+  }
+  const uint32_t pas_5g_high = pas_5g & kMask5gPasHigh;
+  if (pas_5g_high != 0UL) {
+    slices_[slice_count_++] = QmScanSlice{ChannelBitmap{0x0001U, pas_5g_high}, true};
+  }
+  slices_cover_dual_band_ = ((act_2g | pas_2g) != 0U) && ((act_5g | pas_5g) != 0UL);
+}
+
 void ProtoQuartermaster::reset() {
   radio_.abortSweepByOwner(ProtocolId::Quartermaster);
   if (arbiter_) {
     arbiter_->release(ProtocolId::Quartermaster);
   }
-  pool_               = nullptr;
-  active_port_        = kPortUsb;
-  session_active_     = false;
-  running_            = false;
-  has_plan_           = false;
+  pool_                   = nullptr;
+  active_port_            = kPortUsb;
+  session_active_         = false;
+  running_                = false;
+  has_plan_               = false;
   memset(&plan_, 0, sizeof(plan_));
   memcpy(plan_.country, "01", 3);
-  plan_.active_min_ms = 30;
-  plan_.active_max_ms = 80;
-  plan_.passive_ms    = 110;
-  seq_                = 0;
-  lines_dropped_      = 0;
-  last_host_line_ms_  = 0;
-  last_status_ms_     = 0;
-  last_hello_ms_      = 0;
-  last_sweep_tick_ms_ = 0;
-  sweep_pending_      = false;
-  reset_note_emitted_ = false;
+  plan_.active_min_ms     = 30;
+  plan_.active_max_ms     = 80;
+  plan_.passive_ms        = 110;
+  memset(slices_, 0, sizeof(slices_));
+  slice_count_            = 0U;
+  slice_idx_              = 0U;
+  seq_                    = 0;
+  lines_dropped_          = 0;
+  sweeps_completed_       = 0;
+  last_full_sweep_ms_     = 0;
+  networks_reported_      = 0;
+  last_host_line_ms_      = 0;
+  last_status_ms_         = 0;
+  last_hello_ms_          = 0;
+  cycle_start_ms_         = 0;
+  last_cycle_end_ms_      = 0;
+  cycle_observed_count_   = 0;
+  cycle_had_error_        = false;
+  slices_cover_dual_band_ = false;
+  has_completed_cycle_    = false;
+  sweep_pending_          = false;
+  reset_note_emitted_     = false;
 }
 
 void ProtoQuartermaster::onSessionEnter(PortId port, void* scratch_pool, size_t pool_bytes) {
@@ -144,6 +284,7 @@ void ProtoQuartermaster::onSessionExit() {
 void ProtoQuartermaster::stopSession() {
   radio_.abortSweepByOwner(ProtocolId::Quartermaster);
   sweep_pending_ = false;
+  slice_idx_ = 0U;
   running_ = false;
   session_active_ = false;
   if (arbiter_) {
@@ -267,11 +408,37 @@ bool ProtoQuartermaster::sendFramed(PortId target, const char* body_without_at_a
   return true;
 }
 
+void ProtoQuartermaster::emitIdentityIfDiverged(PortId target,
+                                                const uint8_t factory_mac[6],
+                                                const char factory_hex12[13]) {
+  uint8_t legacy_mac[6] = {0};
+  sys_.getLegacyEui64Mac(legacy_mac);
+  bool non_zero = false;
+  for (size_t i = 0U; i < 6U; ++i) {
+    if (legacy_mac[i] != 0U) {
+      non_zero = true;
+      break;
+    }
+  }
+  if (!non_zero || memcmp(factory_mac, legacy_mac, 6U) == 0) {
+    return;
+  }
+  char legacy_hex12[13];
+  formatNodeIdLower(legacy_mac, legacy_hex12);
+
+  // @I,1,<factory12>,<legacy12>,efuse6*HH (emitted immediately before @H, never increments seq_)
+  char ibody[kC5cMaxLineBytes];
+  snprintf(ibody, sizeof(ibody), "I,1,%s,%s,efuse6", factory_hex12, legacy_hex12);
+  sendFramed(target, ibody);
+}
+
 void ProtoQuartermaster::emitHello(PortId target) {
   uint8_t mac[6];
   char node_id[13];
   sys_.getFactoryMac(mac);
   formatNodeIdLower(mac, node_id);
+
+  emitIdentityIfDiverged(target, mac, node_id);
 
   // @H has 11 fields after type letter:
   // 1,node_id,fw,chip_rev,flash_mb,psram_mb,board,capabilities,country,plan_ver,state
@@ -324,9 +491,9 @@ void ProtoQuartermaster::emitStatus(PortId target, uint32_t now_ms) {
            "S,%lu,%lu,%lu,%lu,%lu,0,%lu,%lu,%lu,%s",
            static_cast<unsigned long>(seq_++),
            static_cast<unsigned long>(now_ms),
-           static_cast<unsigned long>(radio_.totalSweeps()),
-           static_cast<unsigned long>(radio_.lastSweepMs()),
-           static_cast<unsigned long>(radio_.networksAddedTotal()),
+           static_cast<unsigned long>(sweeps_completed_),
+           static_cast<unsigned long>(last_full_sweep_ms_),
+           static_cast<unsigned long>(networks_reported_),
            static_cast<unsigned long>(lines_dropped_),
            static_cast<unsigned long>(has_plan_ ? plan_.version : 0UL),
            static_cast<unsigned long>(sys_.freeHeapBytes()),
@@ -336,26 +503,25 @@ void ProtoQuartermaster::emitStatus(PortId target, uint32_t now_ms) {
 }
 
 void ProtoQuartermaster::emitSightingIfDue(PortId target,
-                                           size_t slot_idx,
                                            const ApRecord& ap,
-                                           uint32_t now_ms) {
-  if (slot_idx >= kC5cApTableCapacity) return;
-
+                                           uint32_t emit_ms) {
   bool should_report = false;
-  bool same_gen = false;
+  bool found = false;
+  size_t dedup_idx = 0U;
+
   if (pool_) {
-    const QmSlotState& st = pool_->slots[slot_idx];
-    same_gen = (st.reported_once != 0U) &&
-               (ap.generation != 0U) &&
-               (st.generation == ap.generation);
-    if (!same_gen) {
+    lookupWifiDedupSlot(ap.bssid, emit_ms, &dedup_idx, &found);
+    if (!found) {
       should_report = true;
-    } else if (ap.rssi > st.reported_strongest_rssi) {
-      should_report = true;
-    } else if (ap.rssi < st.reported_weakest_rssi && ap.rssi >= kC5cQmWeakFloorDbm) {
-      should_report = true;
-    } else if ((now_ms - st.last_reported_ms) >= kC5cQmReReportMs) {
-      should_report = true;
+    } else {
+      const QmWifiDedupEntry& st = pool_->wifi_entries[dedup_idx];
+      if (ap.rssi > st.strongest_rssi) {
+        should_report = true;
+      } else if (ap.rssi < st.weakest_rssi && ap.rssi >= kC5cQmWeakFloorDbm) {
+        should_report = true;
+      } else if ((emit_ms - st.last_reported_ms) >= kC5cQmReReportMs) {
+        should_report = true;
+      }
     }
   } else {
     // Safe fallback if invoked without an attached SessionScratchPool
@@ -369,7 +535,7 @@ void ProtoQuartermaster::emitSightingIfDue(PortId target,
   char ssid_hex[65];
   encodeHexLower(ap.ssid, ap.ssid_len, ssid_hex, sizeof(ssid_hex));
 
-  const uint32_t age_delta = now_ms - ap.last_seen_ms;
+  const uint32_t age_delta = emit_ms - ap.last_seen_ms;
   const uint32_t age_ms = (age_delta < 0x80000000UL) ? age_delta : 0UL;
   const uint16_t freq = channelToFrequencyMhz(ap.channel);
 
@@ -388,18 +554,21 @@ void ProtoQuartermaster::emitSightingIfDue(PortId target,
            static_cast<unsigned>(ap.group_cipher),
            static_cast<unsigned>(ap.flags),
            ssid_hex);
-  if (sendFramed(target, body) && pool_) {
-    QmSlotState& st = pool_->slots[slot_idx];
-    if (!same_gen) {
-      st.generation = ap.generation;
-      st.reported_once = 1U;
-      st.reported_strongest_rssi = ap.rssi;
-      st.reported_weakest_rssi = ap.rssi;
-    } else {
-      if (ap.rssi > st.reported_strongest_rssi) st.reported_strongest_rssi = ap.rssi;
-      if (ap.rssi < st.reported_weakest_rssi) st.reported_weakest_rssi = ap.rssi;
+  if (sendFramed(target, body)) {
+    networks_reported_++;
+    if (pool_) {
+      QmWifiDedupEntry& st = pool_->wifi_entries[dedup_idx];
+      if (!found) {
+        markWifiSlotUsed(dedup_idx);
+        memcpy(st.bssid, ap.bssid, 6U);
+        st.strongest_rssi = ap.rssi;
+        st.weakest_rssi = ap.rssi;
+      } else {
+        if (ap.rssi > st.strongest_rssi) st.strongest_rssi = ap.rssi;
+        if (ap.rssi < st.weakest_rssi) st.weakest_rssi = ap.rssi;
+      }
+      st.last_reported_ms = emit_ms;
     }
-    st.last_reported_ms = now_ms;
   }
 }
 
@@ -477,6 +646,13 @@ void ProtoQuartermaster::handlePlan(PortId target, const char* args) {
     return;
   }
 
+  // Stop any in-flight scan (including a preempted background Evil slice) only after validation
+  if (radio_.isSweepInProgress()) {
+    radio_.abortSweep();
+  }
+  sweep_pending_ = false;
+  has_completed_cycle_ = false;
+
   plan_.version       = ver;
   memcpy(plan_.country, rule->cc, 3);
   plan_.bitmap        = bm;
@@ -489,6 +665,7 @@ void ProtoQuartermaster::handlePlan(PortId target, const char* args) {
   radio_.setCountry(plan_.country);
   radio_.clearApTable();
   clearPool();
+  rebuildScanSlices();
 
   char ver_buf[16];
   snprintf(ver_buf, sizeof(ver_buf), "%lu", static_cast<unsigned long>(ver));
@@ -513,6 +690,12 @@ void ProtoQuartermaster::handleIdent(PortId target, const char* args) {
 }
 
 void ProtoQuartermaster::handleLed(PortId target, const char* args) {
+#if C5C_QM_LOCK_LED_NONE
+  if (!args || !fmt::strEqZ(args, "none")) {
+    emitAck(target, "LED", false, "gpio");
+    return;
+  }
+#endif
   if (!args || *args == '\0') {
     emitAck(target, "LED", false, "args");
     return;
@@ -668,11 +851,6 @@ void ProtoQuartermaster::handleLine(const LineContext& ctx, DispatchEffect& effe
     emitAck(ctx.port, "HELLO", true, "");
     emitHello(ctx.port);
   } else if (fmt::strEqZ(cmd, "PLAN")) {
-    // Stop any in-flight scan (including a preempted background Evil slice) before applying new country mask
-    if (radio_.isSweepInProgress()) {
-      radio_.abortSweep();
-    }
-    sweep_pending_ = false;
     handlePlan(ctx.port, args);
   } else if (fmt::strEqZ(cmd, "START")) {
     if (arbiter_ && !arbiter_->acquire(ProtocolId::Quartermaster, RadioPriority::ForegroundSession)) {
@@ -682,8 +860,10 @@ void ProtoQuartermaster::handleLine(const LineContext& ctx, DispatchEffect& effe
     }
     radio_.abortSweep();
     sweep_pending_ = false;
+    // Always re-apply QM's active country rule even if has_plan_==true (guards against another
+    // protocol mutating RadioCore::country_ while QM was idle between sessions).
+    radio_.setCountry(plan_.country);
     if (!has_plan_) {
-      radio_.setCountry(plan_.country);
       plan_.bitmap = RadioCore::bitmapForBand(BandMode::All, radio_.currentCountry());
       plan_.active_min_ms = 30;
       plan_.active_max_ms = 80;
@@ -691,13 +871,16 @@ void ProtoQuartermaster::handleLine(const LineContext& ctx, DispatchEffect& effe
     }
     radio_.clearApTable();
     clearPool();
+    rebuildScanSlices();
     running_ = true;
     last_status_ms_ = now;
-    last_sweep_tick_ms_ = 0;
+    last_cycle_end_ms_ = 0;
+    has_completed_cycle_ = false;
     emitAck(ctx.port, "START", true, "");
   } else if (fmt::strEqZ(cmd, "STOP")) {
     radio_.abortSweepByOwner(ProtocolId::Quartermaster);
     sweep_pending_ = false;
+    slice_idx_ = 0U;
     running_ = false;
     if (arbiter_) {
       arbiter_->release(ProtocolId::Quartermaster);
@@ -710,6 +893,7 @@ void ProtoQuartermaster::handleLine(const LineContext& ctx, DispatchEffect& effe
   } else if (fmt::strEqZ(cmd, "BOOTLOADER")) {
     radio_.abortSweepByOwner(ProtocolId::Quartermaster);
     sweep_pending_ = false;
+    slice_idx_ = 0U;
     running_ = false;
     if (arbiter_) {
       arbiter_->release(ProtocolId::Quartermaster);
@@ -720,6 +904,7 @@ void ProtoQuartermaster::handleLine(const LineContext& ctx, DispatchEffect& effe
   } else if (fmt::strEqZ(cmd, "REBOOT")) {
     radio_.abortSweepByOwner(ProtocolId::Quartermaster);
     sweep_pending_ = false;
+    slice_idx_ = 0U;
     running_ = false;
     if (arbiter_) {
       arbiter_->release(ProtocolId::Quartermaster);
@@ -736,20 +921,46 @@ void ProtoQuartermaster::handleLine(const LineContext& ctx, DispatchEffect& effe
   }
 }
 
-void ProtoQuartermaster::processSweepCompletion(const SweepStats& st, uint32_t now_ms) {
+void ProtoQuartermaster::processSliceCompletion(const SweepStats& st) {
   if (st.had_error) {
+    cycle_had_error_ = true;
     emitLog(active_port_, "scan failed");
   }
+  cycle_observed_count_ += st.observed_count;
   for (uint16_t k = 0; k < st.updated_count; ++k) {
     const uint16_t slot_idx = st.updated_indices[k];
+    if (slot_idx >= kC5cApTableCapacity) continue;
     const ApRecord& ap = radio_.slot(slot_idx);
     if (ap.used) {
-      emitSightingIfDue(active_port_, slot_idx, ap, now_ms);
+      emitSightingIfDue(active_port_, ap, sys_.millisNow());
     }
   }
   if (active_port_ == kPortUart1 && transport_.isUartTxAttached()) {
     transport_.uartTxFlush();
   }
+}
+
+void ProtoQuartermaster::launchAsyncSlice(uint32_t now_ms) {
+  (void)now_ms;
+  if (slice_idx_ >= slice_count_) {
+    slice_idx_ = 0U;
+  }
+  const uint32_t t_start = sys_.millisNow();
+  if (slice_idx_ == 0U) {
+    cycle_start_ms_ = t_start;
+    cycle_observed_count_ = 0U;
+    cycle_had_error_ = false;
+  }
+  const QmScanSlice& sl = slices_[slice_idx_];
+  sweep_pending_ = true;
+  radio_.startSweepAsync(ProtocolId::Quartermaster,
+                         sl.bitmap,
+                         plan_.active_min_ms,
+                         plan_.active_max_ms,
+                         plan_.passive_ms,
+                         true,
+                         active_port_,
+                         sl.passive);
 }
 
 void ProtoQuartermaster::onTick(uint32_t now_ms) {
@@ -759,6 +970,7 @@ void ProtoQuartermaster::onTick(uint32_t now_ms) {
   if (running_ && (now_ms - last_host_line_ms_) >= kC5cQmHostTimeoutMs) {
     radio_.abortSweepByOwner(ProtocolId::Quartermaster);
     sweep_pending_ = false;
+    slice_idx_ = 0U;
     running_ = false;
     if (arbiter_) {
       arbiter_->release(ProtocolId::Quartermaster);
@@ -772,6 +984,7 @@ void ProtoQuartermaster::onTick(uint32_t now_ms) {
     if (sweep_pending_) {
       radio_.abortSweepByOwner(ProtocolId::Quartermaster);
       sweep_pending_ = false;
+      slice_idx_ = 0U;
     }
     return;
   }
@@ -782,46 +995,54 @@ void ProtoQuartermaster::onTick(uint32_t now_ms) {
     emitHello(active_port_);
   }
 
-  if (!running_) return;
+  if (!running_ || slice_count_ == 0U) return;
 
   if (arbiter_ && arbiter_->currentOwner() != ProtocolId::Quartermaster) {
     radio_.abortSweepByOwner(ProtocolId::Quartermaster);
     sweep_pending_ = false;
+    slice_idx_ = 0U;
     running_ = false;
     return;
   }
 
-  // Non-blocking sweep cycle driver + due @W emission
+  // Bounded <=550ms sliced scan driver + immediate per-slice @W streaming.
+  // Unified loop handles both Async HALs (breaks when next slice stays Pending) and Sync host mocks.
   uint32_t status_now = now_ms;
-  if (sweep_pending_) {
+  if (!sweep_pending_ &&
+      (slice_idx_ > 0U || !has_completed_cycle_ || (now_ms - last_cycle_end_ms_) >= 50U)) {
+    launchAsyncSlice(now_ms);
+  }
+
+  for (uint8_t guard = 0U; guard < slice_count_ && sweep_pending_; ++guard) {
     SweepStats st;
     if (radio_.consumeSweepResult(ProtocolId::Quartermaster, &st)) {
       sweep_pending_ = false;
-      status_now = sys_.millisNow();
-      last_sweep_tick_ms_ = status_now;
-      processSweepCompletion(st, status_now);
-    } else if (!radio_.isSweepOwnedBy(ProtocolId::Quartermaster)) {
-      sweep_pending_ = false;
-    }
-  } else if (last_sweep_tick_ms_ == 0U || (now_ms - last_sweep_tick_ms_) >= 50U) {
-    last_sweep_tick_ms_ = now_ms;
-    sweep_pending_ = true;
-    radio_.startSweepAsync(ProtocolId::Quartermaster,
-                           plan_.bitmap,
-                           plan_.active_min_ms,
-                           plan_.active_max_ms,
-                           plan_.passive_ms,
-                           true,
-                           active_port_);
-    SweepStats st;
-    if (radio_.consumeSweepResult(ProtocolId::Quartermaster, &st)) {
-      sweep_pending_ = false;
-      status_now = sys_.millisNow();
-      processSweepCompletion(st, status_now);
+      const uint32_t slice_end_ms = sys_.millisNow();
+      status_now = slice_end_ms;
+      processSliceCompletion(st);
+      slice_idx_++;
+      if (slice_idx_ >= slice_count_) {
+        slice_idx_ = 0U;
+        sweeps_completed_++;
+        last_full_sweep_ms_ = slice_end_ms - cycle_start_ms_;
+        last_cycle_end_ms_ = slice_end_ms;
+        has_completed_cycle_ = true;
+        if (slices_cover_dual_band_ && !cycle_had_error_ && cycle_observed_count_ == 0U) {
+          (void)radio_.tryOneShotPhyRecalOnEmptyDualBand();
+        }
+        break;
+      }
+      launchAsyncSlice(slice_end_ms);
+    } else {
+      if (!radio_.isSweepOwnedBy(ProtocolId::Quartermaster)) {
+        sweep_pending_ = false;
+        slice_idx_ = 0U;
+      }
+      break;
     }
   }
 
-  // @S every 2s while running (even while async sweep is in progress)
+  // @S every 2s while running (even while async slice is in progress)
   if ((status_now - last_status_ms_) >= kC5cQmStatusIntervalMs) {
     emitStatus(active_port_, status_now);
   }

@@ -309,6 +309,7 @@ def verify_target(gate: Gate, board: dict[str, Any]) -> None:
             b"www.pingequa.com",
             b"scoutCapFw",
             b"scout-cap",
+            b"scout-c5",
             b"Scout Cap",
             b"scoutc5",
             b"SCOUTC5",
@@ -320,6 +321,8 @@ def verify_target(gate: Gate, board: dict[str, Any]) -> None:
                 f"{target}: OSS build forbids commercial token {forbidden!r}",
             )
         gate.check(ident["ident_prefix"].encode("ascii") in app, f"{target}: OSS neutral IDENT present")
+        gate.check(ident["brand_name"].encode("ascii") in app, f"{target}: OSS brand_name {ident['brand_name']} present")
+        gate.check(ident["device_id"].encode("ascii") in app, f"{target}: OSS device_id {ident['device_id']} present")
         # Allow linker .rodata string tail merging (e.g., "seeed-xiao-esp32c5\0" shares trailing "c5\0")
         oss_qm_tok = ident["qm_board_name"].encode("ascii") + b"\x00"
         gate.check(oss_qm_tok in app, f"{target}: OSS QM board string {ident['qm_board_name']} present")

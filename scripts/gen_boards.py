@@ -96,6 +96,11 @@ def validate_board(path: pathlib.Path, data: dict[str, Any]) -> None:
         raise SystemExit(
             f"ERROR: {target} qm_board_name must not be 'stamp-c5' (prevents GPIO28 LED hazard)"
         )
+    qm_lock_led_none = ident.get("qm_lock_led_none")
+    if not isinstance(qm_lock_led_none, bool):
+        raise SystemExit(f"ERROR: {target} identity.qm_lock_led_none must be a boolean")
+    if qm_lock_led_none and led_kind != "none":
+        raise SystemExit(f"ERROR: {target} qm_lock_led_none=true requires pins.led_kind='none'")
     if len(ident["app_desc_name"].encode("ascii")) >= 32:
         raise SystemExit(f"ERROR: {target} app_desc_name exceeds 31 ASCII bytes")
 
@@ -252,6 +257,7 @@ def render_header(ver: dict[str, Any], boards: list[dict[str, Any]]) -> str:
         lines.append(f"  #define C5C_APP_DESC_NAME     {c_str(ident['app_desc_name'])}")
         lines.append(f"  #define C5C_QM_BOARD_NAME     {c_str(ident['qm_board_name'])}")
         lines.append(f"  #define C5C_QM_CAPABILITIES   {c_str(b['qm_capabilities'])}")
+        lines.append(f"  #define C5C_QM_LOCK_LED_NONE  {1 if ident['qm_lock_led_none'] else 0}")
         lines.append(f"  #define C5C_PONG_KEY          {c_str(ident['pong_key'])}")
         lines.append(f"  #define C5C_INFO_FW_KEY       {c_str(ident['info_fw_key'])}")
         lines.append(f"  #define C5C_MARAUDER_HINT     {c_str(ident['marauder_hint'])}")

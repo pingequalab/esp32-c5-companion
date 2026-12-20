@@ -7,7 +7,10 @@ OUT_DIR="${REPO_ROOT}/build/host_tests"
 GEN_BOARDS="${SCRIPT_DIR}/gen_boards.py"
 mkdir -p "${OUT_DIR}"
 
-echo "==> [0/7] Declarative board config sync check"
+# Enable AddressSanitizer + UndefinedBehaviorSanitizer by default on host builds
+CXXFLAGS=(-std=c++17 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -fno-omit-frame-pointer)
+
+echo "==> [0/8] Declarative board config sync check"
 python3 "${GEN_BOARDS}" --check
 
 SRCS=(
@@ -93,8 +96,8 @@ while IFS= read -r t; do
 done < <(python3 "${GEN_BOARDS}" --list)
 
 echo ""
-echo "==> [1/7] Host C++17 CompanionEngine tests (OSS neutral no-LED: cardputer-adv-ext-cap)"
-clang++ -std=c++17 -Wall -Wextra -Werror -O2 \
+echo "==> [1/8] Host C++17 CompanionEngine tests (OSS neutral no-LED: cardputer-adv-ext-cap)"
+clang++ "${CXXFLAGS[@]}" \
   -I"${REPO_ROOT}/src/core" \
   -DC5C_TARGET_CARDPUTER_ADV_EXT_CAP=1 \
   "${SRCS[@]}" \
@@ -102,8 +105,8 @@ clang++ -std=c++17 -Wall -Wextra -Werror -O2 \
 "${OUT_DIR}/test_companion_oss"
 
 echo ""
-echo "==> [2/7] Host C++17 CompanionEngine tests (Factory brand: cardputer-adv-ext-cap-scoutcap)"
-clang++ -std=c++17 -Wall -Wextra -Werror -O2 \
+echo "==> [2/8] Host C++17 CompanionEngine tests (Factory brand: cardputer-adv-ext-cap-scoutcap)"
+clang++ "${CXXFLAGS[@]}" \
   -I"${REPO_ROOT}/src/core" \
   -DC5C_TARGET_CARDPUTER_ADV_EXT_CAP_SCOUTCAP=1 \
   "${SRCS[@]}" \
@@ -111,19 +114,26 @@ clang++ -std=c++17 -Wall -Wextra -Werror -O2 \
 "${OUT_DIR}/test_companion_factory"
 
 echo ""
-echo "==> [3/7] Host C++17 CompanionEngine tests (OSS LED board: esp32-c5-devkitc-1)"
-clang++ -std=c++17 -Wall -Wextra -Werror -O2 \
+echo "==> [3/8] Host C++17 CompanionEngine tests (OSS LED boards: esp32-c5-devkitc-1 & valleytech-palpack)"
+clang++ "${CXXFLAGS[@]}" \
   -I"${REPO_ROOT}/src/core" \
   -DC5C_TARGET_ESP32_C5_DEVKITC_1=1 \
   "${SRCS[@]}" \
   -o "${OUT_DIR}/test_companion_devkitc"
 "${OUT_DIR}/test_companion_devkitc"
 
+clang++ "${CXXFLAGS[@]}" \
+  -I"${REPO_ROOT}/src/core" \
+  -DC5C_TARGET_VALLEYTECH_PALPACK=1 \
+  "${SRCS[@]}" \
+  -o "${OUT_DIR}/test_companion_palpack"
+"${OUT_DIR}/test_companion_palpack"
+
 echo ""
-echo "==> [4/7] Host C++17 architecture primitive tests (all ${#TARGET_NAMES[@]} board JSON targets + legacy brand bridge)"
+echo "==> [4/8] Host C++17 architecture primitive tests (all ${#TARGET_NAMES[@]} board JSON targets + legacy brand bridge)"
 for i in "${!TARGET_NAMES[@]}"; do
   echo "  - target=${TARGET_NAMES[$i]} (-D${TARGET_MACROS[$i]}=1)"
-  clang++ -std=c++17 -Wall -Wextra -Werror -O2 \
+  clang++ "${CXXFLAGS[@]}" \
     -I"${REPO_ROOT}/src/core" \
     "-D${TARGET_MACROS[$i]}=1" \
     "${ARCH_SRCS[@]}" \
@@ -132,7 +142,7 @@ for i in "${!TARGET_NAMES[@]}"; do
 done
 
 echo "  - legacy bridge (-DC5C_BRAND_SCOUT_CAP=1)"
-clang++ -std=c++17 -Wall -Wextra -Werror -O2 \
+clang++ "${CXXFLAGS[@]}" \
   -I"${REPO_ROOT}/src/core" \
   -DC5C_BRAND_SCOUT_CAP=1 \
   "${ARCH_SRCS[@]}" \
@@ -140,8 +150,8 @@ clang++ -std=c++17 -Wall -Wextra -Werror -O2 \
 "${OUT_DIR}/test_arch_primitives"
 
 echo ""
-echo "==> [5/7] Host C++17 full-engine protocol adapter, SettingsStore NVS & generation tests"
-clang++ -std=c++17 -Wall -Wextra -Werror -O2 \
+echo "==> [5/8] Host C++17 full-engine protocol adapter, SettingsStore NVS, @I & 2048-dedup tests"
+clang++ "${CXXFLAGS[@]}" \
   -I"${REPO_ROOT}/src/core" \
   -I"${REPO_ROOT}/src/protocols" \
   -DC5C_TARGET_CARDPUTER_ADV_EXT_CAP=1 \
@@ -149,8 +159,16 @@ clang++ -std=c++17 -Wall -Wextra -Werror -O2 \
   -o "${OUT_DIR}/test_protocols_full"
 "${OUT_DIR}/test_protocols_full"
 
+clang++ "${CXXFLAGS[@]}" \
+  -I"${REPO_ROOT}/src/core" \
+  -I"${REPO_ROOT}/src/protocols" \
+  -DC5C_TARGET_VALLEYTECH_PALPACK=1 \
+  "${PROTO_ENGINE_SRCS[@]}" \
+  -o "${OUT_DIR}/test_protocols_palpack"
+"${OUT_DIR}/test_protocols_palpack"
+
 echo ""
-echo "==> [6/7] Host C++17 full CompanionEngine compile-time pruning matrix (8 subsets)"
+echo "==> [6/8] Host C++17 full CompanionEngine compile-time pruning matrix (8 subsets)"
 run_prune_case() {
   local label="$1"
   local e_evil="$2"
@@ -159,7 +177,7 @@ run_prune_case() {
   local e_c5p="$5"
   local e_mar="$6"
   echo "  - subset=${label} (EVIL=${e_evil} QM=${e_qm} PORK=${e_pork} C5P=${e_c5p} MAR=${e_mar})"
-  clang++ -std=c++17 -Wall -Wextra -Werror -O2 \
+  clang++ "${CXXFLAGS[@]}" \
     -I"${REPO_ROOT}/src/core" \
     -I"${REPO_ROOT}/src/protocols" \
     -DC5C_TARGET_CARDPUTER_ADV_EXT_CAP=1 \
@@ -183,8 +201,8 @@ run_prune_case "porkchop_marauder" 0 0 1 0 1
 run_prune_case "none"              0 0 0 0 0
 
 echo ""
-echo "==> [7/8] Host C++17 OC5-ARCH-04 architecture matrix (lexical zero-collision, Pool, Settings, 6th plugin, RawStream, PortId)"
-clang++ -std=c++17 -Wall -Wextra -Werror -O2 \
+echo "==> [7/8] Host C++17 OC5-ARCH-04 architecture matrix (lexical zero-collision, 32KB Pool, Settings, 6th plugin, RawStream, PortId)"
+clang++ "${CXXFLAGS[@]}" \
   -I"${REPO_ROOT}/src/core" \
   -I"${REPO_ROOT}/src/protocols" \
   -DC5C_TARGET_CARDPUTER_ADV_EXT_CAP=1 \
@@ -195,7 +213,7 @@ clang++ -std=c++17 -Wall -Wextra -Werror -O2 \
 echo ""
 echo "==> [8/8] Host C++17 C5C-V2-CORE test suite (RESEARCH_TX=1 default & RESEARCH_TX=0 stripped)"
 echo "  - build=research_tx_on (-DC5C_ENABLE_RESEARCH_TX=1)"
-clang++ -std=c++17 -Wall -Wextra -Werror -O2 \
+clang++ "${CXXFLAGS[@]}" \
   -I"${REPO_ROOT}/src/core" \
   -I"${REPO_ROOT}/src/protocols" \
   -DC5C_TARGET_CARDPUTER_ADV_EXT_CAP=1 \
@@ -205,7 +223,7 @@ clang++ -std=c++17 -Wall -Wextra -Werror -O2 \
 "${OUT_DIR}/test_c5p_v2_tx1"
 
 echo "  - build=research_tx_off (-DC5C_ENABLE_RESEARCH_TX=0)"
-clang++ -std=c++17 -Wall -Wextra -Werror -O2 \
+clang++ "${CXXFLAGS[@]}" \
   -I"${REPO_ROOT}/src/core" \
   -I"${REPO_ROOT}/src/protocols" \
   -DC5C_TARGET_CARDPUTER_ADV_EXT_CAP=1 \

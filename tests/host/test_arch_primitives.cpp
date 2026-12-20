@@ -407,6 +407,44 @@ void test_settings_store_crc_migration_and_transactional_apply() {
   assert(!bad_mig.wasMigratedFromLegacy());
 
   hal.legacy_led = LedConfig{LedKind::Ws2812, 27, false};
+#if C5C_QM_LOCK_LED_NONE
+  // On locked no-LED cap hardware, non-None LED configs and legacy LED keys MUST be rejected;
+  // pre-upgrade cfg_v2 blobs carrying gpio=24 (BL1532MSOP SEL) MUST auto-sanitize to LedKind::None!
+  assert(!SettingsStore::isValidLedConfig(LedConfig{LedKind::Gpio, 24, true}));
+  assert(!SettingsStore::isValidLedConfig(LedConfig{LedKind::Ws2812, 27, false}));
+  SettingsStore locked_mig(&hal);
+  assert(!locked_mig.load());
+  assert(!locked_mig.wasMigratedFromLegacy());
+  assert(locked_mig.data().led_kind == static_cast<uint8_t>(LedKind::None));
+  assert(locked_mig.data().led_gpio == -1);
+
+  C5cSettings pre_ota;
+  SettingsStore::fillDefaults(pre_ota);
+  pre_ota.country[0] = 'J';
+  pre_ota.country[1] = 'P';
+  pre_ota.band_mode = static_cast<uint8_t>(BandMode::Band5G);
+  pre_ota.led_kind = static_cast<uint8_t>(LedKind::Gpio);
+  pre_ota.led_gpio = 24;
+  pre_ota.led_active_low = 1U;
+  pre_ota.crc32 = SettingsStore::computeCrc32(pre_ota);
+  hal.blob.assign(reinterpret_cast<const uint8_t*>(&pre_ota),
+                  reinterpret_cast<const uint8_t*>(&pre_ota) + sizeof(pre_ota));
+  hal.has_legacy_led = false;
+  hal.save_calls = 0;
+  SettingsStore sanitized(&hal);
+  assert(sanitized.load());
+  assert(strcmp(sanitized.data().country, "JP") == 0);
+  assert(sanitized.data().band_mode == static_cast<uint8_t>(BandMode::Band5G));
+  assert(sanitized.data().led_kind == static_cast<uint8_t>(LedKind::None));
+  assert(sanitized.data().led_gpio == -1);
+  assert(sanitized.data().led_active_low == 0U);
+  assert(hal.save_calls == 1);
+
+  sanitized.factoryReset();
+  assert(hal.clear_calls == 1);
+  assert(hal.blob.empty());
+  assert(strcmp(sanitized.data().country, "US") == 0);
+#else
   hal.fail_save = true;
   SettingsStore fail_mig(&hal);
   assert(!fail_mig.load());
@@ -426,6 +464,7 @@ void test_settings_store_crc_migration_and_transactional_apply() {
   assert(hal.clear_calls == 1);
   assert(hal.blob.empty());
   assert(strcmp(migrated.data().country, "US") == 0);
+#endif
 
   printf("  [PASS] test_settings_store_crc_migration_and_transactional_apply\n");
 }
@@ -467,13 +506,15 @@ void test_format_helpers_and_generated_board_macros() {
          eff.request_baud_rate == 0U);
 
   // Target-specific macro invariants
+  static_assert(kC5cSessionPoolBytes == 32768U, "Session pool must be 32KB");
   assert(strcmp(C5C_FW_VERSION, "0.4.0-rc") == 0);
   assert(C5C_NVS_SCHEMA_VER == 2);
 #if defined(C5C_TARGET_CARDPUTER_ADV_EXT_CAP_SCOUTCAP)
   assert(strcmp(C5C_TARGET_NAME, "cardputer-adv-ext-cap-scoutcap") == 0);
   assert(C5C_UART1_RX_PIN == 6 && C5C_UART1_TX_PIN == 7 && C5C_UART1_QUIET_HIZ == 1);
-  assert(strcmp(C5C_QM_BOARD_NAME, "scout-cap") == 0);
+  assert(strcmp(C5C_QM_BOARD_NAME, "scout-c5") == 0);
   assert(strcmp(C5C_QM_CAPABILITIES, "wifi24+wifi5+compat+noled") == 0);
+  assert(C5C_QM_LOCK_LED_NONE == 1);
   assert(strcmp(C5C_HW_REV, "v1.0") == 0);
   assert(strcmp(C5C_GNSS_PROFILE, "AT6668_115200") == 0);
   assert(C5C_BRAND_SCOUT_CAP == 1);
@@ -482,6 +523,7 @@ void test_format_helpers_and_generated_board_macros() {
   assert(C5C_UART1_RX_PIN == 6 && C5C_UART1_TX_PIN == 7 && C5C_UART1_QUIET_HIZ == 1);
   assert(strcmp(C5C_QM_BOARD_NAME, "c5") == 0);
   assert(strcmp(C5C_QM_CAPABILITIES, "wifi24+wifi5+compat+noled") == 0);
+  assert(C5C_QM_LOCK_LED_NONE == 1);
   assert(strcmp(C5C_HW_REV, "generic") == 0);
   assert(strcmp(C5C_GNSS_PROFILE, "none") == 0);
   assert(C5C_BRAND_SCOUT_CAP == 0);
@@ -489,18 +531,36 @@ void test_format_helpers_and_generated_board_macros() {
   assert(strcmp(C5C_TARGET_NAME, "esp32-c5-devkitc-1") == 0);
   assert(C5C_UART1_RX_PIN == 4 && C5C_UART1_TX_PIN == 5 && C5C_UART1_QUIET_HIZ == 0);
   assert(C5C_LED_KIND == C5C_LED_KIND_WS2812 && C5C_LED_PIN == 27);
+  assert(C5C_QM_LOCK_LED_NONE == 0);
   assert(strcmp(C5C_HW_REV, "generic") == 0);
   assert(strcmp(C5C_GNSS_PROFILE, "none") == 0);
 #elif defined(C5C_TARGET_SEEED_XIAO_ESP32C5)
   assert(strcmp(C5C_TARGET_NAME, "seeed-xiao-esp32c5") == 0);
   assert(C5C_UART1_RX_PIN == 12 && C5C_UART1_TX_PIN == 11 && C5C_LED_ACTIVE_LOW == 1);
+  assert(C5C_QM_LOCK_LED_NONE == 0);
   assert(strcmp(C5C_HW_REV, "generic") == 0);
   assert(strcmp(C5C_GNSS_PROFILE, "none") == 0);
 #elif defined(C5C_TARGET_WAVESHARE_C5_WIFI6_KIT)
   assert(strcmp(C5C_TARGET_NAME, "waveshare-c5-wifi6-kit") == 0);
   assert(C5C_UART1_RX_PIN == 4 && C5C_UART1_TX_PIN == 5 && C5C_UART1_RX_PIN != 6);
+  assert(C5C_QM_LOCK_LED_NONE == 0);
   assert(strcmp(C5C_HW_REV, "generic") == 0);
   assert(strcmp(C5C_GNSS_PROFILE, "none") == 0);
+#elif defined(C5C_TARGET_VALLEYTECH_PALPACK)
+  assert(strcmp(C5C_TARGET_NAME, "valleytech-palpack") == 0);
+  assert(C5C_UART1_RX_PIN == 12 && C5C_UART1_TX_PIN == 11 && C5C_UART1_QUIET_HIZ == 1);
+  assert(C5C_BOOT_BTN_PIN == 28 && C5C_LED_KIND == C5C_LED_KIND_GPIO &&
+         C5C_LED_PIN == 27 && C5C_LED_ACTIVE_LOW == 1);
+  assert(strcmp(C5C_IDENT_PREFIX, "C5COMPANION") == 0);
+  assert(strcmp(C5C_BRAND_NAME, "ValleyTech") == 0);
+  assert(strcmp(C5C_PRODUCT_NAME, "PALPack") == 0);
+  assert(strcmp(C5C_DEVICE_ID, "palpack") == 0);
+  assert(strcmp(C5C_QM_BOARD_NAME, "c5") == 0);
+  assert(strcmp(C5C_QM_CAPABILITIES, "wifi24+wifi5+compat") == 0);
+  assert(C5C_QM_LOCK_LED_NONE == 0);
+  assert(strcmp(C5C_HW_REV, "generic") == 0);
+  assert(strcmp(C5C_GNSS_PROFILE, "none") == 0);
+  assert(C5C_BRAND_SCOUT_CAP == 0);
 #else
   #error "Unexpected target in test_arch_primitives"
 #endif
