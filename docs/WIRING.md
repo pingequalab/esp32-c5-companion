@@ -36,7 +36,7 @@ The Cardputer-ADV top 14-pin `EXT` header shares several GPIOs across Wi-Fi comp
 | **`#4`** | `GND` | Common | Direct | `GND` | `GND` |
 | **`#13`** | `G5` (Host TX) | Host → C5 | **1 kΩ** series | `GPIO6` (UART1 RX) | `GPIO4` (`devkitc-1`/`waveshare`) or `GPIO12` (`xiao`) |
 | **`#5`** | `G6` (Host RX) | C5 → Host | **1 kΩ** series | `GPIO7` (UART1 TX, `QUIET_HIZ` + 10 kΩ pull-up) | `GPIO5` (`devkitc-1`/`waveshare`) or `GPIO11` (`xiao`) |
-| **`#3`** | `G4` (Optional Reset) | Host → C5 | Open-drain N-MOS | `EN` (Active-HIGH pulls `EN` LOW; keep `G4` LOW/Hi-Z normally) | Optional open-drain reset to `EN` |
+| **`#3`** | `G4` (NC on `Scout Cap v1.0`) | — | NC (`C-01` lock) | **NC on `Scout Cap v1.0`** (`C-01`: hosts MUST keep `G4 = INPUT` / `rst = -1` and use 2-wire soft recovery) | Leave unconnected (`G4 = INPUT`) |
 | **`#12` / `#14`** | `G13` / `G15` | Dedicated GNSS | 1 kΩ per line | Reserved for independent NMEA GNSS (`115200 8N1`) | Leave free if pairing with an external GNSS module |
 | **`#1` / `#2`** | `G3` / `5VIN` | — | **NC** | Do **not** connect to `EN`, `BOOT`, or `5V` | Do **not** connect |
 | **`#7–#11`** | SD / I2C (`G40/14/39/8/9`) | — | **NC** | Leave unconnected (used internally by host) | Leave unconnected |
@@ -46,7 +46,7 @@ The Cardputer-ADV top 14-pin `EXT` header shares several GPIOs across Wi-Fi comp
 1. **Idle High-Impedance TX**: On `cardputer-adv-ext-cap`, ESP32-C5 boots with UART1 TX (`GPIO7`) configured as high-impedance `INPUT` so non-C5 firmware (NFC/LoRa/Sub-GHz using `G6` as CS/BUSY) experiences zero bus contention.
 2. **4-Layer ASCII Wake Gate**: UART1 TX only attaches after receiving a framing-error-free, printable-ASCII (`0x20..0x7E`), `<= 240 B`, CR/LF-terminated line that matches a case-sensitive protocol command (`PING`, `C5+HELLO`, `#HELLO`, `ping`, `scanall`, etc.).
 3. **Automatic Release**: Sending `QUIET` / `C5+QUIET`, or leaving UART1 idle for `30 s`, detaches UART1 TX back to `INPUT` and restores `115200` baud.
-4. **Host Firmware Discipline**: Before activating a C5 session on hosts that initialize `G6` as an output (e.g. NRF24/NFC CS), switch `G6` to `INPUT` first; when exiting, send `QUIET` (or `C5+QUIET`) before reclaiming `G6`, and always keep `G4` LOW/Hi-Z unless intentionally resetting the C5.
+4. **Host Firmware Discipline**: Before activating a C5 session on hosts that initialize `G6` as an output (e.g. NRF24/NFC CS), switch `G6` to `INPUT` first; when exiting, send `QUIET` (or `C5+QUIET`) before reclaiming `G6`, and always keep `G4 = INPUT` (`rst = -1`, `C-01` zero-drive rule).
 5. **`GPIO7` Strap Caution**: If using `GPIO7` as UART1 TX with a 10 kΩ pull-up, ensure the host keeps `G6` in `INPUT` (not driven LOW) while ESP32-C5 is resetting so the strap level is never pulled into an invalid region.
 
 ---
@@ -55,20 +55,20 @@ The Cardputer-ADV top 14-pin `EXT` header shares several GPIOs across Wi-Fi comp
 
 CardputerZero's top 14-pin header exposes only **one** hardware UART on `EXT #12/#14` (`Pi GPIO14/15`, `/dev/serial0`), which is typically dedicated to an NMEA GNSS receiver (`115200 8N1`). `EXT #13/#5` (`Pi GPIO7/22`) have no hardware UART mux, and firmware software UART (`rpi-fw-uart` `/dev/ttyRFU0`) is capped at `<= 420 B/s` while conflicting with onboard audio.
 
-### Option A — Cable-Free Top-Header `SYNC-2W v1` (`host/rpi_sync2w`, 12.90 KB/s Bench-Proven)
+### Option A — Cable-Free Top-Header `SYNC-2W v2` (`host/rpi_sync2w`)
 
-Use the MIT-licensed `SYNC-2W v1` host bridge in `host/rpi_sync2w/` directly over the top 14-pin header with **zero external USB cable** and **no audio/kernel lock**:
+Use the MIT-licensed `SYNC-2W v2` host bridge in `host/rpi_sync2w/` directly over the top 14-pin header with **zero external USB cable** and **no audio/kernel lock**:
 
 1. **Top 14-Pin Header**:
    - `EXT #6` (`5VOUT`) + `EXT #4` (`GND`): Powers `Scout Cap v1.0` (`ext_5v_out = 1`).
    - `EXT #12/#14` (`BCM14/15`, `/dev/serial0 @ 115200 8N1`): Independent hardware LNA GNSS UART (100% concurrent).
-   - `EXT #13` (`BCM7` → C5 `GPIO6`) + `EXT #5` (`BCM22` ← C5 `GPIO7`): Upgrades on demand from `115200 8N1 QUIET_HIZ` via `#SYNC2W,1*7F` to `GPSPI2` non-DMA 64-byte synchronous uplink + PWM downlink, exposed as `/run/ttySCOUT0`.
+   - `EXT #13` (`BCM7` → C5 `GPIO6`) + `EXT #5` (`BCM22` ← C5 `GPIO7`): Upgrades on demand from `115200 8N1 QUIET_HIZ` via `#SYNC2W,1*7F` to `GPSPI2` non-DMA 64-byte synchronous uplink (`ver=2`, ISR-only FIFO reload, dual-pulse `ACK_DATA`, 3-pulse `EXIT_TO_UART`, single `>= 3 ms` preemption lossless `RESYNC`) + relaxed PWM downlink (`2..22 / 26..115 µs`), exposed as `/run/ttySCOUT0`.
 2. **Pre-Flight Safety Guards (Built In)**:
    - Keep `ext_usb_gpio_fun = 0` (`/sys/class/leds/ext_usb_gpio_fun/brightness`) and disable `dtoverlay=rpi-fw-uart` so VPU does not contend with ARM on `BCM7`.
    - `BCM23` (`EXT #3`) is enforced as **`INPUT`** at all times (`C-01`, never driven).
-3. **Dual Backends (Real CardputerZero `Linux 6.18.39+rpt-rpi-v8` Non-RT Desktop Measurements)**:
-   - Single-file C accelerator (**recommended**): `host/rpi_sync2w/sync2w_fast.c` at `333 kHz` (`--half-period-ns 1500`) — bench-verified at **`12.90 KB/s`** half-duplex `#HELLO` burst (**`30.7×`** `rpi-fw-uart`'s `<= 420 B/s` cap; pure unidirectional uplink `@W/@B` streams run higher), **`0` frame errors**, **`0` dropped lines**, **60 s concurrent 2.4G/5G Wi-Fi + passive BLE + `/dev/serial0` GNSS zero errors**, and **`3.30%` single-core CPU** under standard non-RT desktop scheduling.
-   - Zero-compile pure Python `mmap("/dev/gpiomem")` fallback: `host/rpi_sync2w/scout_sync2w.py --backend python` — bursts `5.99–7.54 KB/s` (`>= 14×` `rpi-fw-uart`), though busy non-RT desktop preemption can time out interactive commands on Pi Zero 2 W.
+3. **Dual Backends (Baseline CardputerZero `Linux 6.18.39+rpt-rpi-v8` Non-RT Desktop HIL @ `SYNC-2W v1 d963774`; `v2` HIL Re-Bench Pending)**:
+   - Single-file C accelerator (**recommended**): `host/rpi_sync2w/sync2w_fast.c` at `333 kHz` (`--half-period-ns 1500`) — `SYNC-2W v1 @ d963774` baseline measured **`12.90 KB/s`** half-duplex `#HELLO` burst (**`30.7×`** `rpi-fw-uart`'s `<= 420 B/s` cap; pure unidirectional uplink `@W/@B` streams run higher), **`0` frame errors**, **`0` dropped lines**, **60 s concurrent 2.4G/5G Wi-Fi + passive BLE + `/dev/serial0` GNSS zero errors**, and **`3.30%` single-core CPU** (`SYNC-2W v2` adds dual-pulse `ACK_DATA` and lossless `RESYNC`; live `v2` HIL re-bench pending).
+   - Zero-compile pure Python `mmap("/dev/gpiomem")` fallback: `host/rpi_sync2w/scout_sync2w.py --backend python` — `SYNC-2W v1 @ d963774` baseline measured `5.99–7.54 KB/s` (`>= 14×` `rpi-fw-uart`); `SYNC-2W v2` adds lossless in-session `RESYNC` across `>= 3 ms` non-RT Linux scheduling preemptions (live `v2` HIL re-bench pending).
 
 ### Option B — Full-Speed USB-C Data + Top-Header Power/GNSS (~92 KB/s)
 
@@ -104,7 +104,7 @@ After flashing any target from `build/dist/<target>/` at `115200` baud over nati
 
 | Send (`\n`-terminated) | Expected Response Prefix | Protocol |
 | :--- | :--- | :--- |
-| `PING` | `PONG fw=0.3.0` (or `PONG scoutCapFw=0.3.0` on overlay) | Evil V2 UART |
+| `PING` | `PONG fw=0.4.0` (or `PONG scoutCapFw=0.4.0` on overlay) | Evil V2 UART |
 | `C5+HELLO` | `@OK\tC5P\t1.0\tESP32-C5\t2G,5G` | C5+ (CC0) |
 | `pork_caps` | `pork_caps\|proto=1\|file_get=0\|gps=0\|fw=c5-companion` | M5PORKCHOP `JanusHog` |
 | `#HELLO` | `@A,0,HELLO,ok,*HH` followed by `@I,1,<factory12>,<legacy12>,efuse6*HH` and `@H,1,<12-hex-node_id>,0.4.0,...,+ble+espnow+hub,...*HH` (NimBLE stays unallocated until `#PLAN ... ble=1` + `#START` passes `>= 24 KiB` largest-block / `>= 64 KiB` free-heap guard; real ESP32-C5 4 MB no-PSRAM heap: `~78.9 KiB` baseline / `~40.5 KiB` active / `~78.7 KiB` after `#STOP`) | Quartermaster v1 |

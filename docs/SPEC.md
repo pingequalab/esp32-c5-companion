@@ -68,6 +68,8 @@ All coexisting protocols evaluate lines strictly case-sensitively with **0 lexic
 
 Companion implementations supporting plugin protocols (e.g., future binary framing adapters) MAY allow a port to transition from the 4-layer ASCII line gate to session-level raw binary streaming and/or a higher UART baud rate (`ITransportHal::setPortBaudRate()`) **only after** an explicit case-sensitive ASCII handshake command matches and its ASCII acknowledgment is flushed at `115200`. While idle (before handshake), shared UART ports MUST enforce the 4-layer ASCII `QUIET_HIZ` gate at `115200 8N1`. Leaving the session, issuing `QUIET`, switching protocols, or hitting the `30 s` UART idle timeout MUST clear raw-stream ownership, restore `115200` baud, and re-enforce the ASCII `QUIET_HIZ` gate.
 
+On shared `QUIET_HIZ` expansion headers without a dedicated host hardware UART (such as CardputerZero `BCM7` / `BCM22`), `UART1` also supports the protocol-agnostic **`SYNC-2W v2`** two-wire synchronous link upgrade (`#SYNC2W,1*7F` to enter, `#SYNC2W,0*7E` or 3 consecutive `>= 3000 µs` pulses separated by `40..2000 µs` LOW gaps to exit, `ver_flags` upper nibble locked to `2`, dual-pulse `ACK_DATA` `2× 160..340 µs` with `15..250 µs` gap, single `>= 3000 µs` stretch lossless `RESYNC`, `2..22 / 26..115 µs` downlink PWM windows, and `30 s` frame heartbeat fallback to `115200 8N1 + QUIET_HIZ`; rejected on USB-CDC with `@A,0,SYNC2W,err,port*<HH>`). See `host/rpi_sync2w/README.md` for the reference MIT POSIX PTY bridge.
+
 ---
 
 ## 5. C5+ v2.0 Binary Protocol Extension (COBS + CRC-16/CCITT @ 921600)

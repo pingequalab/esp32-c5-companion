@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""SYNC-2W v1 host bridge for Raspberry Pi / CardputerZero -> ESP32-C5 Companion.
+"""SYNC-2W v2 host bridge for Raspberry Pi / CardputerZero -> ESP32-C5 Companion.
 
 Exposes a POSIX PTY symlink (default: /run/ttySCOUT0) over CardputerZero's top
 14-pin header (BCM7 -> C5 GPIO6 CLK/PWM, BCM22 <- C5 GPIO7 FSPIQ MISO) with:
   - Zero-dependency pure Python mmap("/dev/gpiomem") backend (target 8-12 KB/s)
   - Optional single-file C accelerator backend (sync2w_fast, target 20-30 KB/s)
+  - SYNC-2W v2 preemption immunity: ver=2 guard, dual-pulse ACK_DATA, 3-pulse
+    EXIT_TO_UART, lossless >=3 ms single-stretch RESYNC, relaxed PWM windows
   - Hard conflict guards: /dev/ttyRFU* & /proc/device-tree rpi-fw-uart check,
     ext_usb_gpio_fun == 0 guard, and BCM23 (EXT #3) = INPUT enforcement (C-01)
   - Protocol-agnostic transparent stream for Quartermaster v1, C5+, Evil,
@@ -35,9 +37,9 @@ from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple
 
 # ---------------------------------------------------------------------------
-# SYNC-2W v1 wire protocol constants (exact match with src/core/c5c_board_config.h)
+# SYNC-2W v2 wire protocol constants (exact match with src/core/c5c_board_config.h)
 # ---------------------------------------------------------------------------
-SYNC2W_PROTO_VER = 1
+SYNC2W_PROTO_VER = 2
 SYNC2W_UPLINK_MAGIC = 0xA5
 SYNC2W_EMPTY_MAGIC = 0x00
 SYNC2W_DOWNLINK_MAGIC = 0x5A
@@ -51,24 +53,36 @@ FLAG_RX_FULL = 0x02
 FLAG_DL_ERR = 0x04
 FLAG_DL_DUP = 0x08
 
-# Pulse targets (microseconds) centered inside firmware tolerance windows
+# Pulse targets (microseconds) centered inside SYNC-2W v2 firmware windows
 CLK_MAX_US = 110
-ACK_TARGET_US = 210         # fw window: 160..340 us
-ENTER_DL_TARGET_US = 550    # fw window: 450..720 us (also RESTART_DOWNLINK)
-NAK_TARGET_US = 1150        # fw window: 900..1600 us
-EXIT_TARGET_US = 4500       # fw window: >= 3000 us
-DL_BIT0_TARGET_US = 6       # fw window: 3..18 us
-DL_BIT1_TARGET_US = 34      # fw window: 26..65 us
-COMMIT_TARGET_US = 210      # fw window: 160..340 us
+ACK_TARGET_US = 210             # fw window: 160..340 us
+ACK_SAFE_MIN_US = 165
+ACK_SAFE_MAX_US = 330
+ACK_DATA_GAP_TARGET_US = 60     # fw window: 15..250 us (dual-pulse ACK_DATA low gap)
+ACK_DATA_GAP_SAFE_MIN_US = 20
+ACK_DATA_GAP_SAFE_MAX_US = 235
+ENTER_DL_TARGET_US = 550        # fw window: 450..720 us (also RESTART_DOWNLINK)
+NAK_TARGET_US = 1150            # fw window: 900..1600 us
+EXIT_PULSE_COUNT = 3            # fw window: 3 consecutive >= 3000 us pulses
+EXIT_TARGET_US = 4500           # fw window: >= 3000 us
+EXIT_GAP_TARGET_US = 200        # fw window: 40..2000 us low gap between exit pulses
+DL_BIT0_TARGET_US = 7           # fw window: 2..22 us
+DL_BIT1_TARGET_US = 38          # fw window: 26..115 us
+COMMIT_TARGET_US = 210          # fw window: 160..340 us
 
 # Safe host measurement thresholds to detect OS preemption mid-pulse
 DL_BIT0_SAFE_MIN_US = 3
-DL_BIT0_SAFE_MAX_US = 17
-DL_BIT1_SAFE_MIN_US = 27
-DL_BIT1_SAFE_MAX_US = 63
+DL_BIT0_SAFE_MAX_US = 20
+DL_BIT1_SAFE_MIN_US = 28
+DL_BIT1_SAFE_MAX_US = 110
+DL_EXITED_SUSPECT_US = 145      # >= 145 us approaches COMMIT (160 us) / NAK / RESYNC
 DL_TX_CHUNK_BYTES = 12
 PREEMPT_CLK_WARN_US = 95
-PREEMPT_EXIT_SUSPECT_US = 2800
+PREEMPT_RESYNC_US = 2800        # single >= 3000 us triggers lossless RESYNC on v2 firmware
+PREEMPT_EXIT_SUSPECT_US = PREEMPT_RESYNC_US  # backwards-compatible alias
+RESYNC_GUARD_LOW_US = 2500      # > 2000 us low gap breaks any accidental 3-pulse exit streak
+MAX_CONSECUTIVE_BAD_FRAMES = 24 # remote watchdog/reboot fallback threshold
+MAX_RX_FULL_WAITS = 250         # up to ~1.5 s online RX_FULL backpressure (covers NimBLE init & NVS)
 
 ENTER_SYNC2W_CMD = b"#SYNC2W,1*7F\n"
 EXIT_SYNC2W_CMD = b"#SYNC2W,0*7E\n"
@@ -120,7 +134,7 @@ def nmea_xor(body: bytes | str) -> int:
 
 
 def encode_downlink_frame(dl_seq: int, payload: bytes) -> bytes:
-    """Encode a SYNC-2W v1 downlink frame: [0x5A, dl_seq, len, payload..., crc_hi, crc_lo]."""
+    """Encode a SYNC-2W v2 downlink frame: [0x5A, dl_seq, len, payload..., crc_hi, crc_lo]."""
     if len(payload) > SYNC2W_MAX_DL_PAYLOAD:
         raise ValueError(f"downlink payload too large: {len(payload)} > {SYNC2W_MAX_DL_PAYLOAD}")
     head = bytes((SYNC2W_DOWNLINK_MAGIC, dl_seq & 0xFF, len(payload))) + payload
@@ -141,7 +155,7 @@ class UplinkFrame:
 
 
 def decode_uplink_frame(frame: bytes | bytearray | memoryview) -> UplinkFrame:
-    """Decode and validate a 64-byte SYNC-2W v1 uplink frame."""
+    """Decode and validate a 64-byte SYNC-2W v2 uplink frame (strictly rejects version != 2)."""
     if len(frame) == 1 and frame[0] == SYNC2W_EMPTY_MAGIC:
         return UplinkFrame(magic=0, is_empty_fast=True, crc_ok=True)
     if len(frame) != SYNC2W_FRAME_BYTES:
@@ -455,11 +469,12 @@ class GpioTransport:
         """Emit one HIGH pulse on CLK and return actual measured HIGH duration in us."""
         t0 = self.now_ns()
         self.set_clk(True)
-        t_high_end = self.busy_wait_until_ns(t0 + high_us * 1000)
+        self.busy_wait_until_ns(t0 + high_us * 1000)
         self.set_clk(False)
-        actual_us = (t_high_end - t0) // 1000
+        t_fall = self.now_ns()
+        actual_us = (t_fall - t0) // 1000
         if low_gap_us > 0:
-            self.busy_wait_until_ns(t_high_end + low_gap_us * 1000)
+            self.busy_wait_until_ns(t_fall + low_gap_us * 1000)
         return actual_us
 
     def clock_read_byte(self) -> Tuple[int, int]:
@@ -745,7 +760,7 @@ class GpioMemTransport(GpioTransport):
 
 
 # ---------------------------------------------------------------------------
-# SYNC-2W v1 host protocol engine
+# SYNC-2W v2 host protocol engine
 # ---------------------------------------------------------------------------
 @dataclasses.dataclass
 class LinkStats:
@@ -764,7 +779,7 @@ class LinkStats:
 
 
 class Sync2wHostEngine:
-    """Host-side SYNC-2W v1 state machine driving any GpioTransport."""
+    """Host-side SYNC-2W v2 state machine driving any GpioTransport."""
 
     def __init__(
         self,
@@ -782,6 +797,8 @@ class Sync2wHostEngine:
         self._last_rx_ack_seq: Optional[int] = None
         self._last_flags: int = 0
         self._last_frame_ok: bool = False
+        self._consecutive_bad_frames: int = 0
+        self.last_chunk_saw_peer: bool = False
         self._connected: bool = False
 
     def _reset_session_seq(self) -> None:
@@ -790,17 +807,119 @@ class Sync2wHostEngine:
         self._last_tx_seq = 0
         self._last_rx_ack_seq = None
         self._last_flags = 0
+        self._consecutive_bad_frames = 0
+
+    def _note_bad_uplink_frame(self) -> None:
+        self._consecutive_bad_frames += 1
+        if self._connected and self._consecutive_bad_frames >= MAX_CONSECUTIVE_BAD_FRAMES:
+            # Remote C5 likely returned to UART1_QUIET_HIZ (e.g., watchdog/power reset)
+            self._connected = False
+            self._consecutive_bad_frames = 0
+
+    def _recover_after_long_preempt(self) -> None:
+        """Recover losslessly after a >=2800 us OS preemption stretch without disconnecting.
+
+        Holding CLK LOW for RESYNC_GUARD_LOW_US (> 2000 us firmware exit gap max) mathematically
+        prevents consecutive preemption spikes from ever accumulating a 3-pulse EXIT_TO_UART
+        streak, and the trailing NAK_RETRY re-aligns C5 to UplinkSpi bit 0.
+        """
+        self.stats.preempt_recoveries += 1
+        self.io.set_clk(False)
+        self.io.busy_wait_until_ns(self.io.now_ns() + RESYNC_GUARD_LOW_US * 1000)
+        nak_dt = self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=100)
+        if nak_dt >= PREEMPT_RESYNC_US:
+            self.stats.preempt_recoveries += 1
+            self.io.set_clk(False)
+            self.io.busy_wait_until_ns(self.io.now_ns() + RESYNC_GUARD_LOW_US * 1000)
+
+    def _emit_uplink_ack(self, has_data: bool) -> None:
+        """Advance C5 uplink frame pointer (single pulse for empty/ACK-only, dual pulse for data)."""
+        if not has_data:
+            ack_dt = self.io.emit_pulse_us(ACK_TARGET_US, low_gap_us=100)
+            if ack_dt >= PREEMPT_RESYNC_US:
+                self._recover_after_long_preempt()
+            elif not (ACK_SAFE_MIN_US <= ack_dt <= ACK_SAFE_MAX_US):
+                self.stats.preempt_recoveries += 1
+                nak_dt = self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=100)
+                if nak_dt >= PREEMPT_RESYNC_US:
+                    self._recover_after_long_preempt()
+            return
+
+        # SYNC-2W v2 dual-pulse ACK_DATA: 2x 160..340 us separated by 15..250 us LOW gap
+        t0 = self.io.now_ns()
+        ack1_dt = self.io.emit_pulse_us(ACK_TARGET_US, low_gap_us=ACK_DATA_GAP_TARGET_US)
+        if ack1_dt >= PREEMPT_RESYNC_US:
+            self._recover_after_long_preempt()
+            return
+        if not (ACK_SAFE_MIN_US <= ack1_dt <= ACK_SAFE_MAX_US):
+            self.stats.preempt_recoveries += 1
+            nak_dt = self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=100)
+            if nak_dt >= PREEMPT_RESYNC_US:
+                self._recover_after_long_preempt()
+            return
+
+        low_gap_us = max(0, (self.io.now_ns() - t0) // 1000 - ack1_dt)
+        if not (ACK_DATA_GAP_SAFE_MIN_US <= low_gap_us <= ACK_DATA_GAP_SAFE_MAX_US):
+            # First pulse already reloaded original data frame at bit 0; next poll deduplicates
+            self.stats.preempt_recoveries += 1
+            return
+
+        ack2_dt = self.io.emit_pulse_us(ACK_TARGET_US, low_gap_us=100)
+        if ack2_dt >= PREEMPT_RESYNC_US:
+            self._recover_after_long_preempt()
+        elif not (ACK_SAFE_MIN_US <= ack2_dt <= ACK_SAFE_MAX_US):
+            self.stats.preempt_recoveries += 1
+            nak_dt = self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=100)
+            if nak_dt >= PREEMPT_RESYNC_US:
+                self._recover_after_long_preempt()
 
     def send_exit_to_uart(self) -> None:
-        """Send universal >=3000 us EXIT_TO_UART pulse to return C5 to 115200 QUIET_HIZ."""
+        """Send 3 consecutive >=3000 us EXIT_TO_UART pulses (40..2000 us LOW gaps) to restore UART1.
+
+        Uses conservative interval bounds across set_clk() transitions so an OS preemption right
+        before GPSET0 or GPCLR0 can never falsely count an out-of-window gap toward streak == 3.
+        """
         self.io.set_clk(False)
-        self.io.busy_wait_until_ns(self.io.now_ns() + 100_000)
-        self.io.emit_pulse_us(EXIT_TARGET_US, low_gap_us=100)
+        self.io.busy_wait_until_ns(self.io.now_ns() + RESYNC_GUARD_LOW_US * 1000)
+
+        streak = 0
+        prev_pre_fall_ns: Optional[int] = None
+        prev_post_fall_ns: Optional[int] = None
+        for _ in range(EXIT_PULSE_COUNT + 6):
+            t_pre_rise = self.io.now_ns()
+            self.io.set_clk(True)
+            t_post_rise = self.io.now_ns()
+            if (
+                streak > 0
+                and prev_pre_fall_ns is not None
+                and prev_post_fall_ns is not None
+            ):
+                min_gap_us = (t_pre_rise - prev_post_fall_ns) // 1000
+                max_gap_us = (t_post_rise - prev_pre_fall_ns) // 1000
+                if min_gap_us < 45 or max_gap_us > 1900:
+                    streak = 0
+
+            self.io.busy_wait_until_ns(t_post_rise + EXIT_TARGET_US * 1000)
+            t_pre_fall = self.io.now_ns()
+            self.io.set_clk(False)
+            t_post_fall = self.io.now_ns()
+
+            min_high_us = (t_pre_fall - t_post_rise) // 1000
+            prev_pre_fall_ns = t_pre_fall
+            prev_post_fall_ns = t_post_fall
+            if min_high_us >= 3100:
+                streak += 1
+            else:
+                streak = 0
+            self.io.busy_wait_until_ns(t_post_fall + EXIT_GAP_TARGET_US * 1000)
+            if streak >= EXIT_PULSE_COUNT:
+                break
+
         self.io.set_clk(True)
         self._connected = False
 
     def handshake(self, reset_first: bool = True) -> bool:
-        """Reset any stale SYNC-2W session, send #SYNC2W,1*7F at 115200, and verify probe."""
+        """Reset any stale SYNC-2W session, send #SYNC2W,1*7F at 115200, and verify v2 probe."""
         if reset_first:
             self.send_exit_to_uart()
             self.io.sleep_s(self.handshake_settle_s)
@@ -823,9 +942,10 @@ class Sync2wHostEngine:
             self.io.set_clk(False)
             self.io.busy_wait_until_ns(self.io.now_ns() + 150_000)
 
-            # Send 0-byte downlink probe (dl_seq=0) and verify C5 returns valid 0xA5 rx_ack_seq=0
+            # Send 0-byte downlink probe (dl_seq=0) and verify C5 returns valid v2 0xA5 rx_ack_seq=0
             if self.send_downlink_chunk(b"", max_retries=2):
                 self._connected = True
+                self._consecutive_bad_frames = 0
                 self.stats.handshakes += 1
                 return True
 
@@ -839,25 +959,24 @@ class Sync2wHostEngine:
         """Emit PWM bits for one downlink frame.
 
         Returns (ok, exited_downlink_state):
-          - (True, False): all bits sent within safe pulse windows
-          - (False, False): bit distorted (<140 us), safe to send RESTART_DOWNLINK
-          - (False, True): severe OS preemption (>=140 us), may have left DownlinkPwm
+          - (True, False): all bits sent within safe SYNC-2W v2 pulse windows
+          - (False, False): bit distorted (<145 us), safe to send RESTART_DOWNLINK
+          - (False, True): severe OS preemption (>=145 us), recovered or left DownlinkPwm
         """
         for byte in wire:
             for shift in (7, 6, 5, 4, 3, 2, 1, 0):
                 bit = (byte >> shift) & 1
                 target = DL_BIT1_TARGET_US if bit else DL_BIT0_TARGET_US
                 actual_us = self.io.emit_pulse_us(target, low_gap_us=12)
-                if actual_us >= PREEMPT_EXIT_SUSPECT_US:
-                    self.stats.preempt_recoveries += 1
-                    self._connected = False
+                if actual_us >= PREEMPT_RESYNC_US:
+                    self._recover_after_long_preempt()
                     return False, True
                 if bit:
                     if not (DL_BIT1_SAFE_MIN_US <= actual_us <= DL_BIT1_SAFE_MAX_US):
-                        return False, actual_us >= 140
+                        return False, actual_us >= DL_EXITED_SUSPECT_US
                 else:
                     if not (DL_BIT0_SAFE_MIN_US <= actual_us <= DL_BIT0_SAFE_MAX_US):
-                        return False, actual_us >= 140
+                        return False, actual_us >= DL_EXITED_SUSPECT_US
         return True, False
 
     def poll_uplink(self) -> Tuple[bytes, bool, Optional[UplinkFrame]]:
@@ -867,51 +986,62 @@ class Sync2wHostEngine:
         """
         buf = bytearray(SYNC2W_FRAME_BYTES)
         b0, dt0 = self.io.clock_read_byte()
-        if dt0 >= PREEMPT_EXIT_SUSPECT_US:
-            self.stats.preempt_recoveries += 1
-            self._connected = False
+        if dt0 >= PREEMPT_RESYNC_US:
+            self._recover_after_long_preempt()
             return b"", False, None
         if dt0 >= PREEMPT_CLK_WARN_US:
             self.stats.preempt_recoveries += 1
-            self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=100)
+            nak_dt = self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=100)
+            if nak_dt >= PREEMPT_RESYNC_US:
+                self._recover_after_long_preempt()
             return b"", False, None
 
         if b0 == SYNC2W_EMPTY_MAGIC:
+            self._consecutive_bad_frames = 0
             self.stats.uplink_empty_fast += 1
-            # ACK_NEXT keeps GPSPI2 bit-counter reset to 0 and feeds the 30s C5 watchdog
-            self.io.emit_pulse_us(ACK_TARGET_US, low_gap_us=100)
+            # Single-pulse ACK refreshes 30s C5 watchdog and primes any newly queued TX data
+            self._emit_uplink_ack(has_data=False)
             return b"", False, UplinkFrame(magic=0, is_empty_fast=True, crc_ok=True)
 
         if b0 != SYNC2W_UPLINK_MAGIC:
             self.stats.uplink_crc_retries += 1
-            self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=100)
+            self._note_bad_uplink_frame()
+            nak_dt = self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=100)
+            if nak_dt >= PREEMPT_RESYNC_US:
+                self._recover_after_long_preempt()
             return b"", False, None
 
         buf[0] = b0
         for idx in range(1, SYNC2W_FRAME_BYTES):
             bi, dti = self.io.clock_read_byte()
-            if dti >= PREEMPT_EXIT_SUSPECT_US:
-                self.stats.preempt_recoveries += 1
-                self._connected = False
+            if dti >= PREEMPT_RESYNC_US:
+                self._recover_after_long_preempt()
                 return b"", False, None
             if dti >= PREEMPT_CLK_WARN_US:
                 self.stats.preempt_recoveries += 1
-                self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=100)
+                nak_dt = self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=100)
+                if nak_dt >= PREEMPT_RESYNC_US:
+                    self._recover_after_long_preempt()
                 return b"", False, None
             buf[idx] = bi
 
         frame = decode_uplink_frame(buf)
         if not frame.crc_ok:
             self.stats.uplink_crc_retries += 1
-            self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=100)
+            self._note_bad_uplink_frame()
+            nak_dt = self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=100)
+            if nak_dt >= PREEMPT_RESYNC_US:
+                self._recover_after_long_preempt()
             return b"", False, frame
 
+        self._consecutive_bad_frames = 0
         self._last_rx_ack_seq = frame.rx_ack_seq
         self._last_flags = frame.flags
         self._last_frame_ok = True
 
         out_bytes = b""
-        if frame.payload:
+        has_data = len(frame.payload) > 0
+        if has_data:
             if self._has_last_tx_seq and frame.tx_seq == self._last_tx_seq:
                 self.stats.uplink_dup_frames += 1
             else:
@@ -923,11 +1053,8 @@ class Sync2wHostEngine:
         else:
             self.stats.uplink_ack_frames += 1
 
-        # Advance C5 frame pointer
-        ack_dt = self.io.emit_pulse_us(ACK_TARGET_US, low_gap_us=100)
-        if ack_dt >= PREEMPT_EXIT_SUSPECT_US:
-            self.stats.preempt_recoveries += 1
-            self._connected = False
+        # Advance C5 frame pointer (dual-pulse ACK_DATA for data frames, single-pulse for ACK-only)
+        self._emit_uplink_ack(has_data=has_data)
         more = bool(frame.flags & FLAG_MORE_TX)
         return out_bytes, more, frame
 
@@ -942,99 +1069,142 @@ class Sync2wHostEngine:
             raise ValueError("chunk exceeds 64 bytes")
         dl_seq = self._next_dl_seq
         wire = encode_downlink_frame(dl_seq, payload)
+        self.last_chunk_saw_peer = False
 
-        for attempt in range(max_retries):
-            # Enter DownlinkPwm (560 us)
+        err_attempt = 0
+        rx_full_waits = 0
+        while err_attempt < max_retries:
+            # Enter DownlinkPwm (550 us)
             enter_dt = self.io.emit_pulse_us(ENTER_DL_TARGET_US, low_gap_us=20)
-            if enter_dt >= PREEMPT_EXIT_SUSPECT_US:
-                self.stats.preempt_recoveries += 1
-                self._connected = False
-                return False
-            if not (450 <= enter_dt <= 720):
-                # Resync via NAK_RETRY and retry
-                self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=20)
+            if enter_dt >= PREEMPT_RESYNC_US:
+                self._recover_after_long_preempt()
                 self.stats.downlink_retries += 1
+                err_attempt += 1
+                continue
+            if not (455 <= enter_dt <= 710):
+                # Resync via NAK_RETRY and retry without dropping session
+                nak_dt = self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=20)
+                if nak_dt >= PREEMPT_RESYNC_US:
+                    self._recover_after_long_preempt()
+                self.stats.downlink_retries += 1
+                err_attempt += 1
                 continue
 
-            # Transmit bits with up to 4 inline RESTART_DOWNLINK recoveries
+            # Transmit bits with up to 12 inline RESTART_DOWNLINK recoveries
             bits_sent = False
             left_dl = False
+            resynced_long = False
             for _ in range(12):
+                pre_rec = self.stats.preempt_recoveries
                 ok, exited_dl = self._emit_downlink_bits(wire)
                 if ok:
                     bits_sent = True
                     break
                 if exited_dl:
                     left_dl = True
+                    resynced_long = self.stats.preempt_recoveries > pre_rec
                     break
-                # Still in DownlinkPwm -> RESTART_DOWNLINK (560 us) clears partial buffer
+                # Still in DownlinkPwm -> RESTART_DOWNLINK (550 us) clears partial buffer
                 self.stats.downlink_restarts += 1
                 rst_dt = self.io.emit_pulse_us(ENTER_DL_TARGET_US, low_gap_us=20)
-                if rst_dt >= PREEMPT_EXIT_SUSPECT_US:
-                    self.stats.preempt_recoveries += 1
-                    self._connected = False
-                    return False
-                if not (450 <= rst_dt <= 720):
+                if rst_dt >= PREEMPT_RESYNC_US:
+                    self._recover_after_long_preempt()
+                    left_dl = True
+                    resynced_long = True
+                    break
+                if not (455 <= rst_dt <= 710):
                     left_dl = True
                     break
 
             if bits_sent:
                 commit_dt = self.io.emit_pulse_us(COMMIT_TARGET_US, low_gap_us=100)
-                if commit_dt >= PREEMPT_EXIT_SUSPECT_US:
-                    self.stats.preempt_recoveries += 1
-                    self._connected = False
-                    return False
-                if not (160 <= commit_dt <= 340):
-                    # COMMIT landed outside firmware 160..340us window (e.g. RESTART/dead-band)
+                if commit_dt >= PREEMPT_RESYNC_US:
+                    self._recover_after_long_preempt()
+                elif not (ACK_SAFE_MIN_US <= commit_dt <= ACK_SAFE_MAX_US):
+                    # COMMIT landed outside safe 165..330us window (e.g. RESTART/dead-band)
                     # Force C5 back to UplinkSpi before polling ACK / retrying with same dl_seq
                     self.stats.preempt_recoveries += 1
-                    self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=100)
+                    nak_dt = self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=100)
+                    if nak_dt >= PREEMPT_RESYNC_US:
+                        self._recover_after_long_preempt()
             elif not left_dl:
                 # Exhausted inline restarts -> abort cleanly back to UplinkSpi
-                self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=100)
+                nak_dt = self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=100)
+                if nak_dt >= PREEMPT_RESYNC_US:
+                    self._recover_after_long_preempt()
                 self.stats.downlink_retries += 1
+                err_attempt += 1
                 continue
-            else:
-                # If preemption triggered EXIT_TO_UART (>=2800us), abort immediately for reconnect
-                if not self._connected:
-                    return False
-                # Ensure C5 is back in UplinkSpi before reading ACK
-                self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=100)
+            elif not resynced_long:
+                # Distorted bit >=145 us (<2800 us) may have left DownlinkPwm or tainted buffer;
+                # emit NAK_RETRY to guarantee UplinkSpi bit 0 before polling ACK
+                nak_dt = self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=100)
+                if nak_dt >= PREEMPT_RESYNC_US:
+                    self._recover_after_long_preempt()
 
             # Read up to 3 uplink slots to confirm rx_ack_seq == dl_seq
+            backed_off_rx_full = False
             for _ in range(3):
                 rx_chunk, _, frame = self.poll_uplink()
                 if rx_chunk and on_uplink is not None:
                     on_uplink(rx_chunk)
-                if frame is not None and frame.crc_ok and not frame.is_empty_fast:
-                    if frame.rx_ack_seq == dl_seq and not (frame.flags & FLAG_DL_ERR):
-                        self._next_dl_seq = (dl_seq + 1) & 0xFF
-                        self.stats.downlink_frames_ok += 1
-                        self.stats.tx_bytes += len(payload)
-                        return True
-                    if frame.flags & FLAG_RX_FULL:
-                        self.io.sleep_s(0.002)
-                    break
+                if frame is not None and frame.crc_ok:
+                    self.last_chunk_saw_peer = True
+                    if not frame.is_empty_fast:
+                        if frame.rx_ack_seq == dl_seq and not (frame.flags & FLAG_DL_ERR):
+                            self._next_dl_seq = (dl_seq + 1) & 0xFF
+                            self.stats.downlink_frames_ok += 1
+                            self.stats.tx_bytes += len(payload)
+                            return True
+                        if (
+                            (frame.flags & FLAG_RX_FULL)
+                            and not (frame.flags & FLAG_DL_ERR)
+                            and rx_full_waits < MAX_RX_FULL_WAITS
+                        ):
+                            # C5 is online in SYNC-2W v2 with a temporarily full 512B RX ring:
+                            # back off and drain uplink without consuming error retries or resetting!
+                            rx_full_waits += 1
+                            backed_off_rx_full = True
+                            self.io.sleep_s(0.004)
+                            rx_c2, _, f2 = self.poll_uplink()
+                            if rx_c2 and on_uplink is not None:
+                                on_uplink(rx_c2)
+                            if f2 is not None and f2.crc_ok:
+                                self.last_chunk_saw_peer = True
+                        break
 
+            if backed_off_rx_full:
+                continue
+
+            err_attempt += 1
             self.stats.downlink_retries += 1
-            if attempt >= 2:
+            if err_attempt >= 3:
                 self.io.sleep_s(0.001)
 
         return False
+
+    def send_downlink_progress(
+        self,
+        data: bytes,
+        on_uplink: Optional[Callable[[bytes], None]] = None,
+    ) -> Tuple[int, bool]:
+        """Transmit data in 12 B chunks, returning (confirmed_bytes, failing_chunk_saw_online_peer)."""
+        off = 0
+        total = len(data)
+        while off < total:
+            chunk = data[off : off + DL_TX_CHUNK_BYTES]
+            if not self.send_downlink_chunk(chunk, on_uplink=on_uplink):
+                return off, self.last_chunk_saw_peer
+            off += len(chunk)
+        return off, True
 
     def send_downlink_bytes(
         self,
         data: bytes,
         on_uplink: Optional[Callable[[bytes], None]] = None,
     ) -> bool:
-        off = 0
-        total = len(data)
-        while off < total:
-            chunk = data[off : off + DL_TX_CHUNK_BYTES]
-            if not self.send_downlink_chunk(chunk, on_uplink=on_uplink):
-                return False
-            off += len(chunk)
-        return True
+        sent, _ = self.send_downlink_progress(data, on_uplink=on_uplink)
+        return sent == len(data)
 
 
 # ---------------------------------------------------------------------------
@@ -1085,6 +1255,8 @@ class ScoutSync2wBridge:
         self._stop_event = threading.Event()
         self._rx_queue = bytearray()
         self._rx_queue_cap = 65536
+        self._tx_pending = bytearray()
+        self._tx_pending_cap = 16384
         self.pty_rx_dropped: int = 0
 
     @property
@@ -1177,14 +1349,14 @@ class ScoutSync2wBridge:
             if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EIO):
                 raise
 
-    def _read_pty_tx(self) -> bytes:
-        if self._master_fd is None:
+    def _read_pty_tx(self, max_bytes: int = 256) -> bytes:
+        if self._master_fd is None or max_bytes <= 0:
             return b""
         try:
             rlist, _, _ = select.select([self._master_fd], [], [], 0.0)
             if not rlist:
                 return b""
-            return os.read(self._master_fd, 256)
+            return os.read(self._master_fd, max_bytes)
         except BlockingIOError:
             return b""
         except OSError as exc:
@@ -1197,21 +1369,47 @@ class ScoutSync2wBridge:
         active = False
         self._flush_pty_rx()
 
-        # Reconnect transparently if preemption forced an EXIT_TO_UART
+        # Reconnect transparently if remote C5 returned to UART1_QUIET_HIZ
         if not self.engine._connected:
             if not self.engine.handshake(reset_first=True):
                 self.engine.io.sleep_s(0.05)
                 return False
 
-        # 1. Host -> C5 downlink (client wrote to /run/ttySCOUT0)
-        tx_data = self._read_pty_tx()
-        if tx_data:
+        # 1. Host -> C5 downlink (consume confirmed chunks in-place so prefix is NEVER replayed)
+        tx_room = min(256, self._tx_pending_cap - len(self._tx_pending))
+        if tx_room > 0:
+            incoming = self._read_pty_tx(max_bytes=tx_room)
+            if incoming:
+                self._tx_pending.extend(incoming)
+
+        if self._tx_pending:
             active = True
-            ok = self.engine.send_downlink_bytes(tx_data, on_uplink=self._enqueue_pty_rx)
+            batch = bytes(self._tx_pending[:256])
+            sent, saw_peer = self.engine.send_downlink_progress(
+                batch, on_uplink=self._enqueue_pty_rx
+            )
+            if sent > 0:
+                del self._tx_pending[:sent]
             self._flush_pty_rx()
-            if not ok:
-                self.engine._connected = False
-                return False
+            if sent < len(batch):
+                if not saw_peer:
+                    # Zero valid SYNC-2W frames seen -> C5 genuinely fell back to UART1_QUIET_HIZ;
+                    # re-handshake and transmit ONLY the remaining unconfirmed suffix.
+                    self.engine._connected = False
+                    if not self.engine.handshake(reset_first=True):
+                        return False
+                    rem = bytes(self._tx_pending[:256])
+                    sent2, saw_peer2 = self.engine.send_downlink_progress(
+                        rem, on_uplink=self._enqueue_pty_rx
+                    )
+                    if sent2 > 0:
+                        del self._tx_pending[:sent2]
+                    self._flush_pty_rx()
+                    if sent2 < len(rem) and not saw_peer2:
+                        self.engine._connected = False
+                        return False
+                # If saw_peer is True, C5 is online (e.g. prolonged RX_FULL backpressure):
+                # keep session connected and drain uplink below before retrying suffix next turn.
 
         # 2. C5 -> Host uplink (burst-drain while FLAG_MORE_TX is set, capped per turn)
         for _ in range(32):
@@ -1269,7 +1467,7 @@ class ScoutSync2wBridge:
                         rate = (st.rx_bytes - last_rx_bytes) / dt
                         self.log.info(
                             "stats rx=%dB (%.1f B/s) tx=%dB frames=%d empty=%d "
-                            "crc_retry=%d dl_ok=%d dl_rst=%d preempt=%d",
+                            "crc_retry=%d dl_ok=%d dl_rst=%d preempt=%d handshakes=%d",
                             st.rx_bytes,
                             rate,
                             st.tx_bytes,
@@ -1279,9 +1477,27 @@ class ScoutSync2wBridge:
                             st.downlink_frames_ok,
                             st.downlink_restarts,
                             st.preempt_recoveries,
+                            st.handshakes,
                         )
                         last_rx_bytes = st.rx_bytes
                         last_stats_t = now
+            st = self.engine.stats
+            total_dt = max(0.001, time.monotonic() - last_stats_t)
+            final_rate = max(0.0, (st.rx_bytes - last_rx_bytes) / total_dt)
+            self.log.info(
+                "stats rx=%dB (%.1f B/s) tx=%dB frames=%d empty=%d "
+                "crc_retry=%d dl_ok=%d dl_rst=%d preempt=%d handshakes=%d",
+                st.rx_bytes,
+                final_rate,
+                st.tx_bytes,
+                st.uplink_data_frames,
+                st.uplink_empty_fast,
+                st.uplink_crc_retries,
+                st.downlink_frames_ok,
+                st.downlink_restarts,
+                st.preempt_recoveries,
+                st.handshakes,
+            )
             self.log.info("Stopping SYNC-2W bridge cleanly...")
             return 0
         finally:
@@ -1302,7 +1518,7 @@ def _find_c_binary() -> Optional[Path]:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="SYNC-2W v1 /run/ttySCOUT0 POSIX PTY bridge for Raspberry Pi / CardputerZero"
+        description="SYNC-2W v2 /run/ttySCOUT0 POSIX PTY bridge for Raspberry Pi / CardputerZero"
     )
     p.add_argument(
         "--backend",

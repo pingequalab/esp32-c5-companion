@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Host unit & interoperability tests for SYNC-2W v1 Python & C backends."""
+"""Host unit & interoperability tests for SYNC-2W v2 Python & C backends."""
 
 from __future__ import annotations
 
@@ -28,18 +28,19 @@ import scout_sync2w as s2w  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
-# Virtual ESP32-C5 SYNC-2W v1 slave + simulated GPIO transport
+# Virtual ESP32-C5 SYNC-2W v2 slave + simulated GPIO transport
 # ---------------------------------------------------------------------------
 class VirtualEsp32C5Transport(s2w.GpioTransport):
-    """Deterministic virtual wire + ESP32-C5 Sync2WireCodec + GPSPI2 simulator.
+    """Deterministic virtual wire + ESP32-C5 Sync2WireCodec v2 + GPSPI2 simulator.
 
     Models:
       - Cold-boot UART1 115200 8N1 RX decoder (requires exact #SYNC2W,1*7F\\n)
-      - Full Sync2WireCodec uplink/downlink state machine (64B W0..W15, CRC16,
-        fast empty 0x00, FLAG_MORE_TX/RX_FULL/DL_ERR/DL_DUP, RESTART_DOWNLINK,
-        EXIT_TO_UART)
+      - Full Sync2WireCodec v2 uplink/downlink state machine (ver=2, ISR-only FIFO
+        reloading, 64B W0..W15, CRC16, fast empty 0x00, dual-pulse ACK_DATA with
+        15..250 us LOW gap, 3-pulse EXIT_TO_UART with 40..2000 us LOW gaps, single
+        >=3000 us lossless RESYNC, relaxed 2..22 / 26..115 us PWM downlink windows)
       - Injectable bit-flip chaos, downlink pulse distortion, RX_FULL backpressure,
-        and OS preemption spikes.
+        OS preemption spikes, and remote watchdog/power reset fallback.
     """
 
     def __init__(self, seed: int = 20261221) -> None:
@@ -51,6 +52,8 @@ class VirtualEsp32C5Transport(s2w.GpioTransport):
         # Line state
         self.clk_high: bool = True
         self.rise_ns: int = 0
+        self.last_fall_ns: Optional[int] = None
+        self.cur_low_gap_us: Optional[int] = None
         self.in_high: bool = False
 
         # C5 mode: "UART1_QUIET_HIZ" | "UPLINK_SPI" | "DOWNLINK_PWM"
@@ -58,14 +61,17 @@ class VirtualEsp32C5Transport(s2w.GpioTransport):
         self.uart_rx_buf = bytearray()
         self.uart_transitions: List[Tuple[int, bool]] = []
 
-        # C5 SYNC-2W codec state
+        # C5 SYNC-2W v2 codec state
         self.tx_ring = bytearray()
         self.rx_ring = bytearray()
         self.rx_ring_cap: int = 512
         self.active_frame = bytearray(s2w.SYNC2W_FRAME_BYTES)
         self.active_has_data: bool = False
+        self.active_is_ack_only: bool = False
         self.active_is_empty: bool = True
         self.active_clocked: bool = False
+        self.data_ack_armed: bool = False
+        self.exit_pulse_streak: int = 0
         self.bit_idx: int = 0
         self.tx_seq: int = 0
         self.rx_ack_seq: int = 0xFF
@@ -78,16 +84,17 @@ class VirtualEsp32C5Transport(s2w.GpioTransport):
         self.dl_bits: List[int] = []
         self.dl_malformed: bool = False
         self.dl_restarts: int = 0
+        self.resync_count: int = 0
         self.exit_count: int = 0
 
-        # Fault injection knobs (per-frame probabilities, matching QM-04A chaos model)
+        # Fault injection knobs
         self.uplink_frame_flip_prob: float = 0.0
         self.dl_frame_distort_prob: float = 0.0
         self._cur_uplink_flip_byte: int = -1
         self._cur_dl_distort_bit: int = -1
         self._cur_dl_bit_counter: int = 0
         self.force_rx_full_once: bool = False
-        self.inject_preempt_exit_once: bool = False
+        self.inject_preempt_resync_once: bool = False
         self.inject_clk_preempt_once: bool = False
         self.drop_ack_once: bool = False
         self.real_yield_on_sleep: bool = False
@@ -96,9 +103,17 @@ class VirtualEsp32C5Transport(s2w.GpioTransport):
         self.on_rx_committed = None
 
     def enqueue_c5_tx(self, data: bytes) -> None:
+        # SYNC-2W v2 single-source synchronous FIFO loading: main loop NEVER mutates
+        # active_frame asynchronously; next control pulse falling edge loads it.
         self.tx_ring.extend(data)
-        if self.mode == "UPLINK_SPI" and self.active_is_empty and not self.in_high:
-            self._prepare_next_tx_frame()
+
+    def force_remote_uart_reset(self) -> None:
+        """Simulate remote C5 power reset / 30s watchdog returning to UART1_QUIET_HIZ."""
+        self.mode = "UART1_QUIET_HIZ"
+        self.uart_rx_buf.clear()
+        self.in_high = False
+        self.data_ack_armed = False
+        self.exit_pulse_streak = 0
 
     def setup_pins(self) -> None:
         self.pins_setup = True
@@ -135,6 +150,10 @@ class VirtualEsp32C5Transport(s2w.GpioTransport):
         self.dl_err = False
         self.dl_dup = False
         self.in_high = False
+        self.last_fall_ns = None
+        self.cur_low_gap_us = None
+        self.data_ack_armed = False
+        self.exit_pulse_streak = 0
         self.dl_bits.clear()
         self.dl_malformed = False
         self._load_empty_frame()
@@ -161,6 +180,7 @@ class VirtualEsp32C5Transport(s2w.GpioTransport):
     def _load_empty_frame(self) -> None:
         self.active_frame[:] = b"\x00" * s2w.SYNC2W_FRAME_BYTES
         self.active_has_data = False
+        self.active_is_ack_only = False
         self.active_is_empty = True
         self.active_clocked = False
         self.bit_idx = 0
@@ -179,6 +199,7 @@ class VirtualEsp32C5Transport(s2w.GpioTransport):
             self.active_frame[1] = self._build_ver_flags()
             self._write_crc()
             self.active_has_data = True
+            self.active_is_ack_only = False
             self.active_is_empty = False
             self.active_clocked = False
             self.bit_idx = 0
@@ -192,6 +213,7 @@ class VirtualEsp32C5Transport(s2w.GpioTransport):
             self.active_frame[4] = 0
             self._write_crc()
             self.active_has_data = False
+            self.active_is_ack_only = True
             self.active_is_empty = False
             self.active_clocked = False
             self.bit_idx = 0
@@ -238,7 +260,8 @@ class VirtualEsp32C5Transport(s2w.GpioTransport):
             self.dl_dup = True
             self.ack_dirty = True
             return
-        if self.force_rx_full_once:
+        # Atomic RX ring backpressure check matching firmware Sync2WireCodec::commitDownlinkIsr
+        if self.force_rx_full_once or len(raw) - 5 > (self.rx_ring_cap - len(self.rx_ring)):
             self.force_rx_full_once = False
             self.dl_err = False
             self.dl_dup = False
@@ -319,21 +342,53 @@ class VirtualEsp32C5Transport(s2w.GpioTransport):
             return
         self.clk_high = high
         if high:
+            if self.last_fall_ns is not None and self.sim_ns >= self.last_fall_ns:
+                self.cur_low_gap_us = (self.sim_ns - self.last_fall_ns) // 1000
+            else:
+                self.cur_low_gap_us = None
             self.in_high = True
             self.rise_ns = self.sim_ns
             return
 
-        # Falling edge in SYNC-2W mode
+        # Falling edge in SYNC-2W v2 mode
         if not self.in_high:
+            self.data_ack_armed = False
+            self.exit_pulse_streak = 0
+            self.last_fall_ns = self.sim_ns
             return
         pulse_us = (self.sim_ns - self.rise_ns) // 1000
+        low_gap_us = self.cur_low_gap_us
         self.in_high = False
+        self.cur_low_gap_us = None
+        self.last_fall_ns = self.sim_ns
 
+        prev_ack_armed = self.data_ack_armed
+        self.data_ack_armed = False
+
+        # SYNC-2W v2: 3 consecutive >=3000 us pulses (40..2000 us LOW gaps) -> EXIT_TO_UART;
+        # single (or <3) >=3000 us preemption stretch -> lossless RESYNC back to UplinkSpi bit 0.
         if pulse_us >= 3000:
-            self.exit_count += 1
-            self.mode = "UART1_QUIET_HIZ"
-            self.uart_rx_buf.clear()
+            if (
+                self.exit_pulse_streak > 0
+                and low_gap_us is not None
+                and 40 <= low_gap_us <= 2000
+            ):
+                self.exit_pulse_streak += 1
+            else:
+                self.exit_pulse_streak = 1
+            if self.exit_pulse_streak >= 3:
+                self.exit_count += 1
+                self.mode = "UART1_QUIET_HIZ"
+                self.uart_rx_buf.clear()
+                return
+            self.resync_count += 1
+            self.dl_bits.clear()
+            self.dl_malformed = False
+            self.mode = "UPLINK_SPI"
+            self._refresh_header()
             return
+
+        self.exit_pulse_streak = 0
 
         if self.mode == "UPLINK_SPI":
             if pulse_us < 110:
@@ -341,18 +396,34 @@ class VirtualEsp32C5Transport(s2w.GpioTransport):
                 # SPI Mode 0: falling edge shifts next bit onto MISO
                 self.bit_idx += 1
             elif 160 <= pulse_us <= 340:
-                # ACK_NEXT
-                if self.drop_ack_once:
-                    self.drop_ack_once = False
-                    # Simulate host-side missed advance by resetting bit_idx without advancing seq
-                    self.bit_idx = 0
-                    return
-                if not self.active_is_empty and not self.active_clocked:
-                    self.bit_idx = 0
-                    return
                 if self.active_has_data:
-                    self.tx_seq = (self.tx_seq + 1) & 0xFF
+                    ack_gap_ok = (
+                        prev_ack_armed
+                        and low_gap_us is not None
+                        and 15 <= low_gap_us <= 250
+                    )
+                    if ack_gap_ok:
+                        if self.drop_ack_once:
+                            self.drop_ack_once = False
+                            self._refresh_header()
+                            return
+                        self.tx_seq = (self.tx_seq + 1) & 0xFF
+                        self.ack_dirty = False
+                        self.dl_err = False
+                        self.dl_dup = False
+                        self._prepare_next_tx_frame()
+                        return
+                    if self.active_clocked:
+                        self.data_ack_armed = True
+                    # Reload original data frame at bit 0 immediately on first pulse
+                    self._refresh_header()
+                    return
+
+                # Empty (0x00) and ACK-only (0xA5, len=0) frames stay single-pulse ACK
                 if not self.active_is_empty:
+                    if not self.active_clocked:
+                        self._refresh_header()
+                        return
                     self.ack_dirty = False
                     self.dl_err = False
                     self.dl_dup = False
@@ -368,15 +439,12 @@ class VirtualEsp32C5Transport(s2w.GpioTransport):
                     self._cur_dl_distort_bit = -1
             elif 900 <= pulse_us <= 1600:
                 # NAK_RETRY
-                if self.active_is_empty:
-                    self._prepare_next_tx_frame()
-                else:
-                    self._refresh_header()
+                self._refresh_header()
         elif self.mode == "DOWNLINK_PWM":
-            if 3 <= pulse_us <= 18:
+            if 2 <= pulse_us <= 22:
                 if not self.dl_malformed:
                     self.dl_bits.append(0)
-            elif 26 <= pulse_us <= 65:
+            elif 26 <= pulse_us <= 115:
                 if not self.dl_malformed:
                     self.dl_bits.append(1)
             elif 160 <= pulse_us <= 340:
@@ -416,14 +484,14 @@ class VirtualEsp32C5Transport(s2w.GpioTransport):
             and high_us in (s2w.DL_BIT0_TARGET_US, s2w.DL_BIT1_TARGET_US)
         ):
             if self._cur_dl_distort_bit >= 0 and self._cur_dl_bit_counter == self._cur_dl_distort_bit:
-                eff_us = 95  # Distorted pulse inside dead band -> host must trigger RESTART_DOWNLINK
+                eff_us = 135  # Distorted pulse inside 116..159 us v2 dead band -> RESTART_DOWNLINK
                 self._cur_dl_distort_bit = -1
             self._cur_dl_bit_counter += 1
         return super().emit_pulse_us(eff_us, low_gap_us=low_gap_us)
 
     def clock_read_byte(self) -> Tuple[int, int]:
-        if self.inject_preempt_exit_once and self.mode == "UPLINK_SPI":
-            self.inject_preempt_exit_once = False
+        if self.inject_preempt_resync_once and self.mode == "UPLINK_SPI":
+            self.inject_preempt_resync_once = False
             self.set_clk(True)
             self.sim_ns += 3_500_000
             self.set_clk(False)
@@ -485,7 +553,7 @@ class TestSync2wCodec(unittest.TestCase):
 
         raw = bytearray(64)
         raw[0] = 0xA5
-        raw[1] = (1 << 4) | s2w.FLAG_MORE_TX | s2w.FLAG_DL_DUP
+        raw[1] = (s2w.SYNC2W_PROTO_VER << 4) | s2w.FLAG_MORE_TX | s2w.FLAG_DL_DUP
         raw[2] = 0x33
         raw[3] = 0xAB
         raw[4] = 4
@@ -496,11 +564,23 @@ class TestSync2wCodec(unittest.TestCase):
 
         up = s2w.decode_uplink_frame(raw)
         self.assertTrue(up.crc_ok)
+        self.assertEqual(up.version, 2)
         self.assertFalse(up.is_empty_fast)
         self.assertEqual(up.tx_seq, 0x33)
         self.assertEqual(up.rx_ack_seq, 0xAB)
         self.assertEqual(up.payload, b"PING")
         self.assertEqual(up.flags, s2w.FLAG_MORE_TX | s2w.FLAG_DL_DUP)
+
+        # Mismatched protocol versions (legacy v1=1, v0=0, future v3=3) MUST fail even with valid CRC
+        for bad_ver in (0, 1, 3, 15):
+            bad_v = bytearray(raw)
+            bad_v[1] = (bad_ver << 4) | s2w.FLAG_MORE_TX
+            vcrc = s2w.crc16_ccitt(memoryview(bad_v)[:62])
+            bad_v[62] = (vcrc >> 8) & 0xFF
+            bad_v[63] = vcrc & 0xFF
+            dec_bad = s2w.decode_uplink_frame(bad_v)
+            self.assertFalse(dec_bad.crc_ok, f"version={bad_ver} was not rejected")
+            self.assertEqual(dec_bad.version, bad_ver)
 
         raw[7] ^= 0x80
         self.assertFalse(s2w.decode_uplink_frame(raw).crc_ok)
@@ -697,7 +777,68 @@ class TestSync2wHostInterop(unittest.TestCase):
         self.assertEqual(sim.mode, "UART1_QUIET_HIZ")
         self.assertEqual(sim.exit_count, 1)
 
-    def test_preemption_exit_auto_reconnect_and_pty_bridge_e2e(self) -> None:
+    def test_v2_dual_pulse_ack_triple_exit_and_relaxed_dl_windows(self) -> None:
+        sim = VirtualEsp32C5Transport(seed=2026)
+        eng = s2w.Sync2wHostEngine(sim, handshake_settle_s=0.001)
+        sim.setup_pins()
+        self.assertTrue(eng.handshake(reset_first=True))
+        self.assertEqual(sim.mode, "UPLINK_SPI")
+
+        # 1. Queue one data frame; first poll shifts out 0x00 empty fast and single-pulse ACK primes data
+        sim.enqueue_c5_tx(b"@OK\tV2\n")
+        c0, _, f0 = eng.poll_uplink()
+        self.assertEqual(c0, b"")
+        self.assertTrue(f0 is not None and f0.is_empty_fast)
+        self.assertTrue(sim.active_has_data)
+        self.assertEqual(sim.tx_seq, 0)
+
+        # 2. Manually clock all 64 bytes and send ONLY ONE 210 us pulse followed by >250 us LOW gap:
+        #    tx_seq MUST NOT advance, and active_frame MUST reload at bit 0 (no 0x00 false-empty!)
+        raw64 = bytearray(sim.clock_read_byte()[0] for _ in range(s2w.SYNC2W_FRAME_BYTES))
+        self.assertEqual(s2w.decode_uplink_frame(raw64).payload, b"@OK\tV2\n")
+        sim.emit_pulse_us(s2w.ACK_TARGET_US, low_gap_us=350)
+        self.assertEqual(sim.tx_seq, 0)
+        self.assertEqual(sim.bit_idx, 0)
+        self.assertEqual(sim.active_frame[0], s2w.SYNC2W_UPLINK_MAGIC)
+
+        # Host poll_uplink now reads the intact frame and dual-pulse ACK_DATA advances tx_seq -> 1
+        c1, _, f1 = eng.poll_uplink()
+        self.assertEqual(c1, b"@OK\tV2\n")
+        self.assertTrue(f1 is not None and f1.crc_ok)
+        self.assertEqual(sim.tx_seq, 1)
+
+        # 3. Single or double >=3000 us stretches ONLY trigger lossless RESYNC (never exit UART);
+        #    5 pulses separated by >2000 us LOW gaps ALSO never exit UART!
+        for _ in range(5):
+            sim.emit_pulse_us(4500, low_gap_us=2500)
+        self.assertEqual(sim.mode, "UPLINK_SPI")
+        self.assertEqual(sim.exit_count, 0)
+        self.assertEqual(sim.resync_count, 5)
+
+        # 4. Relaxed downlink PWM windows (bit 0 = 19 us, bit 1 = 95 us) succeed with 0 restarts
+        class _StretchedDlTransport(VirtualEsp32C5Transport):
+            def emit_pulse_us(self, high_us: int, low_gap_us: int = 15) -> int:
+                if self.mode == "DOWNLINK_PWM":
+                    if high_us == s2w.DL_BIT0_TARGET_US:
+                        return super().emit_pulse_us(19, low_gap_us=low_gap_us)
+                    if high_us == s2w.DL_BIT1_TARGET_US:
+                        return super().emit_pulse_us(95, low_gap_us=low_gap_us)
+                return super().emit_pulse_us(high_us, low_gap_us=low_gap_us)
+
+        sim_dl = _StretchedDlTransport(seed=88)
+        eng_dl = s2w.Sync2wHostEngine(sim_dl, handshake_settle_s=0.001)
+        sim_dl.setup_pins()
+        self.assertTrue(eng_dl.handshake(reset_first=True))
+        self.assertTrue(eng_dl.send_downlink_chunk(b"#HELLO\n"))
+        self.assertEqual(eng_dl.stats.downlink_restarts, 0)
+        self.assertEqual(bytes(sim_dl.rx_ring), b"#HELLO\n")
+
+        # 5. Exact 3-pulse EXIT_TO_UART returns C5 to UART1_QUIET_HIZ
+        eng.send_exit_to_uart()
+        self.assertEqual(sim.mode, "UART1_QUIET_HIZ")
+        self.assertEqual(sim.exit_count, 1)
+
+    def test_preemption_resync_zero_disconnect_and_remote_reset_reconnect_e2e(self) -> None:
         sim = VirtualEsp32C5Transport(seed=99)
         sim.real_yield_on_sleep = True
         rx_acc = bytearray()
@@ -741,6 +882,7 @@ class TestSync2wHostInterop(unittest.TestCase):
             if err_holder:
                 raise err_holder[0]
             self.assertTrue(pty_link.is_symlink())
+            self.assertEqual(eng.stats.handshakes, 1)
 
             def exchange(cmd: bytes, expect_prefix: bytes) -> bytes:
                 fd = os.open(str(pty_link), os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
@@ -765,14 +907,16 @@ class TestSync2wHostInterop(unittest.TestCase):
             r1 = exchange(b"#HELLO\n", b"@H,1,AABBCCDDEEFF")
             self.assertIn(b"board=scout-c5" if b"board=" in r1 else b"scout-c5", r1)
 
-            # Force severe >=2800us preemption spike -> bridge must auto-reconnect transparently
-            sim.inject_preempt_exit_once = True
-            time.sleep(0.05)
-
-            # Second client session after client close + reconnect (C5+ & Evil)
+            # Inject >=3500us OS preemption spike -> SYNC-2W v2 MUST recover via lossless RESYNC
+            # with ZERO disconnect and ZERO re-handshake (handshakes stays == 1)!
+            sim.inject_preempt_resync_once = True
             r2 = exchange(b"C5+HELLO\n", b"@OK\tC5P\t1.0")
             self.assertIn(b"@OK\tC5P\t1.0\tESP32-C5\t2G,5G", r2)
+            self.assertEqual(eng.stats.handshakes, 1)
+            self.assertGreaterEqual(sim.resync_count, 1)
 
+            # Simulate genuine remote C5 reset back to UART1_QUIET_HIZ -> bridge auto-reconnects
+            sim.force_remote_uart_reset()
             r3 = exchange(b"PING\n", b"PONG scoutCapFw=0.4.0")
             self.assertIn(b"PONG scoutCapFw=0.4.0", r3)
             self.assertGreaterEqual(eng.stats.handshakes, 2)
@@ -786,37 +930,47 @@ class TestSync2wHostInterop(unittest.TestCase):
         self.assertEqual(sim.mode, "UART1_QUIET_HIZ")
         self.assertTrue(sim.pins_released)
 
-    def test_downlink_exit_preemption_aborts_immediately_and_open_pty_no_fd_leak(self) -> None:
-        class _PreemptDownlinkTransport(VirtualEsp32C5Transport):
+    def test_downlink_long_preemption_recovers_in_session_and_open_pty_no_fd_leak(self) -> None:
+        class _PreemptDownlinkOnceTransport(VirtualEsp32C5Transport):
             def __init__(self) -> None:
                 super().__init__(seed=7)
-                self.pulses_after_exit: int = 0
-                self.triggered: bool = False
+                self.inject_once: bool = True
+                self.dl_bits_after_preempt_in_same_burst: int = 0
+                self.just_preempted: bool = False
 
             def emit_pulse_us(self, high_us: int, low_gap_us: int = 15) -> int:
-                if self.triggered:
-                    self.pulses_after_exit += 1
-                if self.mode == "DOWNLINK_PWM" and high_us in (
+                if self.just_preempted and high_us in (
                     s2w.DL_BIT0_TARGET_US,
                     s2w.DL_BIT1_TARGET_US,
                 ):
-                    self.triggered = True
+                    self.dl_bits_after_preempt_in_same_burst += 1
+                if (
+                    self.inject_once
+                    and self.mode == "DOWNLINK_PWM"
+                    and high_us in (s2w.DL_BIT0_TARGET_US, s2w.DL_BIT1_TARGET_US)
+                ):
+                    self.inject_once = False
+                    self.just_preempted = True
                     return super().emit_pulse_us(3500, low_gap_us=low_gap_us)
+                if high_us == s2w.ENTER_DL_TARGET_US:
+                    self.just_preempted = False
                 return super().emit_pulse_us(high_us, low_gap_us=low_gap_us)
 
-        sim = _PreemptDownlinkTransport()
+        sim = _PreemptDownlinkOnceTransport()
         eng = s2w.Sync2wHostEngine(sim, handshake_settle_s=0.001)
         sim.setup_pins()
-        # Establish session without triggering preemption (handshake uses 0-byte probe,
-        # so arm trigger only after handshake)
-        sim.triggered = False
         eng._connected = True
         sim._reset_sync2w()
 
+        # Single >=3500us preemption mid-downlink aborts remaining bits immediately, executes
+        # >2000us low-gap guard + NAK resync, retries same dl_seq, and SUCCEEDS without disconnecting!
         ok = eng.send_downlink_chunk(b"#HELLO\n", max_retries=4)
-        self.assertFalse(ok)
-        self.assertFalse(eng._connected)
-        self.assertEqual(sim.pulses_after_exit, 0)
+        self.assertTrue(ok)
+        self.assertTrue(eng._connected)
+        self.assertEqual(sim.exit_count, 0)
+        self.assertEqual(sim.resync_count, 1)
+        self.assertEqual(sim.dl_bits_after_preempt_in_same_burst, 0)
+        self.assertEqual(bytes(sim.rx_ring), b"#HELLO\n")
 
         # Verify open_pty closes allocated fds when symlink creation fails (check actual open fds)
         fd_dir = Path("/dev/fd") if Path("/dev/fd").is_dir() else Path("/proc/self/fd")
@@ -855,6 +1009,82 @@ class TestSync2wHostInterop(unittest.TestCase):
         self.assertGreaterEqual(sim2.nak_count, 1)
         self.assertGreaterEqual(eng2.stats.preempt_recoveries, 1)
         self.assertEqual(bytes(sim2.rx_ring), b"PING\n")
+
+    def test_online_rx_full_backpressure_and_partial_chunk_progress_never_replays_prefix(self) -> None:
+        # 1. >512B burst hitting genuine 512B RX_FULL backpressure for >12 polls MUST NOT disconnect
+        sim = VirtualEsp32C5Transport(seed=303)
+        eng = s2w.Sync2wHostEngine(sim, handshake_settle_s=0.001)
+        sim.setup_pins()
+        self.assertTrue(eng.handshake(reset_first=True))
+        self.assertEqual(eng.stats.handshakes, 1)
+
+        delivered = bytearray()
+        stall_polls_left = [16]  # exceed max_retries=8 while online in RX_FULL
+        orig_poll = eng.poll_uplink
+
+        def draining_poll():
+            res = orig_poll()
+            if len(sim.rx_ring) >= 480:
+                if stall_polls_left[0] > 0:
+                    stall_polls_left[0] -= 1
+                else:
+                    delivered.extend(sim.rx_ring)
+                    sim.rx_ring.clear()
+            return res
+
+        eng.poll_uplink = draining_poll  # type: ignore[method-assign]
+        big_payload = b"".join(f"#ADMIT,{i:04d},AABBCCDDEEFF\n".encode("ascii") for i in range(28))
+        self.assertGreater(len(big_payload), 650)
+        self.assertTrue(eng.send_downlink_bytes(big_payload))
+        delivered.extend(sim.rx_ring)
+        sim.rx_ring.clear()
+        self.assertEqual(bytes(delivered), big_payload)
+        self.assertEqual(eng.stats.handshakes, 1)
+        self.assertEqual(sim.exit_count, 0)  # zero exit pulses during online RX_FULL backpressure
+
+        # 2. Mid-batch remote reset after chunk 1 confirms: bridge MUST NOT replay confirmed prefix!
+        sim_rst = VirtualEsp32C5Transport(seed=404)
+        committed_chunks: List[bytes] = []
+        reset_after_next_ack = [False]
+
+        def on_commit(chunk: bytes) -> None:
+            committed_chunks.append(chunk)
+            if len(committed_chunks) == 2:
+                reset_after_next_ack[0] = True
+
+        sim_rst.on_rx_committed = on_commit
+        eng_rst = s2w.Sync2wHostEngine(sim_rst, handshake_settle_s=0.001)
+        orig_rst_poll = eng_rst.poll_uplink
+
+        def poll_with_post_ack_reset():
+            res = orig_rst_poll()
+            if reset_after_next_ack[0] and res[2] is not None and res[2].crc_ok and not res[2].is_empty_fast:
+                reset_after_next_ack[0] = False
+                # Remote C5 resets right after host confirms the first 24 bytes of a 48-byte write
+                sim_rst.force_remote_uart_reset()
+            return res
+
+        eng_rst.poll_uplink = poll_with_post_ack_reset  # type: ignore[method-assign]
+        tmp_dir = Path(tempfile.mkdtemp(prefix="sync2w_prefix_test_"))
+        pty_link = tmp_dir / "ttySCOUT0"
+        bridge = s2w.ScoutSync2wBridge(eng_rst, pty_symlink=pty_link, idle_sleep_s=0.001)
+        sim_rst.setup_pins()
+        try:
+            self.assertTrue(eng_rst.handshake(reset_first=True))
+            bridge.open_pty()
+            msg48 = b"CHUNK0_12BYT" + b"CHUNK1_12BYT" + b"CHUNK2_12BYT" + b"CHUNK3_12BYT"
+            fd = os.open(str(pty_link), os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+            try:
+                os.write(fd, msg48)
+            finally:
+                os.close(fd)
+            bridge.step_once()
+            self.assertEqual(b"".join(committed_chunks), msg48)
+            self.assertEqual(eng_rst.stats.handshakes, 2)
+        finally:
+            bridge.close_pty()
+            sim_rst.release_pins()
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 class _UplinkMetaCStruct(ctypes.Structure):
@@ -1018,11 +1248,11 @@ class TestCAcceleratorParity(unittest.TestCase):
             self.assertEqual(c_len, len(py_dl))
             self.assertEqual(out_buf.raw[:c_len], py_dl)
 
-            # Uplink decode parity (valid + bit-flipped)
+            # Uplink decode parity (valid v2 + legacy v1 rejection + bit-flipped)
             up_len = min(plen, s2w.SYNC2W_MAX_TX_PAYLOAD)
             up = bytearray(64)
             up[0] = 0xA5
-            up[1] = (1 << 4) | (rng.randrange(16))
+            up[1] = (s2w.SYNC2W_PROTO_VER << 4) | (rng.randrange(16))
             up[2] = seq
             up[3] = (seq ^ 0x5A) & 0xFF
             up[4] = up_len
@@ -1034,11 +1264,22 @@ class TestCAcceleratorParity(unittest.TestCase):
             py_meta = s2w.decode_uplink_frame(up)
             c_meta = _UplinkMetaCStruct()
             c_ok = self.lib.sync2w_decode_uplink(bytes(up), ctypes.byref(c_meta))
+            self.assertTrue(py_meta.crc_ok)
             self.assertEqual(bool(c_ok), py_meta.crc_ok)
+            self.assertEqual(c_meta.version, 2)
             self.assertEqual(c_meta.tx_seq, py_meta.tx_seq)
             self.assertEqual(c_meta.rx_ack_seq, py_meta.rx_ack_seq)
             self.assertEqual(c_meta.payload_len, len(py_meta.payload))
             self.assertEqual(c_meta.flags, py_meta.flags)
+
+            # Version mismatch parity (ver=1 must fail in both Python and C)
+            up_v1 = bytearray(up)
+            up_v1[1] = (1 << 4) | (up[1] & 0x0F)
+            v1_crc = s2w.crc16_ccitt(memoryview(up_v1)[:62])
+            up_v1[62] = (v1_crc >> 8) & 0xFF
+            up_v1[63] = v1_crc & 0xFF
+            self.assertFalse(s2w.decode_uplink_frame(up_v1).crc_ok)
+            self.assertEqual(self.lib.sync2w_decode_uplink(bytes(up_v1), ctypes.byref(c_meta)), 0)
 
             up[rng.randrange(64)] ^= 0x01
             c_bad = self.lib.sync2w_decode_uplink(bytes(up), ctypes.byref(c_meta))

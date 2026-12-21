@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: MIT
 /*
- * sync2w_fast.c — Single-file zero-dependency C accelerator backend for SYNC-2W v1.
+ * sync2w_fast.c — Single-file zero-dependency C accelerator backend for SYNC-2W v2.
  *
  * Bridges ESP32-C5 Companion over Raspberry Pi / CardputerZero top-header GPIO
  * (/dev/gpiomem: BCM7 -> C5 GPIO6 CLK/PWM, BCM22 <- C5 GPIO7 FSPIQ MISO) to a
  * POSIX PTY symlink (default: /run/ttySCOUT0), targeting 20-30 KB/s at <3% CPU.
+ *
+ * SYNC-2W v2 preemption immunity:
+ *   - Protocol version 2 header guard (rejects mismatched firmware/bridge versions)
+ *   - Dual-pulse ACK_DATA (2x 160..340 us, 15..250 us LOW gap) for data frames
+ *   - 3-pulse EXIT_TO_UART (3x >=3000 us, 40..2000 us LOW gaps)
+ *   - Lossless in-session RESYNC on single >=3000 us Linux scheduling preemptions
+ *   - Relaxed downlink PWM windows (bit 0: 2..22 us, bit 1: 26..115 us)
  *
  * Build standalone binary (Linux & macOS, pure POSIX libc, no external libs):
  *   cc -O2 -Wall -Wextra -Werror sync2w_fast.c -o sync2w_fast
@@ -40,37 +47,49 @@
 #include <unistd.h>
 
 /* -------------------------------------------------------------------------
- * SYNC-2W v1 wire constants (exact match with src/core/c5c_board_config.h)
+ * SYNC-2W v2 wire constants (exact match with src/core/c5c_board_config.h)
  * ------------------------------------------------------------------------- */
-#define SYNC2W_PROTO_VER           1u
-#define SYNC2W_UPLINK_MAGIC        0xA5u
-#define SYNC2W_EMPTY_MAGIC         0x00u
-#define SYNC2W_DOWNLINK_MAGIC      0x5Au
-#define SYNC2W_FRAME_BYTES         64u
-#define SYNC2W_MAX_TX_PAYLOAD      57u
-#define SYNC2W_MAX_DL_PAYLOAD      64u
-#define SYNC2W_MAX_DL_FRAME_BYTES  69u
+#define SYNC2W_PROTO_VER             2u
+#define SYNC2W_UPLINK_MAGIC          0xA5u
+#define SYNC2W_EMPTY_MAGIC           0x00u
+#define SYNC2W_DOWNLINK_MAGIC        0x5Au
+#define SYNC2W_FRAME_BYTES           64u
+#define SYNC2W_MAX_TX_PAYLOAD        57u
+#define SYNC2W_MAX_DL_PAYLOAD        64u
+#define SYNC2W_MAX_DL_FRAME_BYTES    69u
 
-#define SYNC2W_FLAG_MORE_TX        0x01u
-#define SYNC2W_FLAG_RX_FULL        0x02u
-#define SYNC2W_FLAG_DL_ERR         0x04u
-#define SYNC2W_FLAG_DL_DUP         0x08u
+#define SYNC2W_FLAG_MORE_TX          0x01u
+#define SYNC2W_FLAG_RX_FULL          0x02u
+#define SYNC2W_FLAG_DL_ERR           0x04u
+#define SYNC2W_FLAG_DL_DUP           0x08u
 
-#define SYNC2W_ACK_TARGET_US       210u
-#define SYNC2W_ENTER_DL_TARGET_US  550u
-#define SYNC2W_NAK_TARGET_US       1150u
-#define SYNC2W_EXIT_TARGET_US      4500u
-#define SYNC2W_DL_BIT0_TARGET_US   6u
-#define SYNC2W_DL_BIT1_TARGET_US   34u
-#define SYNC2W_COMMIT_TARGET_US    210u
+#define SYNC2W_ACK_TARGET_US         210u
+#define SYNC2W_ACK_SAFE_MIN          165u
+#define SYNC2W_ACK_SAFE_MAX          330u
+#define SYNC2W_ACK_DATA_GAP_US       60u
+#define SYNC2W_ACK_GAP_SAFE_MIN      20u
+#define SYNC2W_ACK_GAP_SAFE_MAX      235u
+#define SYNC2W_ENTER_DL_TARGET_US    550u
+#define SYNC2W_NAK_TARGET_US         1150u
+#define SYNC2W_EXIT_PULSE_COUNT      3u
+#define SYNC2W_EXIT_TARGET_US        4500u
+#define SYNC2W_EXIT_GAP_US           200u
+#define SYNC2W_DL_BIT0_TARGET_US     7u
+#define SYNC2W_DL_BIT1_TARGET_US     38u
+#define SYNC2W_COMMIT_TARGET_US      210u
 
-#define SYNC2W_DL_BIT0_SAFE_MIN    3u
-#define SYNC2W_DL_BIT0_SAFE_MAX    17u
-#define SYNC2W_DL_BIT1_SAFE_MIN    27u
-#define SYNC2W_DL_BIT1_SAFE_MAX    63u
-#define SYNC2W_DL_TX_CHUNK         12u
-#define SYNC2W_PREEMPT_CLK_WARN    95u
-#define SYNC2W_PREEMPT_EXIT_SUSP   2800u
+#define SYNC2W_DL_BIT0_SAFE_MIN      3u
+#define SYNC2W_DL_BIT0_SAFE_MAX      20u
+#define SYNC2W_DL_BIT1_SAFE_MIN      28u
+#define SYNC2W_DL_BIT1_SAFE_MAX      110u
+#define SYNC2W_DL_EXITED_SUSPECT_US  145u
+#define SYNC2W_DL_TX_CHUNK           12u
+#define SYNC2W_PREEMPT_CLK_WARN      95u
+#define SYNC2W_PREEMPT_RESYNC_US     2800u
+#define SYNC2W_RESYNC_GUARD_LOW_US   2500u
+#define SYNC2W_MAX_BAD_FRAMES        24u
+#define SYNC2W_MAX_RX_FULL_WAITS     250u
+#define TX_PENDING_CAP               16384u
 
 /* BCM2835 / BCM2837 / BCM2710 / BCM2711 /dev/gpiomem word offsets */
 #define GPIOMEM_MAP_BYTES          4096u
@@ -701,6 +720,11 @@ typedef struct {
   uint32_t miso_mask;
   uint32_t half_period_ns;
   int bcm23_corrected;
+  /* Optional deterministic virtual-clock hooks (NULL in production) */
+  uint64_t (*now_hook_ns)(void* ctx);
+  void (*wait_hook_ns)(void* ctx, uint64_t target_ns);
+  void (*edge_hook)(void* ctx, bool high, uint64_t ts_ns);
+  void* hook_ctx;
 } GpioMemCtx;
 
 static int gpiomem_open(GpioMemCtx* g,
@@ -766,18 +790,34 @@ static void gpiomem_close(GpioMemCtx* g) {
   }
 }
 
+static inline uint64_t gpio_now_ns(const GpioMemCtx* g) {
+  return g->now_hook_ns ? g->now_hook_ns(g->hook_ctx) : now_ns();
+}
+
+static inline uint64_t gpio_wait_until_ns(GpioMemCtx* g, uint64_t target_ns) {
+  if (g->wait_hook_ns) {
+    g->wait_hook_ns(g->hook_ctx, target_ns);
+    return gpio_now_ns(g);
+  }
+  return busy_wait_until_ns(target_ns);
+}
+
 static inline void gpio_set_clk(GpioMemCtx* g, bool high) {
   g->regs[high ? REG_GPSET0 : REG_GPCLR0] = g->clk_mask;
+  if (g->edge_hook) {
+    g->edge_hook(g->hook_ctx, high, gpio_now_ns(g));
+  }
 }
 
 static inline uint32_t gpio_emit_pulse_us(GpioMemCtx* g, uint32_t high_us, uint32_t low_gap_us) {
-  uint64_t t0 = now_ns();
+  uint64_t t0 = gpio_now_ns(g);
   gpio_set_clk(g, true);
-  uint64_t t_end = busy_wait_until_ns(t0 + (uint64_t)high_us * 1000ULL);
+  (void)gpio_wait_until_ns(g, t0 + (uint64_t)high_us * 1000ULL);
   gpio_set_clk(g, false);
-  uint32_t actual_us = (uint32_t)((t_end - t0) / 1000ULL);
+  uint64_t t_fall = gpio_now_ns(g);
+  uint32_t actual_us = (t_fall >= t0) ? (uint32_t)((t_fall - t0) / 1000ULL) : 0u;
   if (low_gap_us > 0u) {
-    busy_wait_until_ns(t_end + (uint64_t)low_gap_us * 1000ULL);
+    (void)gpio_wait_until_ns(g, t_fall + (uint64_t)low_gap_us * 1000ULL);
   }
   return actual_us;
 }
@@ -790,6 +830,27 @@ static inline uint8_t gpio_clock_read_byte(GpioMemCtx* g, uint32_t* out_max_high
 
   uint32_t max_high_us = 0u;
   uint8_t val = 0u;
+  if (__builtin_expect(g->edge_hook != NULL, 0)) {
+    for (int b = 0; b < 8; ++b) {
+      uint64_t t_rise = gpio_now_ns(g);
+      gpio_set_clk(g, true);
+      (void)gpio_wait_until_ns(g, t_rise + half_ns);
+      uint8_t bit = (regs[REG_GPLEV0] & miso_mask) ? 1u : 0u;
+      gpio_set_clk(g, false);
+      uint64_t t_fall = gpio_now_ns(g);
+      uint32_t high_us = (t_fall >= t_rise) ? (uint32_t)((t_fall - t_rise) / 1000ULL) : 0u;
+      if (high_us > max_high_us) {
+        max_high_us = high_us;
+      }
+      val = (uint8_t)((val << 1u) | bit);
+      (void)gpio_wait_until_ns(g, t_fall + half_ns);
+    }
+    if (out_max_high_us) {
+      *out_max_high_us = max_high_us;
+    }
+    return val;
+  }
+
   for (int b = 0; b < 8; ++b) {
     uint64_t t_rise = now_ns();
     regs[REG_GPSET0] = clk_mask;
@@ -851,6 +912,8 @@ typedef struct {
   uint8_t next_dl_seq;
   bool has_last_tx_seq;
   uint8_t last_tx_seq;
+  uint32_t consecutive_bad_frames;
+  bool last_chunk_saw_peer;
   bool connected;
 
   uint8_t rx_ring[RX_RING_CAP];
@@ -858,6 +921,9 @@ typedef struct {
   size_t rx_tail;
   size_t rx_count;
   uint64_t pty_rx_dropped;
+
+  uint8_t tx_pending[TX_PENDING_CAP];
+  size_t tx_pending_len;
 } Sync2wEngineC;
 
 static void engine_enqueue_rx(Sync2wEngineC* eng, const uint8_t* data, size_t len) {
@@ -894,10 +960,138 @@ static void engine_flush_pty(Sync2wEngineC* eng, int master_fd) {
   }
 }
 
+static void engine_note_bad_uplink(Sync2wEngineC* eng) {
+  eng->consecutive_bad_frames++;
+  if (eng->connected && eng->consecutive_bad_frames >= SYNC2W_MAX_BAD_FRAMES) {
+    eng->connected = false;
+    eng->consecutive_bad_frames = 0u;
+  }
+}
+
+static void engine_recover_long_preempt(Sync2wEngineC* eng) {
+  /*
+   * Hold CLK LOW for >2000 us firmware exit gap max so repeated OS preemptions
+   * can never chain into a 3-pulse EXIT_TO_UART streak, then emit NAK_RETRY to
+   * re-align C5 to UplinkSpi bit 0 while keeping eng->connected intact.
+   */
+  eng->stats.preempt_recoveries++;
+  gpio_set_clk(eng->gpio, false);
+  (void)gpio_wait_until_ns(eng->gpio,
+                           gpio_now_ns(eng->gpio) + (uint64_t)SYNC2W_RESYNC_GUARD_LOW_US * 1000ULL);
+  uint32_t nak_dt = gpio_emit_pulse_us(eng->gpio, SYNC2W_NAK_TARGET_US, 100u);
+  if (nak_dt >= SYNC2W_PREEMPT_RESYNC_US) {
+    eng->stats.preempt_recoveries++;
+    gpio_set_clk(eng->gpio, false);
+    (void)gpio_wait_until_ns(
+        eng->gpio, gpio_now_ns(eng->gpio) + (uint64_t)SYNC2W_RESYNC_GUARD_LOW_US * 1000ULL);
+  }
+}
+
+static void engine_emit_uplink_ack(Sync2wEngineC* eng, bool has_data) {
+  if (!has_data) {
+    uint32_t ack_dt = gpio_emit_pulse_us(eng->gpio, SYNC2W_ACK_TARGET_US, 100u);
+    if (ack_dt >= SYNC2W_PREEMPT_RESYNC_US) {
+      engine_recover_long_preempt(eng);
+    } else if (ack_dt < SYNC2W_ACK_SAFE_MIN || ack_dt > SYNC2W_ACK_SAFE_MAX) {
+      eng->stats.preempt_recoveries++;
+      uint32_t nak_dt = gpio_emit_pulse_us(eng->gpio, SYNC2W_NAK_TARGET_US, 100u);
+      if (nak_dt >= SYNC2W_PREEMPT_RESYNC_US) {
+        engine_recover_long_preempt(eng);
+      }
+    }
+    return;
+  }
+
+  /* SYNC-2W v2 dual-pulse ACK_DATA (2x 160..340 us separated by 15..250 us LOW gap) */
+  uint64_t t0 = gpio_now_ns(eng->gpio);
+  uint32_t dt1 = gpio_emit_pulse_us(eng->gpio, SYNC2W_ACK_TARGET_US, SYNC2W_ACK_DATA_GAP_US);
+  if (dt1 >= SYNC2W_PREEMPT_RESYNC_US) {
+    engine_recover_long_preempt(eng);
+    return;
+  }
+  if (dt1 < SYNC2W_ACK_SAFE_MIN || dt1 > SYNC2W_ACK_SAFE_MAX) {
+    eng->stats.preempt_recoveries++;
+    uint32_t nak_dt = gpio_emit_pulse_us(eng->gpio, SYNC2W_NAK_TARGET_US, 100u);
+    if (nak_dt >= SYNC2W_PREEMPT_RESYNC_US) {
+      engine_recover_long_preempt(eng);
+    }
+    return;
+  }
+
+  uint64_t t_after = gpio_now_ns(eng->gpio);
+  uint64_t total_us = (t_after >= t0) ? ((t_after - t0) / 1000ULL) : 0ULL;
+  uint64_t gap_us = (total_us >= (uint64_t)dt1) ? (total_us - (uint64_t)dt1) : 0ULL;
+  if (gap_us < SYNC2W_ACK_GAP_SAFE_MIN || gap_us > SYNC2W_ACK_GAP_SAFE_MAX) {
+    /* First pulse already reloaded original data frame at bit 0; next poll deduplicates */
+    eng->stats.preempt_recoveries++;
+    return;
+  }
+
+  uint32_t dt2 = gpio_emit_pulse_us(eng->gpio, SYNC2W_ACK_TARGET_US, 100u);
+  if (dt2 >= SYNC2W_PREEMPT_RESYNC_US) {
+    engine_recover_long_preempt(eng);
+  } else if (dt2 < SYNC2W_ACK_SAFE_MIN || dt2 > SYNC2W_ACK_SAFE_MAX) {
+    eng->stats.preempt_recoveries++;
+    uint32_t nak_dt = gpio_emit_pulse_us(eng->gpio, SYNC2W_NAK_TARGET_US, 100u);
+    if (nak_dt >= SYNC2W_PREEMPT_RESYNC_US) {
+      engine_recover_long_preempt(eng);
+    }
+  }
+}
+
+static void engine_sleep_ms(Sync2wEngineC* eng, uint32_t ms) {
+  if (eng->gpio && eng->gpio->wait_hook_ns) {
+    (void)gpio_wait_until_ns(eng->gpio, gpio_now_ns(eng->gpio) + (uint64_t)ms * 1000000ULL);
+    return;
+  }
+  sleep_ms(ms);
+}
+
 static void engine_send_exit(Sync2wEngineC* eng) {
   gpio_set_clk(eng->gpio, false);
-  busy_wait_until_ns(now_ns() + 100000ULL);
-  (void)gpio_emit_pulse_us(eng->gpio, SYNC2W_EXIT_TARGET_US, 100u);
+  (void)gpio_wait_until_ns(eng->gpio,
+                           gpio_now_ns(eng->gpio) + (uint64_t)SYNC2W_RESYNC_GUARD_LOW_US * 1000ULL);
+
+  uint32_t streak = 0u;
+  uint64_t prev_pre_fall_ns = 0ULL;
+  uint64_t prev_post_fall_ns = 0ULL;
+  bool have_prev_fall = false;
+  for (uint32_t i = 0u; i < SYNC2W_EXIT_PULSE_COUNT + 6u; ++i) {
+    uint64_t t_pre_rise = gpio_now_ns(eng->gpio);
+    gpio_set_clk(eng->gpio, true);
+    uint64_t t_post_rise = gpio_now_ns(eng->gpio);
+    if (streak > 0u && have_prev_fall) {
+      uint64_t min_gap_us =
+          (t_pre_rise >= prev_post_fall_ns) ? ((t_pre_rise - prev_post_fall_ns) / 1000ULL) : 0ULL;
+      uint64_t max_gap_us =
+          (t_post_rise >= prev_pre_fall_ns) ? ((t_post_rise - prev_pre_fall_ns) / 1000ULL) : 0ULL;
+      if (min_gap_us < 45ULL || max_gap_us > 1900ULL) {
+        streak = 0u;
+      }
+    }
+
+    (void)gpio_wait_until_ns(eng->gpio, t_post_rise + (uint64_t)SYNC2W_EXIT_TARGET_US * 1000ULL);
+    uint64_t t_pre_fall = gpio_now_ns(eng->gpio);
+    gpio_set_clk(eng->gpio, false);
+    uint64_t t_post_fall = gpio_now_ns(eng->gpio);
+
+    uint64_t min_high_us =
+        (t_pre_fall >= t_post_rise) ? ((t_pre_fall - t_post_rise) / 1000ULL) : 0ULL;
+    prev_pre_fall_ns = t_pre_fall;
+    prev_post_fall_ns = t_post_fall;
+    have_prev_fall = true;
+
+    if (min_high_us >= 3100ULL) {
+      streak++;
+    } else {
+      streak = 0u;
+    }
+    (void)gpio_wait_until_ns(eng->gpio, t_post_fall + (uint64_t)SYNC2W_EXIT_GAP_US * 1000ULL);
+    if (streak >= SYNC2W_EXIT_PULSE_COUNT) {
+      break;
+    }
+  }
+
   gpio_set_clk(eng->gpio, true);
   eng->connected = false;
 }
@@ -912,20 +1106,23 @@ static bool engine_poll_uplink(Sync2wEngineC* eng,
   if (out_meta) memset(out_meta, 0, sizeof(*out_meta));
 
   uint8_t b0 = gpio_clock_read_byte(eng->gpio, &dt);
-  if (dt >= SYNC2W_PREEMPT_EXIT_SUSP) {
-    eng->stats.preempt_recoveries++;
-    eng->connected = false;
+  if (dt >= SYNC2W_PREEMPT_RESYNC_US) {
+    engine_recover_long_preempt(eng);
     return false;
   }
   if (dt >= SYNC2W_PREEMPT_CLK_WARN) {
     eng->stats.preempt_recoveries++;
-    (void)gpio_emit_pulse_us(eng->gpio, SYNC2W_NAK_TARGET_US, 100u);
+    uint32_t nak_dt = gpio_emit_pulse_us(eng->gpio, SYNC2W_NAK_TARGET_US, 100u);
+    if (nak_dt >= SYNC2W_PREEMPT_RESYNC_US) {
+      engine_recover_long_preempt(eng);
+    }
     return false;
   }
 
   if (b0 == SYNC2W_EMPTY_MAGIC) {
+    eng->consecutive_bad_frames = 0u;
     eng->stats.uplink_empty_fast++;
-    (void)gpio_emit_pulse_us(eng->gpio, SYNC2W_ACK_TARGET_US, 100u);
+    engine_emit_uplink_ack(eng, false);
     if (out_meta) {
       out_meta->magic = 0u;
       out_meta->is_empty_fast = 1u;
@@ -936,21 +1133,27 @@ static bool engine_poll_uplink(Sync2wEngineC* eng,
 
   if (b0 != SYNC2W_UPLINK_MAGIC) {
     eng->stats.uplink_crc_retries++;
-    (void)gpio_emit_pulse_us(eng->gpio, SYNC2W_NAK_TARGET_US, 100u);
+    engine_note_bad_uplink(eng);
+    uint32_t nak_dt = gpio_emit_pulse_us(eng->gpio, SYNC2W_NAK_TARGET_US, 100u);
+    if (nak_dt >= SYNC2W_PREEMPT_RESYNC_US) {
+      engine_recover_long_preempt(eng);
+    }
     return false;
   }
 
   frame[0] = b0;
   for (size_t i = 1; i < SYNC2W_FRAME_BYTES; ++i) {
     uint8_t bi = gpio_clock_read_byte(eng->gpio, &dt);
-    if (dt >= SYNC2W_PREEMPT_EXIT_SUSP) {
-      eng->stats.preempt_recoveries++;
-      eng->connected = false;
+    if (dt >= SYNC2W_PREEMPT_RESYNC_US) {
+      engine_recover_long_preempt(eng);
       return false;
     }
     if (dt >= SYNC2W_PREEMPT_CLK_WARN) {
       eng->stats.preempt_recoveries++;
-      (void)gpio_emit_pulse_us(eng->gpio, SYNC2W_NAK_TARGET_US, 100u);
+      uint32_t nak_dt = gpio_emit_pulse_us(eng->gpio, SYNC2W_NAK_TARGET_US, 100u);
+      if (nak_dt >= SYNC2W_PREEMPT_RESYNC_US) {
+        engine_recover_long_preempt(eng);
+      }
       return false;
     }
     frame[i] = bi;
@@ -959,15 +1162,21 @@ static bool engine_poll_uplink(Sync2wEngineC* eng,
   Sync2wUplinkMetaC meta;
   if (!sync2w_decode_uplink(frame, &meta)) {
     eng->stats.uplink_crc_retries++;
-    (void)gpio_emit_pulse_us(eng->gpio, SYNC2W_NAK_TARGET_US, 100u);
+    engine_note_bad_uplink(eng);
+    uint32_t nak_dt = gpio_emit_pulse_us(eng->gpio, SYNC2W_NAK_TARGET_US, 100u);
+    if (nak_dt >= SYNC2W_PREEMPT_RESYNC_US) {
+      engine_recover_long_preempt(eng);
+    }
     return false;
   }
+  eng->consecutive_bad_frames = 0u;
   if (out_meta) {
     *out_meta = meta;
   }
 
   bool got_payload = false;
-  if (meta.payload_len > 0u) {
+  bool has_data = (meta.payload_len > 0u);
+  if (has_data) {
     if (eng->has_last_tx_seq && meta.tx_seq == eng->last_tx_seq) {
       eng->stats.uplink_dup_frames++;
     } else {
@@ -983,11 +1192,7 @@ static bool engine_poll_uplink(Sync2wEngineC* eng,
     eng->stats.uplink_ack_frames++;
   }
 
-  uint32_t ack_dt = gpio_emit_pulse_us(eng->gpio, SYNC2W_ACK_TARGET_US, 100u);
-  if (ack_dt >= SYNC2W_PREEMPT_EXIT_SUSP) {
-    eng->stats.preempt_recoveries++;
-    eng->connected = false;
-  }
+  engine_emit_uplink_ack(eng, has_data);
   if (out_more_tx) {
     *out_more_tx = ((meta.flags & SYNC2W_FLAG_MORE_TX) != 0u);
   }
@@ -1000,18 +1205,17 @@ static int engine_emit_dl_bits(Sync2wEngineC* eng, const uint8_t* wire, size_t f
       uint8_t bit = (uint8_t)((wire[i] >> shift) & 1u);
       uint32_t target = bit ? SYNC2W_DL_BIT1_TARGET_US : SYNC2W_DL_BIT0_TARGET_US;
       uint32_t actual = gpio_emit_pulse_us(eng->gpio, target, 12u);
-      if (actual >= SYNC2W_PREEMPT_EXIT_SUSP) {
-        eng->stats.preempt_recoveries++;
-        eng->connected = false;
-        return -2; /* exited */
+      if (actual >= SYNC2W_PREEMPT_RESYNC_US) {
+        engine_recover_long_preempt(eng);
+        return -3; /* resynced back to UplinkSpi without disconnecting */
       }
       if (bit) {
         if (actual < SYNC2W_DL_BIT1_SAFE_MIN || actual > SYNC2W_DL_BIT1_SAFE_MAX) {
-          return (actual >= 140u) ? -2 : -1;
+          return (actual >= SYNC2W_DL_EXITED_SUSPECT_US) ? -2 : -1;
         }
       } else {
         if (actual < SYNC2W_DL_BIT0_SAFE_MIN || actual > SYNC2W_DL_BIT0_SAFE_MAX) {
-          return (actual >= 140u) ? -2 : -1;
+          return (actual >= SYNC2W_DL_EXITED_SUSPECT_US) ? -2 : -1;
         }
       }
     }
@@ -1027,29 +1231,43 @@ static bool engine_send_dl_chunk(Sync2wEngineC* eng,
   uint8_t wire[SYNC2W_MAX_DL_FRAME_BYTES];
   uint8_t dl_seq = eng->next_dl_seq;
   size_t flen = sync2w_encode_downlink(dl_seq, payload, len, wire, sizeof(wire));
+  eng->last_chunk_saw_peer = false;
   if (flen == 0) {
     return false;
   }
 
-  for (int attempt = 0; attempt < max_retries; ++attempt) {
+  int err_attempt = 0;
+  uint32_t rx_full_waits = 0u;
+  while (err_attempt < max_retries) {
     uint32_t enter_dt = gpio_emit_pulse_us(eng->gpio, SYNC2W_ENTER_DL_TARGET_US, 20u);
-    if (enter_dt >= SYNC2W_PREEMPT_EXIT_SUSP) {
-      eng->stats.preempt_recoveries++;
-      eng->connected = false;
-      return false;
-    }
-    if (enter_dt < 450u || enter_dt > 720u) {
-      (void)gpio_emit_pulse_us(eng->gpio, SYNC2W_NAK_TARGET_US, 20u);
+    if (enter_dt >= SYNC2W_PREEMPT_RESYNC_US) {
+      engine_recover_long_preempt(eng);
       eng->stats.downlink_retries++;
+      err_attempt++;
+      continue;
+    }
+    if (enter_dt < 455u || enter_dt > 710u) {
+      uint32_t nak_dt = gpio_emit_pulse_us(eng->gpio, SYNC2W_NAK_TARGET_US, 20u);
+      if (nak_dt >= SYNC2W_PREEMPT_RESYNC_US) {
+        engine_recover_long_preempt(eng);
+      }
+      eng->stats.downlink_retries++;
+      err_attempt++;
       continue;
     }
 
     bool bits_sent = false;
     bool left_dl = false;
+    bool resynced_long = false;
     for (int r = 0; r < 12; ++r) {
       int rc = engine_emit_dl_bits(eng, wire, flen);
       if (rc == 0) {
         bits_sent = true;
+        break;
+      }
+      if (rc == -3) {
+        left_dl = true;
+        resynced_long = true;
         break;
       }
       if (rc == -2) {
@@ -1058,12 +1276,13 @@ static bool engine_send_dl_chunk(Sync2wEngineC* eng,
       }
       eng->stats.downlink_restarts++;
       uint32_t rst_dt = gpio_emit_pulse_us(eng->gpio, SYNC2W_ENTER_DL_TARGET_US, 20u);
-      if (rst_dt >= SYNC2W_PREEMPT_EXIT_SUSP) {
-        eng->stats.preempt_recoveries++;
-        eng->connected = false;
-        return false;
+      if (rst_dt >= SYNC2W_PREEMPT_RESYNC_US) {
+        engine_recover_long_preempt(eng);
+        left_dl = true;
+        resynced_long = true;
+        break;
       }
-      if (rst_dt < 450u || rst_dt > 720u) {
+      if (rst_dt < 455u || rst_dt > 710u) {
         left_dl = true;
         break;
       }
@@ -1071,57 +1290,81 @@ static bool engine_send_dl_chunk(Sync2wEngineC* eng,
 
     if (bits_sent) {
       uint32_t c_dt = gpio_emit_pulse_us(eng->gpio, SYNC2W_COMMIT_TARGET_US, 100u);
-      if (c_dt >= SYNC2W_PREEMPT_EXIT_SUSP) {
+      if (c_dt >= SYNC2W_PREEMPT_RESYNC_US) {
+        engine_recover_long_preempt(eng);
+      } else if (c_dt < SYNC2W_ACK_SAFE_MIN || c_dt > SYNC2W_ACK_SAFE_MAX) {
+        /* COMMIT missed safe 165..330us window -> resync back to UplinkSpi */
         eng->stats.preempt_recoveries++;
-        eng->connected = false;
-        return false;
+        uint32_t nak_dt = gpio_emit_pulse_us(eng->gpio, SYNC2W_NAK_TARGET_US, 100u);
+        if (nak_dt >= SYNC2W_PREEMPT_RESYNC_US) {
+          engine_recover_long_preempt(eng);
+        }
       }
-      if (c_dt < 160u || c_dt > 340u) {
-        /* COMMIT missed firmware 160..340us window -> resync back to UplinkSpi */
-        eng->stats.preempt_recoveries++;
-        (void)gpio_emit_pulse_us(eng->gpio, SYNC2W_NAK_TARGET_US, 100u);
+    } else if (!left_dl) {
+      uint32_t nak_dt = gpio_emit_pulse_us(eng->gpio, SYNC2W_NAK_TARGET_US, 100u);
+      if (nak_dt >= SYNC2W_PREEMPT_RESYNC_US) {
+        engine_recover_long_preempt(eng);
       }
-    } else {
-      if (!eng->connected) {
-        return false;
-      }
-      (void)gpio_emit_pulse_us(eng->gpio, SYNC2W_NAK_TARGET_US, 100u);
-      if (!left_dl) {
-        eng->stats.downlink_retries++;
-        continue;
+      eng->stats.downlink_retries++;
+      err_attempt++;
+      continue;
+    } else if (!resynced_long) {
+      uint32_t nak_dt = gpio_emit_pulse_us(eng->gpio, SYNC2W_NAK_TARGET_US, 100u);
+      if (nak_dt >= SYNC2W_PREEMPT_RESYNC_US) {
+        engine_recover_long_preempt(eng);
       }
     }
 
+    bool backed_off_rx_full = false;
     for (int poll_i = 0; poll_i < 3; ++poll_i) {
       Sync2wUplinkMetaC meta;
       bool more = false;
       (void)engine_poll_uplink(eng, master_fd, &more, &meta);
-      if (meta.crc_ok && !meta.is_empty_fast) {
-        if (meta.rx_ack_seq == dl_seq && (meta.flags & SYNC2W_FLAG_DL_ERR) == 0u) {
-          eng->next_dl_seq = (uint8_t)(dl_seq + 1u);
-          eng->stats.downlink_frames_ok++;
-          eng->stats.tx_bytes += len;
-          return true;
+      if (meta.crc_ok) {
+        eng->last_chunk_saw_peer = true;
+        if (!meta.is_empty_fast) {
+          if (meta.rx_ack_seq == dl_seq && (meta.flags & SYNC2W_FLAG_DL_ERR) == 0u) {
+            eng->next_dl_seq = (uint8_t)(dl_seq + 1u);
+            eng->stats.downlink_frames_ok++;
+            eng->stats.tx_bytes += len;
+            return true;
+          }
+          if ((meta.flags & SYNC2W_FLAG_RX_FULL) != 0u &&
+              (meta.flags & SYNC2W_FLAG_DL_ERR) == 0u &&
+              rx_full_waits < SYNC2W_MAX_RX_FULL_WAITS) {
+            rx_full_waits++;
+            backed_off_rx_full = true;
+            engine_sleep_ms(eng, 4u);
+            Sync2wUplinkMetaC m2;
+            bool more2 = false;
+            (void)engine_poll_uplink(eng, master_fd, &more2, &m2);
+            if (m2.crc_ok) {
+              eng->last_chunk_saw_peer = true;
+            }
+          }
+          break;
         }
-        if ((meta.flags & SYNC2W_FLAG_RX_FULL) != 0u) {
-          sleep_ms(2u);
-        }
-        break;
       }
     }
 
+    if (backed_off_rx_full) {
+      continue;
+    }
+
+    err_attempt++;
     eng->stats.downlink_retries++;
-    if (attempt >= 2) {
-      sleep_ms(1u);
+    if (err_attempt >= 3) {
+      engine_sleep_ms(eng, 1u);
     }
   }
   return false;
 }
 
-static bool engine_send_dl_bytes(Sync2wEngineC* eng,
-                                 int master_fd,
-                                 const uint8_t* data,
-                                 size_t len) {
+static size_t engine_send_dl_progress(Sync2wEngineC* eng,
+                                      int master_fd,
+                                      const uint8_t* data,
+                                      size_t len,
+                                      bool* out_saw_peer) {
   size_t off = 0;
   while (off < len) {
     size_t chunk = len - off;
@@ -1129,11 +1372,13 @@ static bool engine_send_dl_bytes(Sync2wEngineC* eng,
       chunk = SYNC2W_DL_TX_CHUNK;
     }
     if (!engine_send_dl_chunk(eng, master_fd, data + off, chunk, 8)) {
-      return false;
+      if (out_saw_peer) *out_saw_peer = eng->last_chunk_saw_peer;
+      return off;
     }
     off += chunk;
   }
-  return true;
+  if (out_saw_peer) *out_saw_peer = true;
+  return off;
 }
 
 static bool engine_handshake(Sync2wEngineC* eng, bool reset_first) {
@@ -1146,6 +1391,7 @@ static bool engine_handshake(Sync2wEngineC* eng, bool reset_first) {
     eng->next_dl_seq = 0u;
     eng->has_last_tx_seq = false;
     eng->last_tx_seq = 0u;
+    eng->consecutive_bad_frames = 0u;
 
     if (!gpio_bitbang_uart_tx(eng->gpio, kEnterCmd, sizeof(kEnterCmd) - 1u, 115200u)) {
       sleep_ms(10u);
@@ -1157,6 +1403,7 @@ static bool engine_handshake(Sync2wEngineC* eng, bool reset_first) {
 
     if (engine_send_dl_chunk(eng, -1, NULL, 0u, 2)) {
       eng->connected = true;
+      eng->consecutive_bad_frames = 0u;
       eng->stats.handshakes++;
       return true;
     }
@@ -1272,6 +1519,111 @@ static void pty_close_bridge(PtyBridgeC* p) {
 /* -------------------------------------------------------------------------
  * Built-in offline self-test (--self-test, runs on macOS & Linux)
  * ------------------------------------------------------------------------- */
+typedef struct {
+  uint64_t sim_ns;
+  bool clk_high;
+  bool in_high;
+  uint64_t rise_ns;
+  uint64_t last_fall_ns;
+  bool has_last_fall;
+  uint32_t pulse_count;
+  uint32_t pulse_high_us[64];
+  uint32_t pulse_low_gap_us[64];
+  uint32_t stretch_pulse_idx; /* 1-based; 0 = disabled */
+  uint32_t stretch_override_us;
+  /* Optional simulated MISO frame shifter for closed-loop engine_poll_uplink tests */
+  volatile uint32_t* regs;
+  uint32_t miso_mask;
+  bool miso_enabled;
+  uint8_t miso_frame[SYNC2W_FRAME_BYTES];
+  uint32_t miso_bit_idx;
+  uint32_t rx_full_Countdown;
+  uint8_t expected_dl_ack_seq;
+} SelfTestSimClk;
+
+static void selftest_update_miso_pin(SelfTestSimClk* s) {
+  if (!s->regs || !s->miso_enabled) {
+    return;
+  }
+  uint32_t byte_i = s->miso_bit_idx / 8u;
+  uint32_t bit_in_byte = 7u - (s->miso_bit_idx % 8u);
+  uint8_t bit = (byte_i < SYNC2W_FRAME_BYTES) ? ((s->miso_frame[byte_i] >> bit_in_byte) & 1u) : 1u;
+  if (bit) {
+    s->regs[REG_GPLEV0] |= s->miso_mask;
+  } else {
+    s->regs[REG_GPLEV0] &= ~s->miso_mask;
+  }
+}
+
+static uint64_t selftest_now_ns(void* ctx) {
+  return ((SelfTestSimClk*)ctx)->sim_ns;
+}
+
+static void selftest_wait_ns(void* ctx, uint64_t target_ns) {
+  SelfTestSimClk* s = (SelfTestSimClk*)ctx;
+  if (s->in_high && s->stretch_pulse_idx > 0u &&
+      (s->pulse_count + 1u) == s->stretch_pulse_idx) {
+    uint64_t forced = s->rise_ns + (uint64_t)s->stretch_override_us * 1000ULL;
+    s->sim_ns = forced;
+    s->stretch_pulse_idx = 0u;
+    return;
+  }
+  if (target_ns > s->sim_ns) {
+    s->sim_ns = target_ns;
+  }
+}
+
+static void selftest_edge_hook(void* ctx, bool high, uint64_t ts_ns) {
+  SelfTestSimClk* s = (SelfTestSimClk*)ctx;
+  if (high == s->clk_high) {
+    return;
+  }
+  s->clk_high = high;
+  if (high) {
+    s->in_high = true;
+    s->rise_ns = ts_ns;
+    if (s->has_last_fall && s->pulse_count < 64u) {
+      s->pulse_low_gap_us[s->pulse_count] = (uint32_t)((ts_ns - s->last_fall_ns) / 1000ULL);
+    }
+  } else if (s->in_high) {
+    s->in_high = false;
+    uint32_t width_us = (uint32_t)((ts_ns - s->rise_ns) / 1000ULL);
+    if (s->pulse_count < 64u) {
+      s->pulse_high_us[s->pulse_count] = width_us;
+      s->pulse_count++;
+    }
+    s->last_fall_ns = ts_ns;
+    s->has_last_fall = true;
+    if (s->miso_enabled) {
+      if (width_us < 110u) {
+        s->miso_bit_idx++;
+        selftest_update_miso_pin(s);
+      } else if (width_us >= 160u && width_us <= 340u) {
+        if (s->rx_full_Countdown > 0u) {
+          s->rx_full_Countdown--;
+          memset(s->miso_frame, 0, sizeof(s->miso_frame));
+          s->miso_frame[0] = 0xA5u;
+          if (s->rx_full_Countdown > 0u) {
+            s->miso_frame[1] = (SYNC2W_PROTO_VER << 4u) | SYNC2W_FLAG_RX_FULL;
+            s->miso_frame[3] = 0xFFu;
+          } else {
+            s->miso_frame[1] = (SYNC2W_PROTO_VER << 4u);
+            s->miso_frame[3] = s->expected_dl_ack_seq;
+          }
+          uint16_t fcrc = sync2w_crc16_ccitt(s->miso_frame, 62u);
+          s->miso_frame[62] = (uint8_t)(fcrc >> 8u);
+          s->miso_frame[63] = (uint8_t)(fcrc & 0xFFu);
+        }
+        s->miso_bit_idx = 0u;
+        selftest_update_miso_pin(s);
+      } else if (width_us >= 900u) {
+        s->miso_bit_idx = 0u;
+        selftest_update_miso_pin(s);
+      }
+    }
+  }
+}
+
 static int run_self_test(void) {
   /* 1. CRC-16/CCITT-FALSE known test vector "123456789" -> 0x29B1 */
   const uint8_t tv[] = "123456789";
@@ -1296,7 +1648,7 @@ static int run_self_test(void) {
     return 1;
   }
 
-  /* 3. Uplink decode (empty fast + valid data + corrupted CRC) */
+  /* 3. Uplink decode (empty fast + valid v2 data + legacy v1 rejection + corrupted CRC) */
   uint8_t up[SYNC2W_FRAME_BYTES];
   memset(up, 0, sizeof(up));
   Sync2wUplinkMetaC meta;
@@ -1305,7 +1657,7 @@ static int run_self_test(void) {
     return 1;
   }
   up[0] = 0xA5u;
-  up[1] = (1u << 4u) | SYNC2W_FLAG_MORE_TX;
+  up[1] = (SYNC2W_PROTO_VER << 4u) | SYNC2W_FLAG_MORE_TX;
   up[2] = 0x17u;
   up[3] = 0x42u;
   up[4] = 5u;
@@ -1314,8 +1666,20 @@ static int run_self_test(void) {
   up[62] = (uint8_t)(ucrc >> 8u);
   up[63] = (uint8_t)(ucrc & 0xFFu);
   if (!sync2w_decode_uplink(up, &meta) || meta.is_empty_fast ||
+      meta.version != 2u ||
       meta.tx_seq != 0x17u || meta.rx_ack_seq != 0x42u || meta.payload_len != 5u) {
-    fprintf(stderr, "SELF-TEST FAIL: valid uplink decode failed\n");
+    fprintf(stderr, "SELF-TEST FAIL: valid v2 uplink decode failed\n");
+    return 1;
+  }
+  /* Legacy v1 frame with valid CRC MUST be rejected */
+  uint8_t up_v1[SYNC2W_FRAME_BYTES];
+  memcpy(up_v1, up, sizeof(up_v1));
+  up_v1[1] = (1u << 4u) | SYNC2W_FLAG_MORE_TX;
+  uint16_t v1_crc = sync2w_crc16_ccitt(up_v1, 62u);
+  up_v1[62] = (uint8_t)(v1_crc >> 8u);
+  up_v1[63] = (uint8_t)(v1_crc & 0xFFu);
+  if (sync2w_decode_uplink(up_v1, &meta) != 0) {
+    fprintf(stderr, "SELF-TEST FAIL: legacy ver=1 uplink frame was not rejected\n");
     return 1;
   }
   up[10] ^= 0x01u;
@@ -1376,6 +1740,142 @@ static int run_self_test(void) {
   if (max_high_us >= SYNC2W_PREEMPT_CLK_WARN) {
     fprintf(stderr, "SELF-TEST FAIL: per-bit max_high_us=%u falsely tripped preemption warn\n",
             max_high_us);
+    return 1;
+  }
+
+  /* 6. SYNC-2W v2 C engine waveform & preemption-resync self-tests */
+  SelfTestSimClk sim;
+  memset(&sim, 0, sizeof(sim));
+  sim.sim_ns = 1000000000ULL;
+  GpioMemCtx vctx = slow_ctx;
+  vctx.now_hook_ns = selftest_now_ns;
+  vctx.wait_hook_ns = selftest_wait_ns;
+  vctx.edge_hook = selftest_edge_hook;
+  vctx.hook_ctx = &sim;
+
+  Sync2wEngineC veng;
+  memset(&veng, 0, sizeof(veng));
+  veng.gpio = &vctx;
+  veng.connected = true;
+
+  /* 6a. Empty/ACK-only uplink emits single 160..340 us pulse; data frame emits dual-pulse ACK_DATA */
+  engine_emit_uplink_ack(&veng, false);
+  if (sim.pulse_count != 1u || sim.pulse_high_us[0] < 160u || sim.pulse_high_us[0] > 340u) {
+    fprintf(stderr, "SELF-TEST FAIL: single-pulse ACK mismatch (count=%u)\n", sim.pulse_count);
+    return 1;
+  }
+  sim.pulse_count = 0u;
+  sim.has_last_fall = false;
+  engine_emit_uplink_ack(&veng, true);
+  if (sim.pulse_count != 2u ||
+      sim.pulse_high_us[0] < 160u || sim.pulse_high_us[0] > 340u ||
+      sim.pulse_high_us[1] < 160u || sim.pulse_high_us[1] > 340u ||
+      sim.pulse_low_gap_us[1] < 15u || sim.pulse_low_gap_us[1] > 250u) {
+    fprintf(stderr,
+            "SELF-TEST FAIL: dual-pulse ACK_DATA mismatch (count=%u gap=%u)\n",
+            sim.pulse_count,
+            sim.pulse_low_gap_us[1]);
+    return 1;
+  }
+
+  /* 6b. Relaxed downlink PWM window (bit 1 stretched to 85 us PASSES; 3500 us RESYNC keeps connected) */
+  sim.pulse_count = 0u;
+  sim.has_last_fall = false;
+  sim.stretch_pulse_idx = 1u;
+  sim.stretch_override_us = 85u; /* byte 0x80 MSB is bit 1 -> 85 us inside 28..110 us safe window */
+  const uint8_t one_byte = 0x80u;
+  if (engine_emit_dl_bits(&veng, &one_byte, 1u) != 0 || !veng.connected) {
+    fprintf(stderr, "SELF-TEST FAIL: relaxed 85us bit-1 pulse was rejected\n");
+    return 1;
+  }
+
+  sim.pulse_count = 0u;
+  sim.has_last_fall = false;
+  sim.stretch_pulse_idx = 1u;
+  sim.stretch_override_us = 3500u; /* >= 2800 us long OS preemption */
+  int dl_rc = engine_emit_dl_bits(&veng, &one_byte, 1u);
+  if (dl_rc != -3 || !veng.connected || veng.stats.preempt_recoveries == 0u ||
+      sim.pulse_count != 2u || sim.pulse_low_gap_us[1] <= 2000u ||
+      sim.pulse_high_us[1] < 900u || sim.pulse_high_us[1] > 1600u) {
+    fprintf(stderr,
+            "SELF-TEST FAIL: >=3000us preemption dropped connection or missed >2000us guard+NAK "
+            "(rc=%d connected=%d pulses=%u gap=%u)\n",
+            dl_rc,
+            (int)veng.connected,
+            sim.pulse_count,
+            sim.pulse_low_gap_us[1]);
+    return 1;
+  }
+
+  /* 6c. engine_send_exit emits 3 consecutive >=3000 us pulses separated by 40..2000 us LOW gaps */
+  sim.pulse_count = 0u;
+  sim.has_last_fall = false;
+  engine_send_exit(&veng);
+  if (veng.connected || !sim.clk_high || sim.pulse_count != 3u ||
+      sim.pulse_high_us[0] < 3000u || sim.pulse_high_us[1] < 3000u || sim.pulse_high_us[2] < 3000u ||
+      sim.pulse_low_gap_us[1] < 40u || sim.pulse_low_gap_us[1] > 2000u ||
+      sim.pulse_low_gap_us[2] < 40u || sim.pulse_low_gap_us[2] > 2000u) {
+    fprintf(stderr,
+            "SELF-TEST FAIL: 3-pulse EXIT_TO_UART waveform mismatch (count=%u gaps=%u/%u)\n",
+            sim.pulse_count,
+            sim.pulse_low_gap_us[1],
+            sim.pulse_low_gap_us[2]);
+    return 1;
+  }
+
+  /* 6d. Closed-loop engine_poll_uplink (v2 data frame + 24 consecutive 0xFF fallback) */
+  sim.regs = fake_regs;
+  sim.miso_mask = slow_ctx.miso_mask;
+  sim.miso_enabled = true;
+  vctx.half_period_ns = 1500u;
+  gpio_set_clk(&vctx, false);
+  memset(&veng, 0, sizeof(veng));
+  veng.gpio = &vctx;
+  veng.connected = true;
+
+  memset(sim.miso_frame, 0, sizeof(sim.miso_frame));
+  sim.miso_frame[0] = 0xA5u;
+  sim.miso_frame[1] = (SYNC2W_PROTO_VER << 4u);
+  sim.miso_frame[2] = 0x05u;
+  sim.miso_frame[3] = 0x00u;
+  sim.miso_frame[4] = 4u;
+  memcpy(sim.miso_frame + 5, "PONG", 4u);
+  uint16_t pcrc = sync2w_crc16_ccitt(sim.miso_frame, 62u);
+  sim.miso_frame[62] = (uint8_t)(pcrc >> 8u);
+  sim.miso_frame[63] = (uint8_t)(pcrc & 0xFFu);
+  sim.miso_bit_idx = 0u;
+  selftest_update_miso_pin(&sim);
+
+  bool more_out = true;
+  Sync2wUplinkMetaC poll_meta;
+  if (!engine_poll_uplink(&veng, -1, &more_out, &poll_meta) ||
+      veng.rx_count != 4u || memcmp(veng.rx_ring, "PONG", 4u) != 0 ||
+      more_out || !veng.connected) {
+    fprintf(stderr, "SELF-TEST FAIL: closed-loop engine_poll_uplink v2 data frame failed\n");
+    return 1;
+  }
+
+  /* Simulate remote UART1_QUIET_HIZ (0xFF on MISO): drops connected at SYNC2W_MAX_BAD_FRAMES */
+  memset(sim.miso_frame, 0xFF, sizeof(sim.miso_frame));
+  for (uint32_t k = 0u; k < SYNC2W_MAX_BAD_FRAMES; ++k) {
+    sim.miso_bit_idx = 0u;
+    selftest_update_miso_pin(&sim);
+    (void)engine_poll_uplink(&veng, -1, &more_out, &poll_meta);
+  }
+  if (veng.connected) {
+    fprintf(stderr, "SELF-TEST FAIL: 24 consecutive 0xFF frames did not trigger disconnect\n");
+    return 1;
+  }
+
+  /* 6e. Closed-loop engine_send_dl_chunk tolerates online RX_FULL (>10 frames) without dropping */
+  veng.connected = true;
+  veng.next_dl_seq = 0x11u;
+  sim.expected_dl_ack_seq = 0x11u;
+  sim.rx_full_Countdown = 40u; /* > 2*max_retries (16) online RX_FULL pulses before ACK */
+  const uint8_t dl_cmd[] = "PING\n";
+  if (!engine_send_dl_chunk(&veng, -1, dl_cmd, 5u, 8) ||
+      !veng.connected || !veng.last_chunk_saw_peer || veng.next_dl_seq != 0x12u) {
+    fprintf(stderr, "SELF-TEST FAIL: online RX_FULL backpressure broke engine_send_dl_chunk\n");
     return 1;
   }
 
@@ -1547,19 +2047,48 @@ int main(int argc, char** argv) {
       idle_streak = 0u;
     }
 
-    /* 1. Host -> C5 downlink */
+    /* 1. Host -> C5 downlink (consume confirmed chunks in-place; never replay confirmed prefix) */
     struct pollfd pfd;
     pfd.fd = pty.master_fd;
     pfd.events = POLLIN;
     pfd.revents = 0;
-    if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
-      uint8_t tx_buf[256];
-      ssize_t rn = read(pty.master_fd, tx_buf, sizeof(tx_buf));
+    if (eng.tx_pending_len < TX_PENDING_CAP && poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
+      size_t room = TX_PENDING_CAP - eng.tx_pending_len;
+      if (room > 256u) {
+        room = 256u;
+      }
+      ssize_t rn = read(pty.master_fd, eng.tx_pending + eng.tx_pending_len, room);
       if (rn > 0) {
-        active = true;
-        idle_streak = 0u;
-        if (!engine_send_dl_bytes(&eng, pty.master_fd, tx_buf, (size_t)rn)) {
-          eng.connected = false;
+        eng.tx_pending_len += (size_t)rn;
+      }
+    }
+
+    if (eng.tx_pending_len > 0u) {
+      active = true;
+      idle_streak = 0u;
+      size_t batch = (eng.tx_pending_len > 256u) ? 256u : eng.tx_pending_len;
+      bool saw_peer = false;
+      size_t sent = engine_send_dl_progress(&eng, pty.master_fd, eng.tx_pending, batch, &saw_peer);
+      if (sent > 0u) {
+        memmove(eng.tx_pending, eng.tx_pending + sent, eng.tx_pending_len - sent);
+        eng.tx_pending_len -= sent;
+      }
+      if (sent < batch && !saw_peer) {
+        /* Zero valid SYNC-2W frames seen -> C5 genuinely fell back to UART1_QUIET_HIZ */
+        eng.connected = false;
+        if (engine_handshake(&eng, true) && eng.tx_pending_len > 0u) {
+          size_t rem = (eng.tx_pending_len > 256u) ? 256u : eng.tx_pending_len;
+          bool saw_peer2 = false;
+          size_t sent2 = engine_send_dl_progress(&eng, pty.master_fd, eng.tx_pending, rem, &saw_peer2);
+          if (sent2 > 0u) {
+            memmove(eng.tx_pending, eng.tx_pending + sent2, eng.tx_pending_len - sent2);
+            eng.tx_pending_len -= sent2;
+          }
+          if (sent2 < rem && !saw_peer2) {
+            eng.connected = false;
+            continue;
+          }
+        } else {
           continue;
         }
       }
@@ -1604,7 +2133,7 @@ int main(int argc, char** argv) {
         double rate = (double)(eng.stats.rx_bytes - last_rx_bytes) / dt;
         fprintf(stderr,
                 "sync2w_fast: stats rx=%lluB (%.1f B/s) tx=%lluB frames=%llu empty=%llu "
-                "crc_retry=%llu dl_ok=%llu dl_rst=%llu preempt=%llu\n",
+                "crc_retry=%llu dl_ok=%llu dl_rst=%llu preempt=%llu handshakes=%llu\n",
                 (unsigned long long)eng.stats.rx_bytes,
                 rate,
                 (unsigned long long)eng.stats.tx_bytes,
@@ -1613,13 +2142,30 @@ int main(int argc, char** argv) {
                 (unsigned long long)eng.stats.uplink_crc_retries,
                 (unsigned long long)eng.stats.downlink_frames_ok,
                 (unsigned long long)eng.stats.downlink_restarts,
-                (unsigned long long)eng.stats.preempt_recoveries);
+                (unsigned long long)eng.stats.preempt_recoveries,
+                (unsigned long long)eng.stats.handshakes);
         last_rx_bytes = eng.stats.rx_bytes;
         last_stats_ns = now;
       }
     }
   }
 
+  uint64_t end_ns = now_ns();
+  double final_dt = (end_ns > last_stats_ns) ? ((double)(end_ns - last_stats_ns) / 1e9) : 0.001;
+  double final_rate = (double)(eng.stats.rx_bytes - last_rx_bytes) / final_dt;
+  fprintf(stderr,
+          "sync2w_fast: stats rx=%lluB (%.1f B/s) tx=%lluB frames=%llu empty=%llu "
+          "crc_retry=%llu dl_ok=%llu dl_rst=%llu preempt=%llu handshakes=%llu\n",
+          (unsigned long long)eng.stats.rx_bytes,
+          final_rate,
+          (unsigned long long)eng.stats.tx_bytes,
+          (unsigned long long)eng.stats.uplink_data_frames,
+          (unsigned long long)eng.stats.uplink_empty_fast,
+          (unsigned long long)eng.stats.uplink_crc_retries,
+          (unsigned long long)eng.stats.downlink_frames_ok,
+          (unsigned long long)eng.stats.downlink_restarts,
+          (unsigned long long)eng.stats.preempt_recoveries,
+          (unsigned long long)eng.stats.handshakes);
   fprintf(stderr, "sync2w_fast: exiting SYNC-2W cleanly...\n");
   engine_send_exit(&eng);
   pty_close_bridge(&pty);
