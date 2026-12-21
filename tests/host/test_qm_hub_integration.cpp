@@ -280,13 +280,33 @@ void test_failed_hub_entry_does_not_claim_usb_cleanup_complete() {
   assert(contains(hal.usb_lines_, ",USB,err,busy*"));
   assert(contains(hal.usb_lines_, ",START,err,busy*"));
   assert(hal.recorded_scans_.empty());
+  assert(engine.arbiter().currentOwner() == ProtocolId::Quartermaster);
+  // Resolving deferred cleanup directly via #USB (before any engine.tick()) MUST release RadioArbiter immediately
+  hal.hub.hold_cleanup = false;
+  hal.clearOutputs();
+  feed(engine, "#USB\n");
+  assert(contains(hal.usb_lines_, ",USB,ok,"));
+  assert(!hal.hub.active);
+  assert(engine.arbiter().currentOwner() != ProtocolId::Quartermaster);
+  hal.clearOutputs();
+  feed(engine, "#START\n");
+  assert(contains(hal.usb_lines_, ",START,ok,"));
+  feed(engine, "#STOP\n");
+
+  // Exiting session (QUIET -> stopSession) while ESP-NOW callbacks are still draining MUST keep
+  // RadioArbiter lease pinned to Quartermaster until tick() confirms cleanupComplete()
+  hal.hub.save_ok = true;
+  feed(engine, kHub);
+  assert(hal.hub.active);
+  hal.hub.hold_cleanup = true;
+  feed(engine, "QUIET\n");
+  assert(engine.activeSessionProtocol() != ProtocolId::Quartermaster);
+  assert(hal.hub.active);
+  assert(engine.arbiter().currentOwner() == ProtocolId::Quartermaster);
   hal.hub.hold_cleanup = false;
   engine.tick();
   assert(!hal.hub.active);
-  hal.clearOutputs();
-  feed(engine, "#USB\n#START\n");
-  assert(contains(hal.usb_lines_, ",USB,ok,"));
-  assert(contains(hal.usb_lines_, ",START,ok,"));
+  assert(engine.arbiter().currentOwner() != ProtocolId::Quartermaster);
 }
 
 void test_empty_wifi_plan_preserves_ble_without_full_band_fallback() {

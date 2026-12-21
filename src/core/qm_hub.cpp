@@ -19,6 +19,15 @@ void write32(uint8_t* p, uint32_t n) {
 bool before(uint32_t now, uint32_t end) { return static_cast<int32_t>(end - now) > 0; }
 uint32_t elapsed(uint32_t now, uint32_t then) { return before(now, then) ? 0U : (now - then); }
 uint32_t saturatingAdd(uint32_t a, uint32_t b) { return UINT32_MAX - a < b ? UINT32_MAX : a + b; }
+void secureZero(void* ptr, size_t len) {
+  volatile uint8_t* p = static_cast<volatile uint8_t*>(ptr);
+  while (len--) *p++ = 0U;
+}
+struct ScopedZero {
+  void* ptr;
+  size_t len;
+  ~ScopedZero() { secureZero(ptr, len); }
+};
 bool nonzero(const uint8_t* bytes, size_t count) {
   uint8_t combined = 0U;
   for (size_t i = 0; i < count; ++i) combined |= bytes[i];
@@ -81,7 +90,8 @@ bool split(char* text, char** fields, size_t count) {
   return false;
 }
 bool hubArguments(const char* args, uint8_t& channel, uint8_t key[16], QmHubResult& out) {
-  char buffer[48]; char* parts[2]; uint32_t value = 6U;
+  char buffer[48] = {}; char* parts[2]; uint32_t value = 6U;
+  ScopedZero wipe_buf{buffer, sizeof(buffer)};
   result(out, false, "args");
   if (!clean(args, sizeof(buffer) - 1U)) return false;
   strcpy(buffer, args);
@@ -89,7 +99,10 @@ bool hubArguments(const char* args, uint8_t& channel, uint8_t key[16], QmHubResu
   if ((*parts[0] && !decimal(parts[0], 11U, value)) || value < 1U || value > 11U) {
     result(out, false, "channel"); return false;
   }
-  if (!hexBytes(parts[1], 16U, key) || !nonzero(key, 16U)) { result(out, false, "key"); return false; }
+  if (!hexBytes(parts[1], 16U, key) || !nonzero(key, 16U)) {
+    secureZero(key, 16U);
+    result(out, false, "key"); return false;
+  }
   channel = static_cast<uint8_t>(value); result(out, true, ""); return true;
 }
 // Rewrite only the age field of W/B. All other records, especially Q, remain
@@ -126,7 +139,9 @@ QmHub::QmHub(IQmHubHal& hal, IQmHubOutput& output)
       peers_{}, joins_{}, relay_{}, relay_head_(0U), relay_count_(0U), report_cursor_(0U), rx_{} {}
 QmHub::~QmHub() { reset(); }
 bool QmHub::validateHubArguments(const char* args, QmHubResult& out) {
-  uint8_t channel, key[16]; return hubArguments(args, channel, key, out);
+  uint8_t channel = 0U, key[16] = {};
+  ScopedZero wipe_key{key, sizeof(key)};
+  return hubArguments(args, channel, key, out);
 }
 void QmHub::setCountry(const char cc[3]) {
   if (cc && ((cc[0] >= 'A' && cc[0] <= 'Z' && cc[1] >= 'A' && cc[1] <= 'Z') ||
@@ -138,7 +153,7 @@ void QmHub::reset() {
   relay_head_ = relay_count_ = report_cursor_ = 0U;
   memset(joins_, 0, sizeof(joins_));
   memset(peers_, 0, sizeof(peers_));
-  memset(key_, 0, sizeof(key_));
+  secureZero(key_, sizeof(key_));
   loaded_ = false;
 }
 void QmHub::noteHost(uint32_t now) { host_at_ = now; }
@@ -167,8 +182,9 @@ bool QmHub::loadSaved() {
   if (loaded_) return storage_valid_;
   loaded_ = true;
   storage_valid_ = false;
-  memset(peers_, 0, sizeof(peers_)); memset(key_, 0, sizeof(key_));
+  memset(peers_, 0, sizeof(peers_)); secureZero(key_, sizeof(key_));
   uint8_t blob[kSavedBytes] = {};
+  ScopedZero wipe_blob{blob, sizeof(blob)};
   const size_t size = hal_.load(blob, sizeof(blob));
   if (size == 0U) { storage_valid_ = true; return true; }
   if (size != sizeof(blob) || memcmp(blob, "QMH1", 4U) != 0 ||
@@ -185,6 +201,7 @@ bool QmHub::loadSaved() {
 }
 bool QmHub::saveSaved(uint8_t channel, const uint8_t key[16], const Peer* peers) {
   uint8_t blob[kSavedBytes] = {};
+  ScopedZero wipe_blob{blob, sizeof(blob)};
   memcpy(blob, "QMH1", 4U); blob[4] = channel; memcpy(blob + 5U, key, 16U);
   for (size_t i = 0U; i < kQmHubPeers; ++i) if (peers[i].used && !peers[i].forgotten) {
     memcpy(blob + 22U + static_cast<size_t>(blob[21]) * 6U, peers[i].mac, 6U); ++blob[21];
@@ -237,8 +254,12 @@ void QmHub::receiveJoin(const QmHubRx& packet, uint32_t now) {
   if (item->conflict) return;
   for (size_t i = 0; i < 8U; ++i) {
     const uint8_t fw = packet.data[3U + i], board = packet.data[11U + i];
-    item->firmware[i] = fw >= 32U && fw <= 126U && fw != ',' && fw != '*' ? static_cast<char>(fw) : fw == 0U ? '\0' : '_';
-    item->board[i] = board >= 32U && board <= 126U && board != ',' && board != '*' ? static_cast<char>(board) : board == 0U ? '\0' : '_';
+    item->firmware[i] = (fw >= 32U && fw <= 126U && fw != ',' && fw != '*' && fw != '#')
+                            ? static_cast<char>(fw)
+                            : (fw == 0U ? '\0' : '_');
+    item->board[i] = (board >= 32U && board <= 126U && board != ',' && board != '*' && board != '#')
+                         ? static_cast<char>(board)
+                         : (board == 0U ? '\0' : '_');
   }
   item->firmware[8] = item->board[8] = '\0';
   const uint32_t remaining = (pairing_until_ - now + 999U) / 1000U;
@@ -355,7 +376,9 @@ void QmHub::receiveData(const QmHubRx& packet, uint32_t now) {
   }
   if (offset != packet.length) return;
   if (item->sequence_valid && item->session != session) {
-    for (uint32_t previous : item->previous_sessions) if (previous == session && session != 0U) return;
+    for (size_t k = 0U; k < item->previous_session_count; ++k) {
+      if (item->previous_sessions[k] == session) return;
+    }
   }
   const bool new_session = !item->sequence_valid || item->session != session;
   const bool duplicate = !new_session && frame == item->frame;
@@ -368,7 +391,10 @@ void QmHub::receiveData(const QmHubRx& packet, uint32_t now) {
     answer(*item, session, frame, 8U, true); return;
   }
   if (new_session) {
-    if (item->sequence_valid) item->previous_sessions[item->session_cursor++ % 4U] = item->session;
+    if (item->sequence_valid) {
+      item->previous_sessions[item->session_cursor++ % 4U] = item->session;
+      if (item->previous_session_count < 4U) ++item->previous_session_count;
+    }
     item->command_ids_valid = false;
   }
   if (!item->command_ids_valid) {
@@ -453,7 +479,8 @@ bool QmHub::command(const char* name, const char* arguments, uint32_t now, QmHub
   noteHost(now); result(out, false, "args");
   if (!clean(args, 230U)) return true;
   if (!strcmp(name, "HUB")) {
-    uint8_t channel, key[16];
+    uint8_t channel = 0U, key[16] = {};
+    ScopedZero wipe_key{key, sizeof(key)};
     if (!hubArguments(args, channel, key, out)) return true;
     const char* failure = "radio";
     if (!startHub(static_cast<uint8_t>(channel), key, now, failure)) result(out, false, failure);

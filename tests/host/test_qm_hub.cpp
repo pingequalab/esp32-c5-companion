@@ -204,6 +204,14 @@ void test_ordered_commands_session_fences_and_direct_only() {
   test.receive(test.data(1U, 12U, 2U, {}, 3U, 3U)); assert(test.hub.commandsQueued(mac(1U).data()) == 0U);
   test.command("START"); test.receive(test.data(1U, 12U, 3U)); assert(test.hal.sent.back().bytes[11] & 1U);
   test.command("STOP"); test.receive(test.data(1U, 12U, 4U)); assert(!(test.hal.sent.back().bytes[11] & 1U));
+
+  // Verify retired session == 0U is also recorded in previous_sessions and rejected on replay
+  test.admit(2U);
+  test.receive(test.data(2U, 0U, 1U));
+  test.receive(test.data(2U, 7U, 1U));
+  const auto sends_before_zero_replay = test.hal.sent.size();
+  test.receive(test.data(2U, 0U, 2U));
+  assert(test.hal.sent.size() == sends_before_zero_replay);
 }
 
 void test_atomic_backpressure_dedupe_and_age() {

@@ -946,7 +946,14 @@ bool Esp32C5Hal::startBleObserver() {
   if (qmHubOwnsRadio()) return false;
 #if defined(CONFIG_BT_ENABLED) && defined(CONFIG_BT_NIMBLE_ENABLED)
   if (ble_observer_active_) {
-    return true;
+    if (g_ble_synced.load(std::memory_order_acquire) &&
+        g_ble_hal.load(std::memory_order_acquire) == this) {
+      return true;
+    }
+    stopBleObserver();
+    if (ble_observer_active_) {
+      return false;
+    }
   }
 
   RawBleObservation* ring =

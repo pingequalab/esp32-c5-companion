@@ -42,6 +42,8 @@ struct QmScratchPoolLayout {
 };
 static_assert(sizeof(QmScratchPoolLayout) <= kC5cSessionPoolBytes,
               "QmScratchPoolLayout must fit within the 32KB SessionScratchPool");
+static_assert(sizeof(QmHub) <= kC5cSessionPoolBytes,
+              "QmHub must fit within the 32KB SessionScratchPool");
 static_assert(kC5cQmWifiDedupSlots > 0U &&
                   (kC5cQmWifiDedupSlots & (kC5cQmWifiDedupSlots - 1U)) == 0U,
               "kC5cQmWifiDedupSlots must be a power of two");

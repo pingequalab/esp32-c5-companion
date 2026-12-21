@@ -92,7 +92,7 @@ class QmHub {
     uint8_t mac[6];
     uint32_t last_seen, forget_until, session, frame, frames, resent;
     uint32_t previous_sessions[4];
-    uint8_t session_cursor, next_command, command_count;
+    uint8_t session_cursor, previous_session_count, next_command, command_count;
     int8_t rssi;
     Command commands[4];
   };

@@ -129,7 +129,9 @@ void CompanionEngine::exitActiveSession(bool detach_uart_if_leaving) {
   clearRawStreamOwner(prev);
   radio_.abortSweepByOwner(prev_id);
   prev->onSessionExit();
-  arbiter_.release(prev_id);
+  if (!prev->isRadioBusy()) {
+    arbiter_.release(prev_id);
+  }
   session_pool_.clear();
   if (raw_stream_owner_[kPortUart1] == nullptr) {
     restoreUartDefaultBaudIfNeeded();

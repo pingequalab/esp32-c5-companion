@@ -363,7 +363,7 @@ void ProtoQuartermaster::reset() {
   destroyHub();
   teardownBleObserver();
   radio_.abortSweepByOwner(ProtocolId::Quartermaster);
-  if (arbiter_) {
+  if (arbiter_ && !hubCleanupPending()) {
     arbiter_->release(ProtocolId::Quartermaster);
   }
   pool_                   = nullptr;
@@ -411,7 +411,9 @@ void ProtoQuartermaster::onSessionEnter(PortId port, void* scratch_pool, size_t 
   const uintptr_t addr = reinterpret_cast<uintptr_t>(scratch_pool);
   const bool aligned = (addr % alignof(QmScratchPoolLayout)) == 0U &&
                        (addr % alignof(QmHub)) == 0U;
-  if (scratch_pool && aligned && pool_bytes >= sizeof(QmScratchPoolLayout)) {
+  if (scratch_pool && aligned &&
+      pool_bytes >= sizeof(QmScratchPoolLayout) &&
+      pool_bytes >= sizeof(QmHub)) {
     scratch_ = scratch_pool;
     pool_ = static_cast<QmScratchPoolLayout*>(scratch_pool);
     clearPool();
@@ -439,7 +441,7 @@ void ProtoQuartermaster::stopSession() {
   slice_idx_ = 0U;
   running_ = false;
   session_active_ = false;
-  if (arbiter_) {
+  if (arbiter_ && !hubCleanupPending()) {
     arbiter_->release(ProtocolId::Quartermaster);
   }
 }
@@ -693,8 +695,12 @@ bool ProtoQuartermaster::handleHubCommand(PortId target, const char* cmd,
     if (fmt::strEqZ(cmd, "USB")) {
       if (args && *args) emitAck(target, cmd, false, "args");
       else {
-        if (hubCleanupPending()) radio_.qmHubHal()->end();
+        const bool was_pending = hubCleanupPending();
+        if (was_pending) radio_.qmHubHal()->end();
         const bool clean = !hubCleanupPending();
+        if (was_pending && clean && !running_ && arbiter_) {
+          arbiter_->release(ProtocolId::Quartermaster);
+        }
         emitAck(target, cmd, clean, clean ? "" : "busy");
       }
       return true;
@@ -1281,7 +1287,7 @@ void ProtoQuartermaster::handleLine(const LineContext& ctx, DispatchEffect& effe
     sweep_pending_ = false;
     slice_idx_ = 0U;
     running_ = false;
-    if (arbiter_) {
+    if (arbiter_ && !hubCleanupPending()) {
       arbiter_->release(ProtocolId::Quartermaster);
     }
     emitAck(ctx.port, "STOP", true, "");
@@ -1296,7 +1302,7 @@ void ProtoQuartermaster::handleLine(const LineContext& ctx, DispatchEffect& effe
     sweep_pending_ = false;
     slice_idx_ = 0U;
     running_ = false;
-    if (arbiter_) {
+    if (arbiter_ && !hubCleanupPending()) {
       arbiter_->release(ProtocolId::Quartermaster);
     }
     emitAck(ctx.port, "BOOTLOADER", true, "");
@@ -1309,7 +1315,7 @@ void ProtoQuartermaster::handleLine(const LineContext& ctx, DispatchEffect& effe
     sweep_pending_ = false;
     slice_idx_ = 0U;
     running_ = false;
-    if (arbiter_) {
+    if (arbiter_ && !hubCleanupPending()) {
       arbiter_->release(ProtocolId::Quartermaster);
     }
     emitAck(ctx.port, "REBOOT", true, "");
@@ -1395,7 +1401,7 @@ void ProtoQuartermaster::onTick(uint32_t now_ms) {
     if ((active_port_ == kPortUart1 && !transport_.isUartTxAttached()) ||
         (arbiter_ && arbiter_->currentOwner() != ProtocolId::Quartermaster)) {
       destroyHub();
-      if (arbiter_) arbiter_->release(ProtocolId::Quartermaster);
+      if (arbiter_ && !hubCleanupPending()) arbiter_->release(ProtocolId::Quartermaster);
       return;
     }
     hub_->tick(now_ms);
