@@ -179,6 +179,19 @@ class ITransportHal {
   // USB-CDC host port open state (HWCDC::isConnected() / DTR).
   // Defaults to true so legacy host unit tests stay unaffected unless explicitly simulating disconnect.
   virtual bool isUsbHostConnected() const { return true; }
+
+  // Protocol-agnostic SYNC-2W v1 two-wire synchronous transport hooks (kPortUart1 only).
+  // Defaults preserve legacy host mocks and boards without SYNC-2W hardware backing.
+  virtual bool canEnterSync2w() const { return false; }
+  virtual bool enterSync2w() { return false; }
+  virtual void exitSync2w() {}
+  virtual bool isSync2wActive() const { return false; }
+  // Polls SYNC-2W hardware exit pulse flag, 30s frame heartbeat watchdog, and idle TX priming.
+  // Returns true if SYNC-2W just exited back to 115200 UART1 + QUIET_HIZ.
+  virtual bool pollSync2w(uint32_t now_ms) {
+    (void)now_ms;
+    return false;
+  }
 };
 
 class ISettingsHal {

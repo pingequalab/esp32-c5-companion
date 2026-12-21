@@ -14,6 +14,7 @@
 #include <stdint.h>
 
 #include "../core/promiscuous_ring.h"
+#include "../core/sync2w_codec.h"
 #include "../core/c5c_hal.h"
 
 namespace c5c {
@@ -83,11 +84,18 @@ class Esp32C5Hal : public IRadioHal,
   bool writeRawBytes(PortId port, const uint8_t* data, size_t len) override;
   void uartTxAttach() override;
   void uartTxDetach() override;
-  bool isUartTxAttached() const override { return uart_tx_attached_; }
+  bool isUartTxAttached() const override {
+    return uart_tx_attached_ || sync2w_active_.load(std::memory_order_acquire);
+  }
   void uartTxFlush() override;
   bool setPortBaudRate(PortId port, uint32_t baud_rate) override;
   uint32_t portBaudRate(PortId port) const override;
   bool isUsbHostConnected() const override;
+  bool canEnterSync2w() const override;
+  bool enterSync2w() override;
+  void exitSync2w() override;
+  bool isSync2wActive() const override;
+  bool pollSync2w(uint32_t now_ms) override;
 
   // ISettingsHal (NVS namespace "c5c", key "cfg_v2" + legacy individual LED migration)
   size_t loadBlob(void* out_buf, size_t max_len) override;
@@ -118,6 +126,11 @@ class Esp32C5Hal : public IRadioHal,
   static void onBleReset(int reason);
   static void onBleSync(void);
   static void bleHostTask(void* param);
+  static void onSync2wClkEdgeIsr(void* arg);
+  static void reloadGpspi2FrameIsr(const uint8_t frame[kC5cSync2wFrameBytes]);
+  static void parkGpspi2VirtualCsIsr();
+  static void forceTxPinHiZIsr();
+  void restoreUart1QuietHiz();
   void disablePromiscuousInternal();
   void ensureEspNowReady(const uint8_t peer_mac[6], uint8_t home_ch);
   void applyLedState(bool on);
@@ -153,6 +166,12 @@ class Esp32C5Hal : public IRadioHal,
   uint32_t led_ident_until_ms_;
   bool     usb_stall_active_;
   uint32_t usb_stall_until_ms_;
+
+  // Protocol-agnostic SYNC-2W v1 GPSPI2 non-DMA 64B zero-heap transport state
+  portMUX_TYPE      sync2w_mux_;
+  Sync2WireCodec    sync2w_codec_;
+  std::atomic<bool> sync2w_active_;
+  bool              sync2w_isr_attached_;
 
   // On-demand minimal passive NimBLE GAP Observer state (0 heap allocation when inactive)
   portMUX_TYPE       ble_mux_;

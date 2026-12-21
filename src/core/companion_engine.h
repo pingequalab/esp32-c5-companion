@@ -87,6 +87,11 @@ class CompanionEngine {
 
  private:
   static void onPromiscuousTrampoline(const PromiscuousFrame& frame, void* ctx);
+  bool handleSync2wControlLine(PortId port,
+                               const char* line,
+                               size_t len,
+                               bool port_was_attached);
+  void cleanupUart1AfterSync2wExit();
   void dispatchLine(PortId port, const char* line, size_t len);
   void applyDispatchEffect(PortId port,
                            IProtocolAdapter* adapter,

@@ -1,5 +1,7 @@
 #include "companion_engine.h"
 
+#include "sync2w_codec.h"
+
 namespace c5c {
 
 CompanionEngine::CompanionEngine(IRadioHal& radio_hal,
@@ -63,6 +65,9 @@ void CompanionEngine::begin() {
   updateEspNowArbitration();
 
   // Enforce QUIET_HIZ and default 115200 baud at boot on shared-bus Cap hardware
+  if (transport_.isSync2wActive()) {
+    transport_.exitSync2w();
+  }
 #if C5C_UART1_QUIET_HIZ
   transport_.uartTxDetach();
 #endif
@@ -218,13 +223,18 @@ void CompanionEngine::applyDispatchEffect(PortId port,
   }
 
   if (effect.request_quiet) {
-    transport_.uartTxFlush();
-    transport_.uartTxDetach();
-    restoreUartDefaultBaudIfNeeded();
-    if (raw_stream_owner_[kPortUart1] != nullptr) {
-      raw_stream_owner_[kPortUart1] = nullptr;
-      port_acc_[kPortUart1].reset();
+    if (transport_.isSync2wActive()) {
+      cleanupUart1AfterSync2wExit();
+      transport_.exitSync2w();
+    } else {
+      transport_.uartTxFlush();
+      transport_.uartTxDetach();
+      if (raw_stream_owner_[kPortUart1] != nullptr) {
+        raw_stream_owner_[kPortUart1] = nullptr;
+        port_acc_[kPortUart1].reset();
+      }
     }
+    restoreUartDefaultBaudIfNeeded();
   } else {
     if (port == kPortUart1 && transport_.isUartTxAttached() && (!is_raw_byte || exited_raw)) {
       transport_.uartTxFlush();
@@ -305,12 +315,149 @@ void CompanionEngine::feedBytes(PortId port, const uint8_t* data, size_t len) {
   }
 }
 
+void CompanionEngine::cleanupUart1AfterSync2wExit() {
+  if (raw_stream_owner_[kPortUart1] != nullptr) {
+    raw_stream_owner_[kPortUart1] = nullptr;
+  }
+  port_acc_[kPortUart1].reset();
+  if (active_session_ && active_session_port_ == kPortUart1) {
+    exitActiveSession(false);
+  }
+  updateEspNowArbitration();
+}
+
+bool CompanionEngine::handleSync2wControlLine(PortId port,
+                                              const char* line,
+                                              size_t len,
+                                              bool port_was_attached) {
+  uint8_t mode = 0U;
+  const Sync2wCmdParse parsed = Sync2WireCodec::parseControlCommand(line, len, &mode);
+  if (parsed == Sync2wCmdParse::NotSync2w) {
+    return false;
+  }
+
+  char ack[96];
+  if (port == kPortUsb) {
+    const size_t n = Sync2WireCodec::formatAckLine(ack, sizeof(ack), "err", "port");
+    if (n > 0U) {
+      transport_.writeLinePort(kPortUsb, ack, n);
+    }
+    return true;
+  }
+  if (port != kPortUart1) {
+    return true;
+  }
+
+  // Layer 3 & 4 QUIET_HIZ gate: malformed or bad-checksum #SYNC2W lines on detached UART1
+  // MUST be silently ignored without waking GPIO7 TX.
+  if (parsed != Sync2wCmdParse::Valid) {
+    if (port_was_attached) {
+      const char* reason =
+          (parsed == Sync2wCmdParse::InvalidChecksum) ? "csum" : "arg";
+      const size_t n = Sync2WireCodec::formatAckLine(ack, sizeof(ack), "err", reason);
+      if (n > 0U) {
+        transport_.writeLinePort(kPortUart1, ack, n);
+        if (!transport_.isSync2wActive()) {
+          transport_.uartTxFlush();
+        }
+      }
+    }
+    return true;
+  }
+
+  // Quietly ignore #SYNC2W,0*7E when already in QUIET_HIZ without mutating idle/USB standby state
+  if (mode == 0U && !transport_.isSync2wActive() && !port_was_attached) {
+    return true;
+  }
+
+  const uint32_t now = sys_.millisNow();
+  last_uart_cmd_ms_ = now;
+  last_radio_activity_ms_ = now;
+  if (!transport_.isUsbHostConnected()) {
+    usb_host_seen_ = false;
+    usb_disconnect_pending_ = false;
+  }
+  if (usb_closed_standby_) {
+    usb_closed_standby_ = false;
+  }
+
+  if (mode == 1U) {
+    if (transport_.isSync2wActive()) {
+      const size_t n = Sync2WireCodec::formatAckLine(ack, sizeof(ack), "ok", "1");
+      if (n > 0U) {
+        transport_.writeLinePort(kPortUart1, ack, n);
+      }
+      return true;
+    }
+
+    // Pre-check hardware SYNC-2W capability BEFORE emitting ok,1 so unsupported boards/hosts
+    // receive an unambiguous err,hw and never switch away from UART on a false ok,1.
+    if (!transport_.canEnterSync2w()) {
+      transport_.uartTxAttach();
+      const size_t err_len = Sync2WireCodec::formatAckLine(ack, sizeof(ack), "err", "hw");
+      if (err_len > 0U) {
+        transport_.writeLinePort(kPortUart1, ack, err_len);
+        transport_.uartTxFlush();
+      }
+      if (!port_was_attached) {
+        transport_.uartTxDetach();
+      }
+      return true;
+    }
+
+    transport_.uartTxAttach();
+    const size_t ok_len = Sync2WireCodec::formatAckLine(ack, sizeof(ack), "ok", "1");
+    if (ok_len > 0U) {
+      transport_.writeLinePort(kPortUart1, ack, ok_len);
+      transport_.uartTxFlush();
+    }
+    if (!transport_.enterSync2w()) {
+      // enterSync2w() rollback restores QUIET_HIZ -> re-attach TX explicitly so err,hw is emitted
+      transport_.uartTxAttach();
+      const size_t err_len = Sync2WireCodec::formatAckLine(ack, sizeof(ack), "err", "hw");
+      if (err_len > 0U) {
+        transport_.writeLinePort(kPortUart1, ack, err_len);
+        transport_.uartTxFlush();
+      }
+      if (!port_was_attached) {
+        transport_.uartTxDetach();
+      }
+      return true;
+    }
+    port_acc_[kPortUart1].reset();
+    return true;
+  }
+
+  // mode == 0U (#SYNC2W,0*7E): graceful downgrade to 115200 UART1 + QUIET_HIZ
+  if (transport_.isSync2wActive()) {
+    cleanupUart1AfterSync2wExit();
+    transport_.exitSync2w();
+    restoreUartDefaultBaudIfNeeded();
+    return true;
+  }
+  const size_t ok_len = Sync2WireCodec::formatAckLine(ack, sizeof(ack), "ok", "0");
+  if (ok_len > 0U) {
+    transport_.writeLinePort(kPortUart1, ack, ok_len);
+    transport_.uartTxFlush();
+  }
+  transport_.uartTxDetach();
+  return true;
+}
+
 void CompanionEngine::dispatchLine(PortId port, const char* line, size_t len) {
   const bool port_was_attached =
-      (port == kPortUart1) ? transport_.isUartTxAttached() : true;
+      (port == kPortUart1)
+          ? (transport_.isSync2wActive() || transport_.isUartTxAttached())
+          : true;
 
   if (active_session_ && !active_session_->isSessionActive()) {
     exitActiveSession();
+  }
+
+  // Protocol-agnostic SYNC-2W v1 transport upgrade/downgrade gate runs before protocol routing
+  // so all 5 protocols (and arbitrary compile-time subsets) work transparently over SYNC-2W.
+  if (handleSync2wControlLine(port, line, len, port_was_attached)) {
+    return;
   }
 
   const ProtocolId active_id =
@@ -421,6 +568,12 @@ void CompanionEngine::tick() {
   const uint32_t now = sys_.millisNow();
   const uint32_t disabled_mask = settings_.data().disabled_proto_mask;
 
+  // Poll SYNC-2W hardware exit pulse, 30s frame heartbeat watchdog, and idle TX priming
+  if (transport_.pollSync2w(now)) {
+    cleanupUart1AfterSync2wExit();
+    restoreUartDefaultBaudIfNeeded();
+  }
+
   // Drive non-blocking async scan state machine first so completed sweeps are consumed immediately
   radio_.tickSweep(now);
 
@@ -428,8 +581,8 @@ void CompanionEngine::tick() {
   (void)radio_.drainPromiscuousFrames(kC5cPromiscDrainBurst);
 
   // Auto-detach UART1 TX (QUIET_HIZ) & restore default 115200 baud after 30s idle
-  // unless an active UART1 adapter blocks idle quiet.
-  {
+  // unless an active UART1 adapter blocks idle quiet (SYNC-2W uses its own 30s frame watchdog).
+  if (!transport_.isSync2wActive()) {
     const bool need_quiet_check =
 #if C5C_UART1_QUIET_HIZ
         transport_.isUartTxAttached() ||

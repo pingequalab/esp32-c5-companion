@@ -10,12 +10,13 @@ mkdir -p "${OUT_DIR}"
 # Enable AddressSanitizer + UndefinedBehaviorSanitizer by default on host builds
 CXXFLAGS=(-std=c++17 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -fno-omit-frame-pointer)
 
-echo "==> [0/8] Declarative board config sync check"
+echo "==> [0/9] Declarative board config sync check"
 python3 "${GEN_BOARDS}" --check
 
 SRCS=(
   "${REPO_ROOT}/src/core/radio_core.cpp"
   "${REPO_ROOT}/src/core/serial_gate.cpp"
+  "${REPO_ROOT}/src/core/sync2w_codec.cpp"
   "${REPO_ROOT}/src/core/protocol_registry.cpp"
   "${REPO_ROOT}/src/core/radio_arbiter.cpp"
   "${REPO_ROOT}/src/core/settings_store.cpp"
@@ -40,6 +41,7 @@ ARCH_SRCS=(
 PROTO_ENGINE_SRCS=(
   "${REPO_ROOT}/src/core/radio_core.cpp"
   "${REPO_ROOT}/src/core/serial_gate.cpp"
+  "${REPO_ROOT}/src/core/sync2w_codec.cpp"
   "${REPO_ROOT}/src/core/protocol_registry.cpp"
   "${REPO_ROOT}/src/core/radio_arbiter.cpp"
   "${REPO_ROOT}/src/core/settings_store.cpp"
@@ -56,6 +58,7 @@ PROTO_ENGINE_SRCS=(
 MATRIX_SRCS=(
   "${REPO_ROOT}/src/core/radio_core.cpp"
   "${REPO_ROOT}/src/core/serial_gate.cpp"
+  "${REPO_ROOT}/src/core/sync2w_codec.cpp"
   "${REPO_ROOT}/src/core/protocol_registry.cpp"
   "${REPO_ROOT}/src/core/radio_arbiter.cpp"
   "${REPO_ROOT}/src/core/settings_store.cpp"
@@ -72,6 +75,7 @@ MATRIX_SRCS=(
 C5PV2_SRCS=(
   "${REPO_ROOT}/src/core/radio_core.cpp"
   "${REPO_ROOT}/src/core/serial_gate.cpp"
+  "${REPO_ROOT}/src/core/sync2w_codec.cpp"
   "${REPO_ROOT}/src/core/protocol_registry.cpp"
   "${REPO_ROOT}/src/core/radio_arbiter.cpp"
   "${REPO_ROOT}/src/core/settings_store.cpp"
@@ -83,6 +87,23 @@ C5PV2_SRCS=(
   "${REPO_ROOT}/src/protocols/protocol_bundle.cpp"
   "${REPO_ROOT}/src/core/companion_engine.cpp"
   "${REPO_ROOT}/tests/host/test_c5p_v2.cpp"
+)
+
+SYNC2W_SRCS=(
+  "${REPO_ROOT}/src/core/radio_core.cpp"
+  "${REPO_ROOT}/src/core/serial_gate.cpp"
+  "${REPO_ROOT}/src/core/sync2w_codec.cpp"
+  "${REPO_ROOT}/src/core/protocol_registry.cpp"
+  "${REPO_ROOT}/src/core/radio_arbiter.cpp"
+  "${REPO_ROOT}/src/core/settings_store.cpp"
+  "${REPO_ROOT}/src/protocols/proto_evil.cpp"
+  "${REPO_ROOT}/src/protocols/proto_qm.cpp"
+  "${REPO_ROOT}/src/protocols/proto_porkchop.cpp"
+  "${REPO_ROOT}/src/protocols/proto_c5p.cpp"
+  "${REPO_ROOT}/src/protocols/proto_marauder.cpp"
+  "${REPO_ROOT}/src/protocols/protocol_bundle.cpp"
+  "${REPO_ROOT}/src/core/companion_engine.cpp"
+  "${REPO_ROOT}/tests/host/test_sync2w.cpp"
 )
 
 # Resolve all target macros dynamically from boards/*.json
@@ -231,3 +252,13 @@ clang++ "${CXXFLAGS[@]}" \
   "${C5PV2_SRCS[@]}" \
   -o "${OUT_DIR}/test_c5p_v2_tx0"
 "${OUT_DIR}/test_c5p_v2_tx0"
+
+echo ""
+echo "==> [9/9] Host C++17 SYNC-2W v1 chaos, 4-layer gate, triple exit & 5-protocol passthrough suite"
+clang++ "${CXXFLAGS[@]}" \
+  -I"${REPO_ROOT}/src/core" \
+  -I"${REPO_ROOT}/src/protocols" \
+  -DC5C_TARGET_CARDPUTER_ADV_EXT_CAP_SCOUTCAP=1 \
+  "${SYNC2W_SRCS[@]}" \
+  -o "${OUT_DIR}/test_sync2w"
+"${OUT_DIR}/test_sync2w"

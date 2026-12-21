@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "promiscuous_ring.h"
+#include "sync2w_codec.h"
 #include "c5c_hal.h"
 
 namespace c5c {
@@ -160,6 +161,37 @@ class MockHal : public IRadioHal, public ITransportHal, public ISystemHal {
   std::vector<uint8_t>          raw_bytes_[kC5cMaxPorts];
   int                           uart_attach_calls_ = 0;
   int                           uart_detach_calls_ = 0;
+
+  // SYNC-2W v1 mock transport controls (defaults disabled so legacy tests stay unaffected)
+  bool           sync2w_supported_ = false;
+  bool           sync2w_enter_runtime_fail_ = false;
+  bool           sync2w_active_ = false;
+  uint64_t       sync2w_now_us_ = 0ULL;
+  int            sync2w_enter_calls_ = 0;
+  int            sync2w_exit_calls_ = 0;
+  int            sync2w_reload_calls_ = 0;
+  int            sync2w_park_cs_calls_ = 0;
+  int            sync2w_isr_hiz_calls_ = 0;
+  Sync2WireCodec sync2w_codec_;
+
+  Sync2wEdgeAction sync2wClockEdge(bool level_high, uint64_t now_us) {
+    sync2w_now_us_ = now_us;
+    const Sync2wEdgeAction act = sync2w_codec_.onClockEdgeIsr(level_high, now_us);
+    if (act == Sync2wEdgeAction::ReloadTxFrame) {
+      sync2w_reload_calls_++;
+    } else if (act == Sync2wEdgeAction::EnterDownlink) {
+      sync2w_park_cs_calls_++;
+    } else if (act == Sync2wEdgeAction::ExitToUart) {
+      sync2w_park_cs_calls_++;
+      sync2w_isr_hiz_calls_++;
+    }
+    return act;
+  }
+
+  int sync2wReadRxByte() {
+    if (!sync2w_active_) return -1;
+    return sync2w_codec_.dequeueRxByte();
+  }
 
   void clearOutputs() {
     usb_lines_.clear();
@@ -482,6 +514,14 @@ class MockHal : public IRadioHal, public ITransportHal, public ISystemHal {
       return true;
     }
     if (port == kPortUart1) {
+      if (sync2w_active_) {
+        const bool ok = sync2w_codec_.enqueueTxAtomic(
+            reinterpret_cast<const uint8_t*>(data), len);
+        if (ok && sync2w_codec_.tryPrimeIdleTxFrame(sync2w_now_us_)) {
+          sync2w_reload_calls_++;
+        }
+        return ok;
+      }
       if (!uart_tx_attached_) {
         return false;
       }
@@ -496,12 +536,22 @@ class MockHal : public IRadioHal, public ITransportHal, public ISystemHal {
   bool writeRawBytes(PortId port, const uint8_t* data, size_t len) override {
     if (port >= kC5cMaxPorts || !data) return false;
     if (port == kPortUsb && usb_backpressure_full_) return false;
-    if (port == kPortUart1 && !uart_tx_attached_) return false;
+    if (port == kPortUart1) {
+      if (sync2w_active_) {
+        const bool ok = sync2w_codec_.enqueueTxAtomic(data, len);
+        if (ok && sync2w_codec_.tryPrimeIdleTxFrame(sync2w_now_us_)) {
+          sync2w_reload_calls_++;
+        }
+        return ok;
+      }
+      if (!uart_tx_attached_) return false;
+    }
     raw_bytes_[port].insert(raw_bytes_[port].end(), data, data + len);
     return true;
   }
 
   void uartTxAttach() override {
+    if (sync2w_active_) return;
     if (!uart_tx_attached_) {
       uart_tx_attached_ = true;
       uart_attach_calls_++;
@@ -509,19 +559,23 @@ class MockHal : public IRadioHal, public ITransportHal, public ISystemHal {
   }
 
   void uartTxDetach() override {
+    if (sync2w_active_) return;
     if (uart_tx_attached_) {
       uart_tx_attached_ = false;
       uart_detach_calls_++;
     }
   }
 
-  bool isUartTxAttached() const override { return uart_tx_attached_; }
-  void uartTxFlush() override { uart_flush_calls_++; }
+  bool isUartTxAttached() const override { return uart_tx_attached_ || sync2w_active_; }
+  void uartTxFlush() override {
+    if (sync2w_active_) return;
+    uart_flush_calls_++;
+  }
   bool setPortBaudRate(PortId port, uint32_t baud_rate) override {
     if (port == kPortUsb) {
       return true;
     }
-    if (port != kPortUart1) {
+    if (port != kPortUart1 || sync2w_active_) {
       return false;
     }
     if (fail_baud_change_ || baud_rate < kC5cUartMinBaud || baud_rate > kC5cUartMaxBaud) {
@@ -537,6 +591,57 @@ class MockHal : public IRadioHal, public ITransportHal, public ISystemHal {
     return (port == kPortUart1) ? uart1_baud_ : 0U;
   }
   bool isUsbHostConnected() const override { return usb_host_connected_; }
+
+  bool canEnterSync2w() const override { return sync2w_supported_; }
+
+  bool enterSync2w() override {
+    if (!sync2w_supported_) return false;
+    if (sync2w_enter_runtime_fail_) {
+      // Mirror Esp32C5Hal rollback behavior: restores QUIET_HIZ (uart_tx_attached_ = false)
+#if C5C_UART1_QUIET_HIZ
+      uart_tx_attached_ = false;
+#endif
+      return false;
+    }
+    if (sync2w_active_) return true;
+    sync2w_enter_calls_++;
+    sync2w_active_ = true;
+    uart_tx_attached_ = false;
+    sync2w_now_us_ = static_cast<uint64_t>(now_ms_) * 1000ULL;
+    sync2w_codec_.reset(sync2w_now_us_);
+    sync2w_reload_calls_++;
+    return true;
+  }
+
+  void exitSync2w() override {
+    if (!sync2w_active_) return;
+    sync2w_exit_calls_++;
+    sync2w_active_ = false;
+    uart1_baud_ = kC5cUartDefaultBaud;
+#if C5C_UART1_QUIET_HIZ
+    uart_tx_attached_ = false;
+#else
+    uart_tx_attached_ = true;
+#endif
+  }
+
+  bool isSync2wActive() const override { return sync2w_active_; }
+
+  bool pollSync2w(uint32_t now_ms) override {
+    if (!sync2w_active_) return false;
+    const uint64_t now_us = static_cast<uint64_t>(now_ms) * 1000ULL;
+    if (now_us > sync2w_now_us_) {
+      sync2w_now_us_ = now_us;
+    }
+    if (sync2w_codec_.isExitRequested() || sync2w_codec_.checkWatchdogExpired(sync2w_now_us_)) {
+      exitSync2w();
+      return true;
+    }
+    if (sync2w_codec_.tryPrimeIdleTxFrame(sync2w_now_us_)) {
+      sync2w_reload_calls_++;
+    }
+    return false;
+  }
 
   // ISystemHal
   uint32_t millisNow() const override { return now_ms_; }
