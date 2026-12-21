@@ -93,7 +93,7 @@ class Esp32C5Hal : public IRadioHal,
   void uartTxAttach() override;
   void uartTxDetach() override;
   bool isUartTxAttached() const override {
-    return uart_tx_attached_ || sync2w_active_.load(std::memory_order_acquire);
+    return uart_tx_attached_ || loadSync2wActive();
   }
   void uartTxFlush() override;
   bool setPortBaudRate(PortId port, uint32_t baud_rate) override;
@@ -147,6 +147,15 @@ class Esp32C5Hal : public IRadioHal,
   static void reloadGpspi2FrameIsr(const uint8_t frame[kC5cSync2wFrameBytes]);
   static void parkGpspi2VirtualCsIsr();
   static void forceTxPinHiZIsr();
+  __attribute__((always_inline)) inline bool loadSync2wActive() const {
+    return __atomic_load_n(&sync2w_active_, __ATOMIC_ACQUIRE) != 0U;
+  }
+  __attribute__((always_inline)) inline void storeSync2wActive(bool active) {
+    __atomic_store_n(&sync2w_active_, active ? 1U : 0U, __ATOMIC_RELEASE);
+  }
+  __attribute__((always_inline)) inline bool exchangeSync2wActive(bool active) {
+    return __atomic_exchange_n(&sync2w_active_, active ? 1U : 0U, __ATOMIC_ACQ_REL) != 0U;
+  }
   void restoreUart1QuietHiz();
   void disablePromiscuousInternal();
   void ensureEspNowReady(const uint8_t peer_mac[6], uint8_t home_ch);
@@ -187,11 +196,13 @@ class Esp32C5Hal : public IRadioHal,
   bool     usb_stall_active_;
   uint32_t usb_stall_until_ms_;
 
-  // Protocol-agnostic SYNC-2W v1 GPSPI2 non-DMA 64B zero-heap transport state
-  portMUX_TYPE      sync2w_mux_;
-  Sync2WireCodec    sync2w_codec_;
-  std::atomic<bool> sync2w_active_;
-  bool              sync2w_isr_attached_;
+  // Protocol-agnostic SYNC-2W v2 GPSPI2 non-DMA 64B zero-heap transport state.
+  // sync2w_active_ uses 4B-aligned volatile uint32_t + inline GCC __atomic_* builtins so
+  // -Os never emits an out-of-line .flash.text std::atomic<bool>::load call inside GPIO ISR.
+  portMUX_TYPE                 sync2w_mux_;
+  Sync2WireCodec               sync2w_codec_;
+  alignas(4) volatile uint32_t sync2w_active_;
+  bool                         sync2w_isr_attached_;
 
   // On-demand minimal passive NimBLE GAP Observer state (0 heap allocation when inactive)
   portMUX_TYPE       ble_mux_;

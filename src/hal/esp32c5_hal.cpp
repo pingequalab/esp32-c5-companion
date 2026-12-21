@@ -208,7 +208,7 @@ Esp32C5Hal::Esp32C5Hal()
       usb_stall_until_ms_(0),
       sync2w_mux_(portMUX_INITIALIZER_UNLOCKED),
       sync2w_codec_(),
-      sync2w_active_(false),
+      sync2w_active_(0U),
       sync2w_isr_attached_(false),
       ble_mux_(portMUX_INITIALIZER_UNLOCKED),
       ble_ring_(nullptr),
@@ -313,7 +313,7 @@ void Esp32C5Hal::begin() {
 
 uint32_t Esp32C5Hal::consumePortRxErrorCount(PortId port) {
   if (port == kPortUart1) {
-    if (sync2w_active_.load(std::memory_order_acquire)) {
+    if (loadSync2wActive()) {
       return 0U;
     }
     return g_uart1_rx_err_count.exchange(0U, std::memory_order_acq_rel);
@@ -330,7 +330,7 @@ int Esp32C5Hal::readPortByte(PortId port) {
     return Serial.available() ? Serial.read() : -1;
   }
   if (port == kPortUart1) {
-    if (sync2w_active_.load(std::memory_order_acquire)) {
+    if (loadSync2wActive()) {
       portENTER_CRITICAL(&sync2w_mux_);
       const int b = sync2w_codec_.dequeueRxByte();
       portEXIT_CRITICAL(&sync2w_mux_);
@@ -1199,14 +1199,11 @@ bool Esp32C5Hal::writeBytesPort(PortId port, const uint8_t* data, size_t len) {
   }
 
   if (port == kPortUart1) {
-    // kPortUart1: write strictly to SYNC-2W TX ring or UART1 (never cross-write to USB-CDC!)
-    if (sync2w_active_.load(std::memory_order_acquire)) {
+    // kPortUart1: write strictly to SYNC-2W TX ring or UART1 (never cross-write to USB-CDC!).
+    // Hardware GPSPI2 FIFO is loaded exclusively inside onSync2wClkEdgeIsr() falling edges.
+    if (loadSync2wActive()) {
       portENTER_CRITICAL(&sync2w_mux_);
-      const uint64_t now_us = static_cast<uint64_t>(esp_timer_get_time());
       const bool ok = sync2w_codec_.enqueueTxAtomic(data, len);
-      if (ok && sync2w_codec_.tryPrimeIdleTxFrame(now_us)) {
-        reloadGpspi2FrameIsr(sync2w_codec_.activeTxFrame());
-      }
       portEXIT_CRITICAL(&sync2w_mux_);
       return ok;
     }
@@ -1232,7 +1229,7 @@ bool Esp32C5Hal::writeRawBytes(PortId port, const uint8_t* data, size_t len) {
 }
 
 void Esp32C5Hal::uartTxAttach() {
-  if (sync2w_active_.load(std::memory_order_acquire)) return;
+  if (loadSync2wActive()) return;
   if (uart_tx_attached_) return;
   if (!uart1_.setPins(C5C_UART1_RX_PIN, C5C_UART1_TX_PIN)) return;
   delayMicroseconds(200);
@@ -1240,7 +1237,7 @@ void Esp32C5Hal::uartTxAttach() {
 }
 
 void Esp32C5Hal::uartTxDetach() {
-  if (sync2w_active_.load(std::memory_order_acquire)) return;
+  if (loadSync2wActive()) return;
 #if C5C_UART1_QUIET_HIZ
   if (!uart_tx_attached_) return;
   uart1_.flush(true);
@@ -1250,7 +1247,7 @@ void Esp32C5Hal::uartTxDetach() {
 }
 
 void Esp32C5Hal::uartTxFlush() {
-  if (sync2w_active_.load(std::memory_order_acquire)) return;
+  if (loadSync2wActive()) return;
   if (uart_tx_attached_) {
     uart1_.flush(true);
   }
@@ -1263,7 +1260,7 @@ bool Esp32C5Hal::setPortBaudRate(PortId port, uint32_t baud_rate) {
   if (port != kPortUart1) {
     return false;
   }
-  if (sync2w_active_.load(std::memory_order_acquire)) {
+  if (loadSync2wActive()) {
     return false;
   }
   if (baud_rate < kC5cUartMinBaud || baud_rate > kC5cUartMaxBaud) {
@@ -1356,7 +1353,7 @@ void IRAM_ATTR Esp32C5Hal::reloadGpspi2FrameIsr(const uint8_t frame[kC5cSync2wFr
 
 void IRAM_ATTR Esp32C5Hal::onSync2wClkEdgeIsr(void* arg) {
   auto* self = static_cast<Esp32C5Hal*>(arg);
-  if (!self || !self->sync2w_active_.load(std::memory_order_acquire)) {
+  if (!self || !self->loadSync2wActive()) {
     return;
   }
   const bool level_high =
@@ -1384,7 +1381,7 @@ bool Esp32C5Hal::canEnterSync2w() const {
 }
 
 bool Esp32C5Hal::enterSync2w() {
-  if (sync2w_active_.load(std::memory_order_acquire)) {
+  if (loadSync2wActive()) {
     return true;
   }
   if (!canEnterSync2w()) {
@@ -1451,12 +1448,12 @@ bool Esp32C5Hal::enterSync2w() {
   sync2w_isr_attached_ = false;
   esp_err_t isr_err = gpio_install_isr_service(ESP_INTR_FLAG_IRAM);
   if (isr_err != ESP_OK && isr_err != ESP_ERR_INVALID_STATE) {
-    sync2w_active_.store(true, std::memory_order_release);
+    storeSync2wActive(true);
     exitSync2w();
     return false;
   }
 
-  sync2w_active_.store(true, std::memory_order_release);
+  storeSync2wActive(true);
   gpio_set_intr_type(rx_pin, GPIO_INTR_ANYEDGE);
   if (gpio_isr_handler_add(rx_pin, &Esp32C5Hal::onSync2wClkEdgeIsr, this) != ESP_OK) {
     exitSync2w();
@@ -1468,7 +1465,7 @@ bool Esp32C5Hal::enterSync2w() {
 }
 
 void Esp32C5Hal::exitSync2w() {
-  if (!sync2w_active_.exchange(false, std::memory_order_acq_rel)) {
+  if (!exchangeSync2wActive(false)) {
     return;
   }
 
@@ -1497,12 +1494,12 @@ void Esp32C5Hal::exitSync2w() {
 }
 
 bool Esp32C5Hal::isSync2wActive() const {
-  return sync2w_active_.load(std::memory_order_acquire);
+  return loadSync2wActive();
 }
 
 bool Esp32C5Hal::pollSync2w(uint32_t now_ms) {
   (void)now_ms;
-  if (!sync2w_active_.load(std::memory_order_acquire)) {
+  if (!loadSync2wActive()) {
     return false;
   }
   const uint64_t now_us = static_cast<uint64_t>(esp_timer_get_time());
@@ -1510,8 +1507,6 @@ bool Esp32C5Hal::pollSync2w(uint32_t now_ms) {
   portENTER_CRITICAL(&sync2w_mux_);
   if (sync2w_codec_.isExitRequested() || sync2w_codec_.checkWatchdogExpired(now_us)) {
     need_exit = true;
-  } else if (sync2w_codec_.tryPrimeIdleTxFrame(now_us)) {
-    reloadGpspi2FrameIsr(sync2w_codec_.activeTxFrame());
   }
   portEXIT_CRITICAL(&sync2w_mux_);
 

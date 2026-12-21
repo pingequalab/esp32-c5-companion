@@ -70,8 +70,8 @@ static constexpr uint8_t  kC5pV2MaxFrmErrs          = 8U;
 static constexpr uint32_t kC5pV2TxMaxLeaseMs        = 3000U;
 static constexpr uint8_t  kC5pV2TxMaxFps            = 20U;
 
-// SYNC-2W v1 protocol-agnostic two-wire synchronous transport timings & static bounds
-static constexpr uint8_t  kC5cSync2wProtoVer        = 1U;
+// SYNC-2W v2 protocol-agnostic two-wire synchronous transport timings & static bounds
+static constexpr uint8_t  kC5cSync2wProtoVer        = 2U;
 static constexpr uint8_t  kC5cSync2wUplinkMagic     = 0xA5U;
 static constexpr uint8_t  kC5cSync2wEmptyMagic      = 0x00U;
 static constexpr uint8_t  kC5cSync2wDownlinkMagic   = 0x5AU;
@@ -82,16 +82,20 @@ static constexpr size_t   kC5cSync2wMaxDlFrameBytes = 69U;   // 1(magic)+1(seq)+
 static constexpr size_t   kC5cSync2wTxRingCap       = 2048U; // Power-of-two static TX ring (0 heap)
 static constexpr size_t   kC5cSync2wRxRingCap       = 512U;  // Power-of-two static RX ring (0 heap)
 static constexpr uint32_t kC5cSync2wWatchdogMs      = 30000U;
-static constexpr uint32_t kC5cSync2wIdlePrimeGapUs  = 50U;
 static constexpr uint32_t kC5cSync2wClkMaxUs        = 110U;
 static constexpr uint32_t kC5cSync2wAckMinUs        = 160U;
 static constexpr uint32_t kC5cSync2wAckMaxUs        = 340U;
+static constexpr uint32_t kC5cSync2wAckDataGapMinUs = 15U;
+static constexpr uint32_t kC5cSync2wAckDataGapMaxUs = 250U;
 static constexpr uint32_t kC5cSync2wEnterDlMinUs    = 450U;
 static constexpr uint32_t kC5cSync2wEnterDlMaxUs    = 720U;
 static constexpr uint32_t kC5cSync2wNakMinUs        = 900U;
 static constexpr uint32_t kC5cSync2wNakMaxUs        = 1600U;
 static constexpr uint32_t kC5cSync2wExitMinUs       = 3000U;
-static constexpr uint32_t kC5cSync2wDlBit0MinUs     = 3U;
-static constexpr uint32_t kC5cSync2wDlBit0MaxUs     = 18U;
+static constexpr uint8_t  kC5cSync2wExitPulseCount  = 3U;
+static constexpr uint32_t kC5cSync2wExitGapMinUs    = 40U;
+static constexpr uint32_t kC5cSync2wExitGapMaxUs    = 2000U;
+static constexpr uint32_t kC5cSync2wDlBit0MinUs     = 2U;
+static constexpr uint32_t kC5cSync2wDlBit0MaxUs     = 22U;
 static constexpr uint32_t kC5cSync2wDlBit1MinUs     = 26U;
-static constexpr uint32_t kC5cSync2wDlBit1MaxUs     = 65U;
+static constexpr uint32_t kC5cSync2wDlBit1MaxUs     = 115U;

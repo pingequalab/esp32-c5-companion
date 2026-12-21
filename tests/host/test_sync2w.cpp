@@ -4,7 +4,9 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <atomic>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "companion_engine.h"
@@ -41,7 +43,8 @@ static bool verifyNmeaLineChecksum(const std::string& line) {
   return line[star + 1U] == hex[0] && line[star + 2U] == hex[1];
 }
 
-// Host-side SYNC-2W pulse & wire simulator driving MockHal::sync2wClockEdge()
+// Host-side SYNC-2W v2 pulse & wire simulator driving MockHal::sync2wClockEdge()
+// and shifting real bits out of MockHal's simulated 64B GPSPI2 FIFO.
 struct Sync2wHostSim {
   MockHal& hal;
   CompanionEngine& engine;
@@ -54,23 +57,47 @@ struct Sync2wHostSim {
 
   void syncNowMs() {
     hal.now_ms_ = static_cast<uint32_t>(t_us / 1000ULL);
+    std::lock_guard<std::mutex> lock(hal.sync2w_mux_);
     hal.sync2w_now_us_ = t_us;
   }
 
-  void emitPulse(uint32_t high_us, uint32_t low_gap_us = 12U) {
-    hal.sync2wClockEdge(true, t_us);
+  Sync2wEdgeAction emitPulse(uint32_t high_us, uint32_t low_gap_us = 20U) {
+    (void)hal.sync2wClockEdge(true, t_us);
     t_us += high_us;
-    hal.sync2wClockEdge(false, t_us);
+    const Sync2wEdgeAction act = hal.sync2wClockEdge(false, t_us);
     t_us += low_gap_us;
     syncNowMs();
+    return act;
   }
 
-  void clockUplinkBits(size_t bits, uint32_t half_us = 4U) {
-    for (size_t i = 0U; i < bits; ++i) {
-      hal.sync2wClockEdge(true, t_us);
+  void emitDualAckData(uint32_t high_us = 210U, uint32_t inter_gap_us = 40U, uint32_t tail_low_us = 20U) {
+    (void)emitPulse(high_us, inter_gap_us);
+    (void)emitPulse(high_us, tail_low_us);
+  }
+
+  void emitTripleExit(uint32_t high_us = 4500U, uint32_t gap1_us = 120U, uint32_t gap2_us = 120U) {
+    (void)emitPulse(high_us, gap1_us);
+    (void)emitPulse(high_us, gap2_us);
+    (void)emitPulse(high_us, 20U);
+  }
+
+  uint8_t clockReadByte(uint32_t half_us = 4U) {
+    uint8_t val = 0U;
+    for (int b = 7; b >= 0; --b) {
+      uint8_t bit = 0U;
+      (void)hal.sync2wClockEdge(true, t_us, &bit);
       t_us += half_us;
-      hal.sync2wClockEdge(false, t_us);
+      (void)hal.sync2wClockEdge(false, t_us);
       t_us += half_us;
+      val = static_cast<uint8_t>((val << 1U) | (bit & 1U));
+    }
+    syncNowMs();
+    return val;
+  }
+
+  void clockReadBytes(uint8_t* out, size_t nbytes, uint32_t half_us = 4U) {
+    for (size_t i = 0U; i < nbytes; ++i) {
+      out[i] = clockReadByte(half_us);
     }
     t_us += 12U;
     syncNowMs();
@@ -96,29 +123,29 @@ struct Sync2wHostSim {
     assert(flen == 5U + len);
 
     // Enter downlink sub-state (560 us pulse)
-    emitPulse(560U, 20U);
+    (void)emitPulse(560U, 20U);
     assert(hal.sync2w_codec_.state() == Sync2wState::DownlinkPwm);
 
     if (inject_preempt_restart) {
-      // Send a partial prefix + one OS-preempted distorted pulse (95 us), then RESTART_DOWNLINK
+      // Send a partial prefix + one OS-preempted distorted pulse (135 us dead-band), then RESTART_DOWNLINK
       const size_t partial_bytes = (flen > 2U) ? 2U : 1U;
       for (size_t i = 0U; i < partial_bytes; ++i) {
         for (int b = 7; b >= 0; --b) {
-          emitPulse(((frame[i] >> b) & 1U) ? 38U : 8U, 10U);
+          (void)emitPulse(((frame[i] >> b) & 1U) ? 38U : 8U, 10U);
         }
       }
-      emitPulse(95U, 15U);   // Distorted pulse inside dead band (66..159 us)
-      emitPulse(560U, 20U);  // RESTART_DOWNLINK clears partial & malformed flag
+      (void)emitPulse(135U, 15U);  // Distorted pulse inside v2 dead band (116..159 us)
+      (void)emitPulse(560U, 20U);  // RESTART_DOWNLINK clears partial & malformed flag
       assert(hal.sync2w_codec_.state() == Sync2wState::DownlinkPwm);
     }
 
     for (size_t i = 0U; i < flen; ++i) {
       for (int b = 7; b >= 0; --b) {
-        emitPulse(((frame[i] >> b) & 1U) ? 38U : 8U, 10U);
+        (void)emitPulse(((frame[i] >> b) & 1U) ? 38U : 8U, 10U);
       }
     }
-    // COMMIT (220 us)
-    emitPulse(220U, 20U);
+    // COMMIT (220 us) -> returns to UplinkSpi and synchronously reloads GPSPI2 in ISR
+    (void)emitPulse(220U, 20U);
     assert(hal.sync2w_codec_.state() == Sync2wState::UplinkSpi);
     return seq;
   }
@@ -136,29 +163,45 @@ struct Sync2wHostSim {
     }
   }
 
-  // Pulls all currently queued uplink bytes via 64B frames + ACK_NEXT
+  // Pulls all currently queued uplink bytes strictly via synchronous ISR reloads:
+  // - 0x00 fast-empty frame (8 clocks) + single ACK pulse primes any newly queued TX bytes
+  // - 0xA5 ACK-only frame (512 clocks) + single ACK pulse
+  // - 0xA5 data frame (512 clocks) + dual-pulse ACK_DATA (2x 210us, 40us gap)
   std::string drainUplinkString(size_t max_frames = 128U) {
     std::string out;
+    bool saw_empty_once = false;
     for (size_t i = 0U; i < max_frames; ++i) {
-      // Allow >=50us bus quiet gap so idle empty frame primes if TX ring just received bytes
-      t_us += 60U;
+      t_us += 20U;
       syncNowMs();
       engine.tick();
-      uint8_t wire[kC5cSync2wFrameBytes];
-      memcpy(wire, hal.sync2w_codec_.activeTxFrame(), sizeof(wire));
+
+      uint8_t wire[kC5cSync2wFrameBytes]{};
+      wire[0] = clockReadByte();
+      if (wire[0] == kC5cSync2wEmptyMagic) {
+        t_us += 12U;
+        // Single-pulse ACK on empty frame synchronously loads newly queued TX ring bytes in ISR
+        (void)emitPulse(210U, 20U);
+        if (saw_empty_once && hal.sync2w_codec_.activeFrameIsEmpty() &&
+            hal.sync2w_codec_.txAvailable() == 0U) {
+          break;
+        }
+        saw_empty_once = true;
+        continue;
+      }
+      saw_empty_once = false;
+      clockReadBytes(wire + 1U, kC5cSync2wFrameBytes - 1U);
       Sync2wUplinkMeta meta{};
       const bool ok = Sync2WireCodec::decodeUplinkFrame(wire, &meta);
       assert(ok);
-      if (meta.is_empty_fast) {
-        clockUplinkBits(8U);
-        break;
-      }
-      clockUplinkBits(512U);
+      assert(meta.version == kC5cSync2wProtoVer && kC5cSync2wProtoVer == 2U);
       if (meta.payload_len > 0U) {
         out.append(reinterpret_cast<const char*>(wire + 5U), meta.payload_len);
+        emitDualAckData(210U, 40U, 20U);
+      } else {
+        (void)emitPulse(210U, 20U);
       }
-      emitPulse(220U, 15U);  // ACK_NEXT
-      if ((meta.flags & kSync2wFlagMoreTx) == 0U && hal.sync2w_codec_.activeFrameIsEmpty()) {
+      if ((meta.flags & kSync2wFlagMoreTx) == 0U && hal.sync2w_codec_.activeFrameIsEmpty() &&
+          hal.sync2w_codec_.txAvailable() == 0U) {
         break;
       }
     }
@@ -291,7 +334,27 @@ static void test_control_command_4_layer_gate() {
   assert(idem_reply.find("@A,0,SYNC2W,ok,1*") == 0U);
   assert(verifyNmeaLineChecksum(idem_reply));
 
-  printf("PASS: test_control_command_4_layer_gate\n");
+  // Protocol version mismatch guard: kC5cSync2wProtoVer MUST be 2; v1/v3 frames with valid CRC fail fast
+  static_assert(kC5cSync2wProtoVer == 2U, "SYNC-2W v2 must stamp ver_flags high nibble = 2");
+  for (uint8_t bad_ver : {0U, 1U, 3U, 15U}) {
+    uint8_t bad_ver_frame[kC5cSync2wFrameBytes]{};
+    bad_ver_frame[0] = kC5cSync2wUplinkMagic;
+    bad_ver_frame[1] = static_cast<uint8_t>((bad_ver << 4U) | 0x01U);
+    bad_ver_frame[2] = 7U;
+    bad_ver_frame[3] = 3U;
+    bad_ver_frame[4] = 2U;
+    bad_ver_frame[5] = 'O';
+    bad_ver_frame[6] = 'K';
+    const uint16_t crc = Sync2WireCodec::crc16Ccitt(bad_ver_frame, kC5cSync2wFrameBytes - 2U);
+    bad_ver_frame[kC5cSync2wFrameBytes - 2U] = static_cast<uint8_t>((crc >> 8U) & 0xFFU);
+    bad_ver_frame[kC5cSync2wFrameBytes - 1U] = static_cast<uint8_t>(crc & 0xFFU);
+    Sync2wUplinkMeta bad_meta{};
+    assert(!Sync2WireCodec::decodeUplinkFrame(bad_ver_frame, &bad_meta));
+    assert(bad_meta.version == bad_ver && !bad_meta.crc_ok);
+  }
+
+  printf("PASS: test_control_command_4_layer_gate (ver=%u mismatch fail-fast verified)\n",
+         static_cast<unsigned>(kC5cSync2wProtoVer));
 }
 
 // ---------------------------------------------------------------------------
@@ -383,10 +446,6 @@ static void test_1mb_chaos_uplink_and_downlink_recovery() {
       tx_enqueued += chunk;
     }
 
-    // Opportunistically prime from idle empty frame after 60 us quiet gap
-    t_us += 60U;
-    (void)codec.tryPrimeIdleTxFrame(t_us);
-
     // Periodically inject high-speed coalesced rising edges (including >3000us total multi-edge
     // burst where repeated rising edges keep refreshing rise_us_, never mis-triggering EXIT/ACK)
     if ((frame_iters % 47U) == 0U) {
@@ -397,10 +456,10 @@ static void test_1mb_chaos_uplink_and_downlink_recovery() {
         injected_coalesced++;
       }
       t_us += 220U;
-      // Falling edge after tainted burst -> MUST return None (neither ACK_NEXT nor EXIT_TO_UART!)
+      // Falling edge after tainted burst -> MUST return None (neither ACK nor EXIT_TO_UART!)
       assert(codec.onClockEdgeIsr(false, t_us) == Sync2wEdgeAction::None);
       assert(codec.state() == Sync2wState::UplinkSpi);
-      t_us += 15U;
+      t_us += 20U;
     }
 
     // Periodically interleave full-duplex downlink frames (0B heartbeat + random 1..48B, 10% preempt)
@@ -418,26 +477,29 @@ static void test_1mb_chaos_uplink_and_downlink_recovery() {
 
       // 10% chance of OS preemption mid-downlink requiring RESTART_DOWNLINK (560 us)
       const bool do_preempt = ((rng.next() % 10U) == 0U);
-      assert(emitPulse(560U, 15U) == Sync2wEdgeAction::EnterDownlink);
+      assert(emitPulse(560U, 20U) == Sync2wEdgeAction::EnterDownlink);
       if (do_preempt) {
         for (size_t i = 0U; i < 3U && i < dl_flen; ++i) {
           for (int b = 7; b >= 0; --b) {
             assert(emitPulse(((dl_wire[i] >> b) & 1U) ? 38U : 8U, 8U) == Sync2wEdgeAction::None);
           }
         }
-        // OS preempted pulse (90 us) inside dead band -> taints frame
-        assert(emitPulse(90U, 10U) == Sync2wEdgeAction::None);
+        // OS preempted pulse (135 us) inside v2 dead band (116..159 us) -> taints frame
+        assert(emitPulse(135U, 12U) == Sync2wEdgeAction::None);
         // Host detects preemption via perf_counter_ns & sends RESTART_DOWNLINK (560 us)
-        assert(emitPulse(560U, 15U) == Sync2wEdgeAction::None);
+        assert(emitPulse(560U, 20U) == Sync2wEdgeAction::None);
         injected_dl_restarts++;
       }
 
+      // Exercise widened v2 downlink jitter tolerances across real stream (2..22 us & 26..115 us)
+      const uint32_t bit0_w = 2U + (rng.next() % 21U);   // 2..22 us
+      const uint32_t bit1_w = 26U + (rng.next() % 90U);  // 26..115 us
       for (size_t i = 0U; i < dl_flen; ++i) {
         for (int b = 7; b >= 0; --b) {
-          assert(emitPulse(((dl_wire[i] >> b) & 1U) ? 38U : 8U, 8U) == Sync2wEdgeAction::None);
+          assert(emitPulse(((dl_wire[i] >> b) & 1U) ? bit1_w : bit0_w, 8U) == Sync2wEdgeAction::None);
         }
       }
-      assert(emitPulse(220U, 15U) == Sync2wEdgeAction::ReloadTxFrame);
+      assert(emitPulse(220U, 20U) == Sync2wEdgeAction::ReloadTxFrame);
       assert(codec.hasRxAckSeq() && codec.lastRxAckSeq() == this_seq);
 
       expected_rx.insert(expected_rx.end(), dl_payload, dl_payload + dl_len);
@@ -448,13 +510,13 @@ static void test_1mb_chaos_uplink_and_downlink_recovery() {
 
       // Occasionally simulate missed uplink ACK by resending exact same dl_seq -> must dedup!
       if ((frame_iters % 332U) == 0U) {
-        assert(emitPulse(560U, 15U) == Sync2wEdgeAction::EnterDownlink);
+        assert(emitPulse(560U, 20U) == Sync2wEdgeAction::EnterDownlink);
         for (size_t i = 0U; i < dl_flen; ++i) {
           for (int b = 7; b >= 0; --b) {
             assert(emitPulse(((dl_wire[i] >> b) & 1U) ? 38U : 8U, 8U) == Sync2wEdgeAction::None);
           }
         }
-        assert(emitPulse(220U, 15U) == Sync2wEdgeAction::ReloadTxFrame);
+        assert(emitPulse(220U, 20U) == Sync2wEdgeAction::ReloadTxFrame);
         assert(codec.dequeueRxByte() == -1);  // Idempotent: 0 duplicate bytes written
         Sync2wUplinkMeta dup_meta{};
         assert(Sync2WireCodec::decodeUplinkFrame(codec.activeTxFrame(), &dup_meta));
@@ -472,6 +534,7 @@ static void test_1mb_chaos_uplink_and_downlink_recovery() {
     for (int c = 0; c < 8; ++c) {
       assert(emitPulse(4U, 4U) == Sync2wEdgeAction::None);
     }
+    t_us += 16U;
 
     // Inject 5% random bit-flip channel corruption on uplink frame (including byte 0 magic flips)
     const bool flip = ((rng.next() % 20U) == 0U);
@@ -489,20 +552,27 @@ static void test_1mb_chaos_uplink_and_downlink_recovery() {
     const bool ok = Sync2WireCodec::decodeUplinkFrame(wire, &meta);
     if (!ok) {
       // CRC error -> host issues NAK_RETRY (1150 us); tx_seq must NOT advance!
-      assert(emitPulse(1150U, 15U) == Sync2wEdgeAction::ReloadTxFrame);
+      assert(emitPulse(1150U, 20U) == Sync2wEdgeAction::ReloadTxFrame);
       assert(codec.currentTxSeq() == expected_tx_seq);
       frame_iters++;
       continue;
     }
 
     if (!meta.is_empty_fast && meta.payload_len > 0U) {
+      assert(meta.version == 2U);
       assert(meta.tx_seq == expected_tx_seq);
       received_tx.insert(received_tx.end(), wire + 5U, wire + 5U + meta.payload_len);
       expected_tx_seq = static_cast<uint8_t>(expected_tx_seq + 1U);
+      // SYNC-2W v2 dual-pulse ACK_DATA (2x 160..340 us, low gap 15..250 us)
+      const uint32_t gap_us = 15U + (rng.next() % 236U);  // 15..250 us inclusive
+      assert(emitPulse(210U, gap_us) == Sync2wEdgeAction::ReloadTxFrame);
+      assert(codec.isDataAckArmed());
+      assert(emitPulse(210U, 20U) == Sync2wEdgeAction::ReloadTxFrame);
+      assert(!codec.isDataAckArmed());
+    } else {
+      // Empty 0x00 and ACK-only frames stay single-pulse ACK
+      assert(emitPulse(210U, 20U) == Sync2wEdgeAction::ReloadTxFrame);
     }
-
-    // Host sends ACK_NEXT (220 us)
-    assert(emitPulse(220U, 15U) == Sync2wEdgeAction::ReloadTxFrame);
     frame_iters++;
   }
 
@@ -524,12 +594,20 @@ static void test_1mb_chaos_uplink_and_downlink_recovery() {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Fast empty 0x00 shortcut, 50us idle prime guard, TX/RX atomic backpressure & DL CRC error
+// 3. Fast empty 0x00 shortcut, ISR-only synchronous reload (0 async loop reload) & DL malformed
 // ---------------------------------------------------------------------------
 static void test_fast_empty_prime_guard_and_backpressure() {
-  Sync2WireCodec codec;
-  uint64_t t_us = 500000ULL;
-  codec.reset(t_us);
+  MockHal hal;
+  hal.sync2w_supported_ = true;
+  CompanionEngine engine(hal, hal, hal);
+  engine.begin();
+  feedStr(engine, kPortUart1, "#SYNC2W,1*7F\n");
+  assert(hal.isSync2wActive());
+  const int reloads_on_enter = hal.sync2w_reload_calls_;
+  assert(reloads_on_enter == 1);
+
+  Sync2WireCodec& codec = hal.sync2w_codec_;
+  uint64_t t_us = hal.sync2w_now_us_ + 1000ULL;
 
   // Empty TX ring -> 0x00 fast-empty frame
   assert(codec.activeFrameIsEmpty());
@@ -544,61 +622,66 @@ static void test_fast_empty_prime_guard_and_backpressure() {
   assert(!codec.enqueueTxAtomic(big, sizeof(big)));
   assert(codec.txAvailable() == 0U);
 
-  // Enqueue 10 bytes, verify tryPrimeIdleTxFrame respects 50us quiet gap
-  const uint8_t msg[10] = {'H', 'E', 'L', 'L', 'O', '_', 'S', '2', 'W', '\n'};
-  assert(codec.enqueueTxAtomic(msg, sizeof(msg)));
-  // Simulate a recent SPI clock falling edge 20us ago -> prime must refuse to avoid shift tear
-  codec.onClockEdgeIsr(true, t_us);
-  t_us += 5U;
-  codec.onClockEdgeIsr(false, t_us);
-  assert(!codec.tryPrimeIdleTxFrame(t_us + 20U));
-  assert(codec.activeFrameIsEmpty());
+  // Enqueue 10 bytes via writeLinePort + pollSync2w: MUST NOT asynchronously reload GPSPI2!
+  const char msg_str[11] = "HELLO_S2W\n";
+  assert(hal.writeLinePort(kPortUart1, msg_str, 10U));
+  hal.now_ms_ += 5U;
+  assert(!hal.pollSync2w(hal.now_ms_));
+  assert(hal.sync2w_reload_calls_ == reloads_on_enter);  // Strictly 0 main-loop async reloads!
+  assert(codec.activeFrameIsEmpty());                    // Still 0x00 until ISR falling edge
 
-  // After >=50us bus quiet gap, idle prime succeeds and loads 0xA5 frame
-  t_us += 55U;
-  assert(codec.tryPrimeIdleTxFrame(t_us));
-  assert(!codec.activeFrameIsEmpty());
-  assert(!codec.activeFrameWasClocked());
-  Sync2wUplinkMeta meta{};
-  assert(Sync2WireCodec::decodeUplinkFrame(codec.activeTxFrame(), &meta));
-  assert(!meta.is_empty_fast && meta.payload_len == 10U);
-  assert(memcmp(codec.activeTxFrame() + 5U, msg, 10U) == 0);
-
-  auto emitPulse = [&](uint32_t high_us) -> Sync2wEdgeAction {
-    (void)codec.onClockEdgeIsr(true, t_us);
+  auto emitPulse = [&](uint32_t high_us, uint32_t low_us = 20U) -> Sync2wEdgeAction {
+    (void)hal.sync2wClockEdge(true, t_us);
     t_us += high_us;
-    const Sync2wEdgeAction act = codec.onClockEdgeIsr(false, t_us);
-    t_us += 10U;
+    const Sync2wEdgeAction act = hal.sync2wClockEdge(false, t_us);
+    t_us += low_us;
     return act;
   };
 
-  // Race regression (Reviewer-A BLOCK #1): if a delayed ACK_NEXT from the previous empty 0x00
-  // frame arrives BEFORE the host clocks a single bit of this freshly-primed 0xA5 frame, C5
-  // MUST retain the 10-byte payload & keep tx_seq==0 (zero silent data loss!).
+  // Host clocks 8-bit 0x00 empty shortcut and emits single-pulse ACK -> ISR synchronously loads 10B!
+  for (int b = 0; b < 8; ++b) {
+    uint8_t bit = 1U;
+    (void)hal.sync2wClockEdge(true, t_us, &bit);
+    assert(bit == 0U);
+    t_us += 4U;
+    (void)hal.sync2wClockEdge(false, t_us);
+    t_us += 4U;
+  }
+  t_us += 16U;
+  assert(emitPulse(210U) == Sync2wEdgeAction::ReloadTxFrame);
+  assert(hal.sync2w_reload_calls_ == reloads_on_enter + 1);
+  assert(!codec.activeFrameIsEmpty() && codec.activeFrameHasData());
+  assert(!codec.activeFrameWasClocked());
+
+  Sync2wUplinkMeta meta{};
+  assert(Sync2WireCodec::decodeUplinkFrame(codec.activeTxFrame(), &meta));
+  assert(!meta.is_empty_fast && meta.version == 2U && meta.payload_len == 10U);
+  assert(memcmp(codec.activeTxFrame() + 5U, msg_str, 10U) == 0);
+
+  // Unclocked data frame receiving ACK pulse MUST neither arm data_ack_armed_ nor advance tx_seq_
   assert(emitPulse(220U) == Sync2wEdgeAction::ReloadTxFrame);
+  assert(!codec.isDataAckArmed());
   assert(codec.currentTxSeq() == 0U);
   assert(codec.txFramesAcked() == 0U);
-  assert(Sync2WireCodec::decodeUplinkFrame(codec.activeTxFrame(), &meta));
-  assert(!meta.is_empty_fast && meta.payload_len == 10U);
-  assert(memcmp(codec.activeTxFrame() + 5U, msg, 10U) == 0);
+  assert(memcmp(codec.activeTxFrame() + 5U, msg_str, 10U) == 0);
 
-  // Downlink malformed boundary checks (oversize >=70B, short <5B, unaligned bits, bad magic
-  // with valid CRC16, and dead-band 90us pulse followed directly by COMMIT without RESTART)
+  // Downlink malformed boundary checks (oversize >=70B, short <5B, unaligned bits, bad magic,
+  // and v2 dead-band pulses 1us / 24us / 135us followed by COMMIT without RESTART)
   auto sendRawDlBits = [&](const uint8_t* bytes, size_t nbytes, size_t extra_zero_bits = 0U) {
     assert(emitPulse(560U) == Sync2wEdgeAction::EnterDownlink);
     for (size_t i = 0U; i < nbytes; ++i) {
       for (int b = 7; b >= 0; --b) {
-        assert(emitPulse(((bytes[i] >> b) & 1U) ? 38U : 8U) == Sync2wEdgeAction::None);
+        assert(emitPulse(((bytes[i] >> b) & 1U) ? 38U : 8U, 10U) == Sync2wEdgeAction::None);
       }
     }
     for (size_t e = 0U; e < extra_zero_bits; ++e) {
-      assert(emitPulse(8U) == Sync2wEdgeAction::None);
+      assert(emitPulse(8U, 10U) == Sync2wEdgeAction::None);
     }
     assert(emitPulse(220U) == Sync2wEdgeAction::ReloadTxFrame);
   };
 
   uint32_t expected_dl_errs = 0U;
-  // (a) Oversized 100-byte downlink frame (>69B max, 0xAA has LSB=0 -> hits bit-0 write path with non-zero bytes)
+  // (a) Oversized 100-byte downlink frame (>69B max)
   uint8_t oversize_dl[100];
   memset(oversize_dl, 0xAA, sizeof(oversize_dl));
   oversize_dl[0] = kC5cSync2wDownlinkMagic;
@@ -629,23 +712,25 @@ static void test_fast_empty_prime_guard_and_backpressure() {
   expected_dl_errs++;
   assert(codec.dlFramesErr() == expected_dl_errs && codec.rxAvailable() == 0U);
 
-  // (e) Dead-band 90us distorted pulse followed directly by COMMIT (NO RESTART_DOWNLINK) -> rejected
-  assert(emitPulse(560U) == Sync2wEdgeAction::EnterDownlink);
-  for (size_t i = 0U; i < valid_0b_len; ++i) {
-    for (int b = 7; b >= 0; --b) {
-      assert(emitPulse(((valid_0b[i] >> b) & 1U) ? 38U : 8U) == Sync2wEdgeAction::None);
+  // (e) Dead-band pulses (1us below DlBit0, 24us between DlBit0/1, 135us above DlBit1) -> rejected
+  for (uint32_t dead_us : {1U, 24U, 135U}) {
+    assert(emitPulse(560U) == Sync2wEdgeAction::EnterDownlink);
+    for (size_t i = 0U; i < valid_0b_len; ++i) {
+      for (int b = 7; b >= 0; --b) {
+        assert(emitPulse(((valid_0b[i] >> b) & 1U) ? 38U : 8U, 10U) == Sync2wEdgeAction::None);
+      }
     }
+    assert(emitPulse(dead_us, 10U) == Sync2wEdgeAction::None);
+    assert(emitPulse(220U) == Sync2wEdgeAction::ReloadTxFrame);
+    expected_dl_errs++;
+    assert(codec.dlFramesErr() == expected_dl_errs && !codec.hasRxAckSeq());
   }
-  assert(emitPulse(90U) == Sync2wEdgeAction::None);   // Dead-band pulse taints dl_malformed_
-  assert(emitPulse(220U) == Sync2wEdgeAction::ReloadTxFrame);
-  expected_dl_errs++;
-  assert(codec.dlFramesErr() == expected_dl_errs && !codec.hasRxAckSeq());
 
   // (f) Downlink bad CRC must set FLAG_DL_ERR without updating rx_ack_seq or writing RX ring
   uint8_t dl_bad[kC5cSync2wMaxDlFrameBytes];
   const uint8_t p[4] = {'T', 'E', 'S', 'T'};
   const size_t flen = Sync2WireCodec::encodeDownlinkFrame(7U, p, 4U, dl_bad, sizeof(dl_bad));
-  dl_bad[flen - 1U] ^= 0xFFU;  // Corrupt CRC
+  dl_bad[flen - 1U] ^= 0xFFU;
   sendRawDlBits(dl_bad, flen);
   expected_dl_errs++;
   assert(codec.rxAvailable() == 0U);
@@ -655,49 +740,383 @@ static void test_fast_empty_prime_guard_and_backpressure() {
   assert((meta.flags & kSync2wFlagDlErr) != 0U);
   // Original un-ACKed TX data frame must still be intact (piggybacked error flag)
   assert(meta.payload_len == 10U);
-  assert(memcmp(codec.activeTxFrame() + 5U, msg, 10U) == 0);
+  assert(memcmp(codec.activeTxFrame() + 5U, msg_str, 10U) == 0);
 
-  // RX ring full backpressure: fill RX ring to 512B (8 x 64B), then 9th 64B frame must NOT advance rx_ack_seq
-  uint8_t blk[64];
-  memset(blk, 0x42, sizeof(blk));
-  for (uint8_t seq = 10U; seq < 18U; ++seq) {
-    uint8_t f[kC5cSync2wMaxDlFrameBytes];
-    const size_t n = Sync2WireCodec::encodeDownlinkFrame(seq, blk, 64U, f, sizeof(f));
-    assert(emitPulse(560U) == Sync2wEdgeAction::EnterDownlink);
-    for (size_t i = 0U; i < n; ++i) {
-      for (int b = 7; b >= 0; --b) {
-        (void)emitPulse(((f[i] >> b) & 1U) ? 38U : 8U);
-      }
-    }
-    assert(emitPulse(220U) == Sync2wEdgeAction::ReloadTxFrame);
-    assert(codec.lastRxAckSeq() == seq);
-  }
-  assert(codec.rxAvailable() == kC5cSync2wRxRingCap);
-  assert(codec.rxFreeSpace() == 0U);
-  assert(Sync2WireCodec::decodeUplinkFrame(codec.activeTxFrame(), &meta));
-  assert((meta.flags & kSync2wFlagRxFull) != 0U);
-
-  // 9th frame (seq=18) must be rejected atomically by RX backpressure
-  uint8_t f9[kC5cSync2wMaxDlFrameBytes];
-  const size_t n9 = Sync2WireCodec::encodeDownlinkFrame(18U, blk, 16U, f9, sizeof(f9));
+  // (g) Widened v2 downlink legal extremes: DlBit0={2us, 22us}, DlBit1={26us, 115us} MUST succeed!
+  uint8_t dl_ext[kC5cSync2wMaxDlFrameBytes];
+  const uint8_t ext_payload[2] = {0xA5U, 0x5AU};
+  const size_t ext_len = Sync2WireCodec::encodeDownlinkFrame(9U, ext_payload, 2U, dl_ext, sizeof(dl_ext));
   assert(emitPulse(560U) == Sync2wEdgeAction::EnterDownlink);
-  for (size_t i = 0U; i < n9; ++i) {
+  size_t bit_idx = 0U;
+  for (size_t i = 0U; i < ext_len; ++i) {
     for (int b = 7; b >= 0; --b) {
-      (void)emitPulse(((f9[i] >> b) & 1U) ? 38U : 8U);
+      const bool one = ((dl_ext[i] >> b) & 1U) != 0U;
+      const uint32_t w = one ? ((bit_idx & 1U) ? 115U : 26U) : ((bit_idx & 1U) ? 22U : 2U);
+      assert(emitPulse(w, 10U) == Sync2wEdgeAction::None);
+      bit_idx++;
     }
   }
   assert(emitPulse(220U) == Sync2wEdgeAction::ReloadTxFrame);
-  assert(codec.lastRxAckSeq() == 17U);  // Did NOT advance to 18!
-  assert(codec.rxAvailable() == kC5cSync2wRxRingCap);
+  assert(codec.dlFramesErr() == expected_dl_errs);
+  assert(codec.hasRxAckSeq() && codec.lastRxAckSeq() == 9U);
+  assert(codec.rxAvailable() == 2U);
+  assert(hal.sync2wReadRxByte() == 0xA5);
+  assert(hal.sync2wReadRxByte() == 0x5A);
 
   printf("PASS: test_fast_empty_prime_guard_and_backpressure\n");
 }
 
 // ---------------------------------------------------------------------------
-// 4. Triple exit back to 115200 UART1 + QUIET_HIZ (pulse, soft cmd, 30s watchdog)
+// 3B. 512B RX_FULL backpressure watermark, atomic whole-frame rejection & drain recovery
+// ---------------------------------------------------------------------------
+static void test_512b_rx_full_backpressure_and_drain_recovery() {
+  MockHal hal;
+  hal.sync2w_supported_ = true;
+  CompanionEngine engine(hal, hal, hal);
+  engine.begin();
+  feedStr(engine, kPortUart1, "#SYNC2W,1*7F\n");
+  assert(hal.isSync2wActive());
+
+  Sync2WireCodec& codec = hal.sync2w_codec_;
+  Sync2wHostSim sim(hal, engine);
+
+  // Fill 7 x 64B = 448B (64B free -> RX_FULL NOT set yet), then 1B -> 449B (63B free < 64B -> RX_FULL set!),
+  // then 63B -> exact 512B full!
+  std::vector<uint8_t> expected_stream;
+  uint8_t blk[64];
+  for (uint8_t seq = 0U; seq < 7U; ++seq) {
+    for (size_t i = 0U; i < 64U; ++i) {
+      blk[i] = static_cast<uint8_t>((seq * 37U + i) & 0xFFU);
+    }
+    (void)sim.sendDownlinkBytes(blk, 64U, false, true, seq);
+    expected_stream.insert(expected_stream.end(), blk, blk + 64U);
+    assert(codec.lastRxAckSeq() == seq);
+  }
+  assert(codec.rxAvailable() == 448U && codec.rxFreeSpace() == 64U);
+  Sync2wUplinkMeta meta{};
+  assert(Sync2WireCodec::decodeUplinkFrame(codec.activeTxFrame(), &meta));
+  assert((meta.flags & kSync2wFlagRxFull) == 0U);
+
+  // 1-byte frame drops free space to 63B (< kC5cSync2wMaxDlPayload=64B) -> RX_FULL watermark asserts
+  const uint8_t one_b = 0xEEU;
+  (void)sim.sendDownlinkBytes(&one_b, 1U, false, true, 7U);
+  expected_stream.push_back(one_b);
+  assert(codec.rxAvailable() == 449U && codec.rxFreeSpace() == 63U);
+  assert(Sync2WireCodec::decodeUplinkFrame(codec.activeTxFrame(), &meta));
+  assert((meta.flags & kSync2wFlagRxFull) != 0U);
+
+  // 63-byte frame still fits atomically to reach exact 512B capacity
+  for (size_t i = 0U; i < 63U; ++i) blk[i] = static_cast<uint8_t>(0x80U + i);
+  (void)sim.sendDownlinkBytes(blk, 63U, false, true, 8U);
+  expected_stream.insert(expected_stream.end(), blk, blk + 63U);
+  assert(codec.rxAvailable() == kC5cSync2wRxRingCap && codec.rxFreeSpace() == 0U);
+  assert(codec.lastRxAckSeq() == 8U);
+  assert(Sync2WireCodec::decodeUplinkFrame(codec.activeTxFrame(), &meta));
+  assert((meta.flags & kSync2wFlagRxFull) != 0U);
+
+  // While 512B full, new seq=9 (both 16B and 1B) MUST be rejected atomically without advancing rx_ack_seq
+  for (size_t i = 0U; i < 16U; ++i) blk[i] = static_cast<uint8_t>(0xC0U + i);
+  (void)sim.sendDownlinkBytes(blk, 16U, false, true, 9U);
+  assert(codec.lastRxAckSeq() == 8U);
+  assert(codec.rxAvailable() == kC5cSync2wRxRingCap);
+  assert(codec.dlFramesErr() == 0U && codec.dlFramesDup() == 0U);
+
+  (void)sim.sendDownlinkBytes(blk, 1U, false, true, 9U);
+  assert(codec.lastRxAckSeq() == 8U);
+  assert(codec.rxAvailable() == kC5cSync2wRxRingCap);
+
+  // Drain 100 bytes from RX ring -> free space becomes 100B (>=64B), clearing RX_FULL on next ACK/retry
+  std::vector<uint8_t> drained;
+  for (size_t i = 0U; i < 100U; ++i) {
+    const int b = hal.sync2wReadRxByte();
+    assert(b >= 0);
+    drained.push_back(static_cast<uint8_t>(b));
+  }
+  assert(codec.rxFreeSpace() == 100U);
+
+  // Host retries exact same seq=9 (16B): now accepted cleanly, rx_ack_seq advances to 9, RX_FULL cleared!
+  (void)sim.sendDownlinkBytes(blk, 16U, false, true, 9U);
+  expected_stream.insert(expected_stream.end(), blk, blk + 16U);
+  assert(codec.lastRxAckSeq() == 9U);
+  assert(Sync2WireCodec::decodeUplinkFrame(codec.activeTxFrame(), &meta));
+  assert((meta.flags & kSync2wFlagRxFull) == 0U);
+
+  int rem = -1;
+  while ((rem = hal.sync2wReadRxByte()) >= 0) {
+    drained.push_back(static_cast<uint8_t>(rem));
+  }
+  assert(drained == expected_stream);
+  printf("PASS: test_512b_rx_full_backpressure_and_drain_recovery (512B exact)\n");
+}
+
+// ---------------------------------------------------------------------------
+// 3C. 512-bit all-phase preemption stretch sweep (ACK-window 220us & >=3000us RESYNC)
+// ---------------------------------------------------------------------------
+static void test_512bit_all_phase_preemption_stretch_sweep() {
+  MockHal hal;
+  hal.sync2w_supported_ = true;
+  CompanionEngine engine(hal, hal, hal);
+  engine.begin();
+  feedStr(engine, kPortUart1, "#SYNC2W,1*7F\n");
+  assert(hal.isSync2wActive());
+
+  Sync2WireCodec& codec = hal.sync2w_codec_;
+  Sync2wHostSim sim(hal, engine);
+
+  // Sweep EVERY bit phase 0..511 across both hazardous OS preemption stretch durations:
+  //   mode 0: 220 us clock-HIGH stretch landing right inside ACK window (160..340 us)
+  //   mode 1: 4500 us clock-HIGH stretch landing inside >=3000 us window (must RESYNC, never EXIT!)
+  for (int mode = 0; mode < 2; ++mode) {
+    const uint32_t stretch_us = (mode == 0) ? 220U : 4500U;
+    for (size_t phase = 0U; phase < 512U; ++phase) {
+      uint8_t payload[kC5cSync2wMaxTxPayload];
+      for (size_t i = 0U; i < sizeof(payload); ++i) {
+        payload[i] = static_cast<uint8_t>(((phase * 131U) + i * 17U + (mode * 97U)) ^ 0x5AU);
+      }
+      const uint8_t want_seq = codec.currentTxSeq();
+      assert(hal.writeRawBytes(kPortUart1, payload, sizeof(payload)));
+
+      // Prime frame from empty 0x00 via single-pulse ACK
+      assert(codec.activeFrameIsEmpty());
+      assert(sim.emitPulse(210U, 20U) == Sync2wEdgeAction::ReloadTxFrame);
+      assert(codec.activeFrameHasData() && codec.currentTxSeq() == want_seq);
+
+      // Clock bits 0..(phase-1) normally (4us high / 4us low)
+      for (size_t b = 0U; b < phase; ++b) {
+        uint8_t dummy = 0U;
+        (void)hal.sync2wClockEdge(true, sim.t_us, &dummy);
+        sim.t_us += 4U;
+        assert(hal.sync2wClockEdge(false, sim.t_us) == Sync2wEdgeAction::None);
+        sim.t_us += 4U;
+      }
+
+      // Inject OS preemption on bit `phase` HIGH pulse!
+      uint8_t stretched_bit = 0U;
+      (void)hal.sync2wClockEdge(true, sim.t_us, &stretched_bit);
+      sim.t_us += stretch_us;
+      const Sync2wEdgeAction act = hal.sync2wClockEdge(false, sim.t_us);
+      // Both 220us (first pulse of dual-ACK -> reloads bit 0) and 4500us (single RESYNC -> reloads bit 0)
+      // MUST reload original frame at bit 0, keep link active, and NEVER advance tx_seq_!
+      assert(act == Sync2wEdgeAction::ReloadTxFrame);
+      assert(hal.isSync2wActive() && !codec.isExitRequested());
+      assert(codec.state() == Sync2wState::UplinkSpi);
+      assert(codec.currentTxSeq() == want_seq);
+
+      // Wait >250us (300us) so any armed first-pulse expires; verify re-reading directly from bit 0
+      // shifts out the intact 0xA5 data frame (NEVER a depleted 0x00 false-empty frame!)
+      sim.t_us += 300U;
+      uint8_t recovered[kC5cSync2wFrameBytes]{};
+      sim.clockReadBytes(recovered, sizeof(recovered));
+      Sync2wUplinkMeta meta{};
+      assert(Sync2WireCodec::decodeUplinkFrame(recovered, &meta));
+      assert(!meta.is_empty_fast && meta.version == 2U);
+      assert(meta.tx_seq == want_seq && meta.payload_len == sizeof(payload));
+      assert(memcmp(recovered + 5U, payload, sizeof(payload)) == 0);
+
+      // Also verify dual-pulse ACK_DATA low-gap boundary rejection (<15us and >250us) on phases 0 & 511
+      if (phase == 0U || phase == 511U) {
+        const uint32_t bad_gap = (phase == 0U) ? 14U : 251U;
+        assert(sim.emitPulse(210U, bad_gap) == Sync2wEdgeAction::ReloadTxFrame);
+        assert(codec.isDataAckArmed());
+        // Out-of-window second pulse must NOT advance tx_seq_ AND must NOT re-arm!
+        assert(sim.emitPulse(210U, 20U) == Sync2wEdgeAction::ReloadTxFrame);
+        assert(!codec.isDataAckArmed());
+        assert(codec.currentTxSeq() == want_seq);
+        // Re-read intact frame from bit 0
+        sim.clockReadBytes(recovered, sizeof(recovered));
+        assert(Sync2WireCodec::decodeUplinkFrame(recovered, &meta));
+        assert(meta.tx_seq == want_seq && memcmp(recovered + 5U, payload, sizeof(payload)) == 0);
+      }
+
+      // Commit with exact legal boundary gaps (15us on even phases, 250us on odd phases)
+      const uint32_t good_gap = ((phase & 1U) == 0U) ? 15U : 250U;
+      sim.emitDualAckData(210U, good_gap, 20U);
+      assert(codec.currentTxSeq() == static_cast<uint8_t>(want_seq + 1U));
+    }
+  }
+  printf("PASS: test_512bit_all_phase_preemption_stretch_sweep (2x 512 phases = 1024 stretches, 0 loss)\n");
+}
+
+// ---------------------------------------------------------------------------
+// 3D. Cache-disabled concurrent >=2000 GPIO edges stress test (0 FIFO tearing, 0 race)
+// ---------------------------------------------------------------------------
+static void test_cache_disabled_concurrent_2000_edges() {
+  MockHal hal;
+  hal.sync2w_supported_ = true;
+  CompanionEngine engine(hal, hal, hal);
+  engine.begin();
+  feedStr(engine, kPortUart1, "#SYNC2W,1*7F\n");
+  assert(hal.isSync2wActive());
+
+  constexpr size_t kTotalTxLines = 36U;
+  std::string expected_uplink;
+  std::vector<std::string> lines;
+  for (size_t i = 0U; i < kTotalTxLines; ++i) {
+    char buf[96];
+    snprintf(buf, sizeof(buf), "@W,%zu,AA:BB:CC:DD:EE:%02X,36,-55,WPA2,CCMP,CONC_%03zu*00\n",
+             i + 1U, static_cast<unsigned>(i & 0xFFU), i);
+    lines.emplace_back(buf);
+    expected_uplink += lines.back();
+  }
+
+  std::string expected_downlink;
+  for (size_t i = 0U; i < 8U; ++i) {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "#PING_%02zu\n", i);
+    expected_downlink += buf;
+  }
+
+  std::atomic<bool> producer_done{false};
+  std::atomic<uint32_t> total_isr_edges{0U};
+  std::string captured_uplink;
+  std::string captured_downlink;
+
+  // Main-loop / NVS Flash-write thread: toggles cache_disabled window while concurrently
+  // enqueueing TX lines, draining RX bytes, and polling watchdog (MUST emit 0 async reloads!)
+  std::thread main_loop_thread([&]() {
+    size_t idx = 0U;
+    uint32_t iter = 0U;
+    while (idx < lines.size()) {
+      hal.sync2w_cache_disabled_.store((iter & 1U) == 0U, std::memory_order_release);
+      if (hal.writeLinePort(kPortUart1, lines[idx].data(), lines[idx].size())) {
+        idx++;
+      }
+      int rb = -1;
+      while ((rb = hal.sync2wReadRxByte()) >= 0) {
+        captured_downlink.push_back(static_cast<char>(rb));
+      }
+      (void)hal.pollSync2w(hal.now_ms_);
+      iter++;
+      std::this_thread::yield();
+    }
+    hal.sync2w_cache_disabled_.store(true, std::memory_order_release);
+    producer_done.store(true, std::memory_order_release);
+  });
+
+  // GPIO6 ISR thread: drives >2000 clock & control edges while cache is disabled, verifying
+  // 0 torn frames (0 CRC failures!) despite concurrent main-loop enqueueTxAtomic() calls.
+  std::thread isr_thread([&]() {
+    uint64_t t_us = hal.sync2w_now_us_ + 1000ULL;
+    uint8_t expected_tx_seq = 0U;
+    uint8_t dl_seq = 0U;
+    size_t dl_off = 0U;
+
+    auto edge = [&](bool high, uint32_t dt_us, uint8_t* bit_out = nullptr) -> Sync2wEdgeAction {
+      const Sync2wEdgeAction a = hal.sync2wClockEdge(high, t_us, bit_out);
+      t_us += dt_us;
+      total_isr_edges.fetch_add(1U, std::memory_order_relaxed);
+      return a;
+    };
+
+    while (captured_uplink.size() < expected_uplink.size() ||
+           dl_off < expected_downlink.size() ||
+           total_isr_edges.load(std::memory_order_relaxed) < 2400U) {
+      // Interleave a downlink frame while cache is disabled
+      if (dl_off < expected_downlink.size()) {
+        const size_t rem = expected_downlink.size() - dl_off;
+        const size_t chunk = (rem > 12U) ? 12U : rem;
+        uint8_t dl_frame[kC5cSync2wMaxDlFrameBytes];
+        const size_t flen = Sync2WireCodec::encodeDownlinkFrame(
+            dl_seq++,
+            reinterpret_cast<const uint8_t*>(expected_downlink.data() + dl_off),
+            chunk,
+            dl_frame,
+            sizeof(dl_frame));
+        (void)edge(true, 560U);
+        (void)edge(false, 20U);
+        for (size_t i = 0U; i < flen; ++i) {
+          for (int b = 7; b >= 0; --b) {
+            const uint32_t pw = ((dl_frame[i] >> b) & 1U) ? 38U : 8U;
+            (void)edge(true, pw);
+            (void)edge(false, 10U);
+          }
+        }
+        (void)edge(true, 220U);
+        (void)edge(false, 20U);
+        dl_off += chunk;
+      }
+
+      // Clock byte 0 from simulated GPSPI2 FIFO
+      uint8_t wire[kC5cSync2wFrameBytes]{};
+      for (int b = 7; b >= 0; --b) {
+        uint8_t bit = 0U;
+        (void)edge(true, 4U, &bit);
+        (void)edge(false, 4U);
+        wire[0] = static_cast<uint8_t>((wire[0] << 1U) | (bit & 1U));
+      }
+
+      if (wire[0] == kC5cSync2wEmptyMagic) {
+        t_us += 12U;
+        (void)edge(true, 210U);
+        (void)edge(false, 20U);
+        if (producer_done.load(std::memory_order_acquire) &&
+            captured_uplink.size() >= expected_uplink.size() &&
+            total_isr_edges.load(std::memory_order_relaxed) >= 2400U) {
+          break;
+        }
+        std::this_thread::yield();
+        continue;
+      }
+
+      // Clock remaining 63 bytes (with yields mid-frame to maximize main-loop concurrency!)
+      for (size_t i = 1U; i < kC5cSync2wFrameBytes; ++i) {
+        if (i == 16U || i == 32U) {
+          std::this_thread::yield();
+        }
+        uint8_t val = 0U;
+        for (int b = 7; b >= 0; --b) {
+          uint8_t bit = 0U;
+          (void)edge(true, 4U, &bit);
+          (void)edge(false, 4U);
+          val = static_cast<uint8_t>((val << 1U) | (bit & 1U));
+        }
+        wire[i] = val;
+      }
+      t_us += 12U;
+
+      // Single-source ISR reload guarantees ZERO FIFO tearing (0 CRC failures!)
+      Sync2wUplinkMeta meta{};
+      const bool crc_ok = Sync2WireCodec::decodeUplinkFrame(wire, &meta);
+      assert(crc_ok && meta.version == 2U);
+      if (meta.payload_len > 0U) {
+        assert(meta.tx_seq == expected_tx_seq);
+        captured_uplink.append(reinterpret_cast<const char*>(wire + 5U), meta.payload_len);
+        expected_tx_seq = static_cast<uint8_t>(expected_tx_seq + 1U);
+        // Dual-pulse ACK_DATA
+        (void)edge(true, 210U);
+        (void)edge(false, 40U);
+        (void)edge(true, 210U);
+        (void)edge(false, 20U);
+      } else {
+        (void)edge(true, 210U);
+        (void)edge(false, 20U);
+      }
+    }
+  });
+
+  main_loop_thread.join();
+  isr_thread.join();
+  hal.sync2w_cache_disabled_.store(false, std::memory_order_release);
+
+  int rb = -1;
+  while ((rb = hal.sync2wReadRxByte()) >= 0) {
+    captured_downlink.push_back(static_cast<char>(rb));
+  }
+
+  assert(captured_uplink == expected_uplink);
+  assert(captured_downlink == expected_downlink);
+  assert(total_isr_edges.load() >= 2000U);
+  assert(hal.sync2w_cache_off_edges_.load() >= 2000U);
+  printf("PASS: test_cache_disabled_concurrent_2000_edges (total_edges=%u, cache_off_edges=%u, 0 torn frames)\n",
+         static_cast<unsigned>(total_isr_edges.load()),
+         static_cast<unsigned>(hal.sync2w_cache_off_edges_.load()));
+}
+
+// ---------------------------------------------------------------------------
+// 4. Triple exit back to 115200 UART1 + QUIET_HIZ (3x >=3000us pulse, soft cmd, 30s watchdog)
 // ---------------------------------------------------------------------------
 static void test_triple_exit_to_quiet_hiz() {
-  // 4A: EXIT_TO_UART (>=3000 us) pulse from UplinkSpi & from DownlinkPwm
+  // 4A: 3 consecutive >=3000 us pulses (low gap 40..2000 us) exit; single/double >=3000 us RESYNC
   {
     MockHal hal;
     hal.sync2w_supported_ = true;
@@ -708,12 +1127,52 @@ static void test_triple_exit_to_quiet_hiz() {
     assert(hal.isSync2wActive());
 
     Sync2wHostSim sim(hal, engine);
-    // Start a QM session on kPortUart1 so we verify exit cleans up active session too
     sim.sendDownlinkStr("#HELLO\n");
     assert(engine.activeSessionProtocol() == ProtocolId::Quartermaster);
 
-    // 4500 us EXIT_TO_UART pulse -> immediate ISR Hi-Z + tick() tears down SYNC-2W & session
-    sim.emitPulse(4500U, 20U);
+    // Single >=3000 us pulse (4500 us) -> MUST lossless RESYNC, NEVER exit!
+    assert(sim.emitPulse(4500U, 100U) == Sync2wEdgeAction::ReloadTxFrame);
+    assert(!hal.sync2w_codec_.isExitRequested() && hal.sync2w_isr_hiz_calls_ == 0);
+    engine.tick();
+    assert(hal.isSync2wActive());
+    // Break streak with a short pulse, then verify 2 consecutive >=3000 us pulses also only RESYNC
+    (void)sim.emitPulse(10U, 50U);
+    assert(sim.emitPulse(4500U, 100U) == Sync2wEdgeAction::ReloadTxFrame);
+    assert(sim.emitPulse(4500U, 100U) == Sync2wEdgeAction::ReloadTxFrame);
+    (void)sim.emitPulse(10U, 50U);
+    assert(hal.isSync2wActive() && hal.sync2w_isr_hiz_calls_ == 0);
+
+    // Out-of-window low gaps (39 us < 40 us, or 2001 us > 2000 us) MUST NOT trigger EXIT_TO_UART
+    (void)sim.emitPulse(4500U, 39U);
+    (void)sim.emitPulse(4500U, 39U);
+    (void)sim.emitPulse(4500U, 100U);
+    assert(hal.isSync2wActive() && hal.sync2w_isr_hiz_calls_ == 0);
+    (void)sim.emitPulse(10U, 50U);
+
+    (void)sim.emitPulse(4500U, 100U);
+    (void)sim.emitPulse(4500U, 2001U);
+    (void)sim.emitPulse(4500U, 100U);
+    assert(hal.isSync2wActive() && hal.sync2w_isr_hiz_calls_ == 0);
+    (void)sim.emitPulse(10U, 50U);
+
+    // Dirty (coalesced rising edges) >=3000 us pulse followed by 2 clean >=3000 us pulses
+    // MUST set streak=0 on the dirty pulse (only 2 clean pulses counted -> RESYNC, NOT ExitToUart!)
+    (void)hal.sync2wClockEdge(true, sim.t_us);
+    sim.t_us += 10U;
+    (void)hal.sync2wClockEdge(true, sim.t_us);  // Coalesced glitch taints pulse
+    sim.t_us += 4500U;
+    assert(hal.sync2wClockEdge(false, sim.t_us) == Sync2wEdgeAction::ReloadTxFrame);
+    assert(hal.sync2w_codec_.exitPulseStreak() == 0U);
+    sim.t_us += 100U;
+    assert(sim.emitPulse(4500U, 100U) == Sync2wEdgeAction::ReloadTxFrame);
+    assert(sim.emitPulse(4500U, 100U) == Sync2wEdgeAction::ReloadTxFrame);
+    assert(hal.isSync2wActive() && hal.sync2w_isr_hiz_calls_ == 0);
+    (void)sim.emitPulse(10U, 50U);
+
+    // Exact legal boundary gaps (gap1 = 40 us, gap2 = 2000 us) with 3x >=3000 us pulses -> EXIT_TO_UART!
+    assert(sim.emitPulse(4500U, 40U) == Sync2wEdgeAction::ReloadTxFrame);
+    assert(sim.emitPulse(3000U, 2000U) == Sync2wEdgeAction::ReloadTxFrame);
+    assert(sim.emitPulse(3000U, 20U) == Sync2wEdgeAction::ExitToUart);
     assert(hal.sync2w_isr_hiz_calls_ == 1);
     assert(hal.sync2w_codec_.isExitRequested());
     engine.tick();
@@ -722,18 +1181,23 @@ static void test_triple_exit_to_quiet_hiz() {
     assert(hal.portBaudRate(kPortUart1) == kC5cUartDefaultBaud);
     assert(engine.activeSessionProtocol() == ProtocolId::None);
 
-    // Re-enter SYNC-2W, verify 2999 us does NOT exit, enter DownlinkPwm mid-frame, then 3000 us exits
+    // Re-enter SYNC-2W, verify 2999 us breaks streak, enter DownlinkPwm mid-frame, then 3x 3000 us exits
     feedStr(engine, kPortUart1, "#SYNC2W,1*7F\n");
     assert(hal.isSync2wActive());
     sim.t_us = static_cast<uint64_t>(hal.now_ms_) * 1000ULL + 1000ULL;
-    sim.emitPulse(2999U, 20U);  // Just below 3000 us threshold -> stays active
+    (void)sim.emitPulse(3000U, 100U);
+    (void)sim.emitPulse(2999U, 100U);  // Below 3000 us -> resets streak to 0!
+    (void)sim.emitPulse(3000U, 100U);
     engine.tick();
-    assert(hal.isSync2wActive());
-    assert(hal.sync2w_isr_hiz_calls_ == 1);
+    assert(hal.isSync2wActive() && hal.sync2w_isr_hiz_calls_ == 1);
 
-    sim.emitPulse(560U, 15U);  // Enter DownlinkPwm
+    (void)sim.emitPulse(560U, 50U);  // Enter DownlinkPwm
     assert(hal.sync2w_codec_.state() == Sync2wState::DownlinkPwm);
-    sim.emitPulse(3000U, 20U);  // Exact 3000 us threshold -> ExitToUart
+    // First 3000 us pulse RESYNCs DownlinkPwm -> UplinkSpi; 2nd + 3rd complete EXIT_TO_UART
+    assert(sim.emitPulse(3000U, 100U) == Sync2wEdgeAction::ReloadTxFrame);
+    assert(hal.sync2w_codec_.state() == Sync2wState::UplinkSpi);
+    assert(sim.emitPulse(3000U, 100U) == Sync2wEdgeAction::ReloadTxFrame);
+    assert(sim.emitPulse(3000U, 20U) == Sync2wEdgeAction::ExitToUart);
     assert(hal.sync2w_isr_hiz_calls_ == 2);
     engine.tick();
     assert(!hal.isSync2wActive());
@@ -949,8 +1413,11 @@ int main() {
   test_crc16_tableless_algebra_exact_equivalence();
   test_1mb_chaos_uplink_and_downlink_recovery();
   test_fast_empty_prime_guard_and_backpressure();
+  test_512b_rx_full_backpressure_and_drain_recovery();
+  test_512bit_all_phase_preemption_stretch_sweep();
+  test_cache_disabled_concurrent_2000_edges();
   test_triple_exit_to_quiet_hiz();
   test_five_protocols_transparent_passthrough();
-  printf("ALL SYNC-2W v1 HOST TESTS PASSED!\n");
+  printf("ALL SYNC-2W v2 HOST TESTS PASSED!\n");
   return 0;
 }

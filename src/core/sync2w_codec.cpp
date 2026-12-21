@@ -34,11 +34,17 @@ Sync2WireCodec::Sync2WireCodec()
       ack_dirty_(false),
       dl_err_flag_(false),
       dl_dup_flag_(false),
+      data_ack_armed_(false),
+      exit_pulse_streak_(0U),
       state_(Sync2wState::UplinkSpi),
       exit_requested_(false),
       in_high_(false),
       dirty_pulse_(false),
+      has_last_fall_(false),
+      has_cur_low_gap_(false),
       rise_us_(0ULL),
+      last_fall_us_(0ULL),
+      cur_low_gap_us_(0ULL),
       last_edge_us_(0ULL),
       last_frame_activity_us_(0ULL),
       dl_bit_count_(0U),
@@ -51,7 +57,8 @@ Sync2WireCodec::Sync2WireCodec()
       dl_frames_dup_(0U),
       dl_frames_err_(0U),
       dl_restarts_(0U),
-      coalesced_glitches_(0U) {
+      coalesced_glitches_(0U),
+      resync_count_(0U) {
   for (size_t i = 0U; i < kC5cSync2wFrameBytes; ++i) {
     active_tx_frame_[i] = 0U;
   }
@@ -74,12 +81,18 @@ void Sync2WireCodec::reset(uint64_t now_us) {
   ack_dirty_ = false;
   dl_err_flag_ = false;
   dl_dup_flag_ = false;
+  data_ack_armed_ = false;
+  exit_pulse_streak_ = 0U;
 
   state_ = Sync2wState::UplinkSpi;
   exit_requested_ = false;
   in_high_ = false;
   dirty_pulse_ = false;
+  has_last_fall_ = false;
+  has_cur_low_gap_ = false;
   rise_us_ = now_us;
+  last_fall_us_ = now_us;
+  cur_low_gap_us_ = 0ULL;
   last_edge_us_ = now_us;
   last_frame_activity_us_ = now_us;
 
@@ -92,6 +105,7 @@ void Sync2WireCodec::reset(uint64_t now_us) {
   dl_frames_err_ = 0U;
   dl_restarts_ = 0U;
   coalesced_glitches_ = 0U;
+  resync_count_ = 0U;
 
   loadEmptyFrameIsr();
 }
@@ -389,6 +403,14 @@ C5C_SYNC2W_IRAM void Sync2WireCodec::resetDownlinkBufferIsr() {
   dl_malformed_ = false;
 }
 
+C5C_SYNC2W_IRAM Sync2wEdgeAction Sync2WireCodec::resyncToUplinkIsr() {
+  resync_count_++;
+  resetDownlinkBufferIsr();
+  state_ = Sync2wState::UplinkSpi;
+  refreshActiveHeaderFlagsIsr();
+  return Sync2wEdgeAction::ReloadTxFrame;
+}
+
 C5C_SYNC2W_IRAM void Sync2WireCodec::commitDownlinkIsr() {
   if (dl_malformed_ || dl_bit_count_ < 40U || (dl_bit_count_ & 7U) != 0U) {
     dl_err_flag_ = true;
@@ -458,7 +480,8 @@ C5C_SYNC2W_IRAM void Sync2WireCodec::commitDownlinkIsr() {
 }
 
 C5C_SYNC2W_IRAM Sync2wEdgeAction Sync2WireCodec::handleUplinkPulseIsr(uint64_t pulse_us,
-                                                                      uint64_t now_us) {
+                                                                      uint64_t now_us,
+                                                                      bool ack_gap_ok) {
   if (pulse_us < kC5cSync2wClkMaxUs) {
     // Record that at least one SPI clock pulse shifted bits out of the currently loaded frame.
     active_frame_clocked_ = true;
@@ -467,18 +490,34 @@ C5C_SYNC2W_IRAM Sync2wEdgeAction Sync2WireCodec::handleUplinkPulseIsr(uint64_t p
 
   if (pulse_us >= kC5cSync2wAckMinUs && pulse_us <= kC5cSync2wAckMaxUs) {
     last_frame_activity_us_ = now_us;
-    // Race guard (Reviewer-A): if tryPrimeIdleTxFrame() just replaced an empty 0x00 frame with
-    // fresh data/ack while a preempted host had NOT yet clocked any bit of this new frame, the
-    // arriving ACK_NEXT belongs to the previous empty frame -> NEVER advance tx_seq_ or drop it!
-    if (!active_frame_is_empty_ && !active_frame_clocked_) {
+    if (active_frame_has_data_) {
+      // SYNC-2W v2 dual-pulse ACK_DATA (2x 160..340 us, low gap 15..250 us):
+      // - First pulse (after at least one SPI clock bit) arms data_ack_armed_ and immediately
+      //   reloads the original data frame at bit 0 so an over-window preemption gap never shifts
+      //   out a depleted 0x00 false-empty frame.
+      // - Second pulse arriving within 15..250 us advances tx_seq_ and loads the next frame.
+      if (ack_gap_ok) {
+        tx_seq_ = static_cast<uint8_t>(tx_seq_ + 1U);
+        tx_frames_acked_++;
+        ack_dirty_ = false;
+        dl_err_flag_ = false;
+        dl_dup_flag_ = false;
+        prepareNextTxFrameIsr();
+        return Sync2wEdgeAction::ReloadTxFrame;
+      }
+      if (active_frame_clocked_) {
+        data_ack_armed_ = true;
+      }
+      refreshActiveHeaderFlagsIsr();
       return Sync2wEdgeAction::ReloadTxFrame;
     }
-    if (active_frame_has_data_) {
-      tx_seq_ = static_cast<uint8_t>(tx_seq_ + 1U);
-      tx_frames_acked_++;
-    }
-    // Only clear pending ACK/error/dup flags when the host actually clocked & ACKed an 0xA5 frame
+
+    // Empty (0x00) and ACK-only (0xA5, len=0) frames stay single-pulse ACK
     if (!active_frame_is_empty_) {
+      if (!active_frame_clocked_) {
+        refreshActiveHeaderFlagsIsr();
+        return Sync2wEdgeAction::ReloadTxFrame;
+      }
       ack_dirty_ = false;
       dl_err_flag_ = false;
       dl_dup_flag_ = false;
@@ -498,15 +537,11 @@ C5C_SYNC2W_IRAM Sync2wEdgeAction Sync2WireCodec::handleUplinkPulseIsr(uint64_t p
     last_frame_activity_us_ = now_us;
     tx_frames_retried_++;
     // Keep in-flight data frame & tx_seq intact; if currently empty, opportunistically prime
-    if (active_frame_is_empty_) {
-      prepareNextTxFrameIsr();
-    } else {
-      refreshActiveHeaderFlagsIsr();
-    }
+    refreshActiveHeaderFlagsIsr();
     return Sync2wEdgeAction::ReloadTxFrame;
   }
 
-  // Guard band between windows -> ignore
+  // Guard band between windows -> ignore (data_ack_armed_ already cleared by onClockEdgeIsr)
   return Sync2wEdgeAction::None;
 }
 
@@ -585,9 +620,22 @@ C5C_SYNC2W_IRAM Sync2wEdgeAction Sync2WireCodec::onClockEdgeIsr(bool level_high,
   if (level_high) {
     if (in_high_) {
       // Missed an intervening falling edge (e.g., high-speed SPI clock burst coalescing):
-      // taint this pulse so a clock burst can NEVER masquerade as a long control pulse.
+      // taint this pulse so a clock burst can NEVER masquerade as a control pulse,
+      // and break any multi-pulse low-gap streak.
       dirty_pulse_ = true;
+      has_cur_low_gap_ = false;
+      cur_low_gap_us_ = 0ULL;
+      data_ack_armed_ = false;
+      exit_pulse_streak_ = 0U;
       coalesced_glitches_++;
+    } else {
+      if (has_last_fall_ && now_us >= last_fall_us_) {
+        has_cur_low_gap_ = true;
+        cur_low_gap_us_ = now_us - last_fall_us_;
+      } else {
+        has_cur_low_gap_ = false;
+        cur_low_gap_us_ = 0ULL;
+      }
     }
     in_high_ = true;
     rise_us_ = now_us;
@@ -596,20 +644,50 @@ C5C_SYNC2W_IRAM Sync2wEdgeAction Sync2WireCodec::onClockEdgeIsr(bool level_high,
 
   // Falling edge
   if (!in_high_) {
+    data_ack_armed_ = false;
+    exit_pulse_streak_ = 0U;
+    has_last_fall_ = true;
+    last_fall_us_ = now_us;
     return Sync2wEdgeAction::None;
   }
   const uint64_t pulse_us = (now_us >= rise_us_) ? (now_us - rise_us_) : 0ULL;
   const bool was_dirty = dirty_pulse_;
+  const bool has_gap = has_cur_low_gap_;
+  const uint64_t low_gap_us = cur_low_gap_us_;
+
   in_high_ = false;
   dirty_pulse_ = false;
+  has_cur_low_gap_ = false;
+  cur_low_gap_us_ = 0ULL;
+  has_last_fall_ = true;
+  last_fall_us_ = now_us;
 
-  // Universal EXIT_TO_UART (>= 3000 us) overrides any sub-state (and cannot be forged by a
-  // coalesced SPI burst because repeated rising edges continually refresh rise_us_)
+  const bool prev_ack_armed = data_ack_armed_;
+  data_ack_armed_ = false;
+
+  // SYNC-2W v2 >= 3000 us pulse discrimination:
+  // - 3 consecutive >= 3000 us pulses with 40..2000 us low gaps -> EXIT_TO_UART
+  // - Single (or <3) >= 3000 us OS preemption stretch -> lossless RESYNC back to UplinkSpi bit 0
   if (pulse_us >= kC5cSync2wExitMinUs) {
-    exit_requested_ = true;
-    state_ = Sync2wState::Exiting;
-    return Sync2wEdgeAction::ExitToUart;
+    if (!was_dirty &&
+        exit_pulse_streak_ > 0U &&
+        has_gap &&
+        low_gap_us >= kC5cSync2wExitGapMinUs &&
+        low_gap_us <= kC5cSync2wExitGapMaxUs) {
+      exit_pulse_streak_ = static_cast<uint8_t>(exit_pulse_streak_ + 1U);
+    } else {
+      exit_pulse_streak_ = was_dirty ? 0U : 1U;
+    }
+    if (exit_pulse_streak_ >= kC5cSync2wExitPulseCount) {
+      exit_requested_ = true;
+      state_ = Sync2wState::Exiting;
+      return Sync2wEdgeAction::ExitToUart;
+    }
+    return resyncToUplinkIsr();
   }
+
+  // Any < 3000 us pulse resets the 3-pulse EXIT_TO_UART streak
+  exit_pulse_streak_ = 0U;
 
   if (was_dirty) {
     if (state_ == Sync2wState::DownlinkPwm) {
@@ -622,23 +700,13 @@ C5C_SYNC2W_IRAM Sync2wEdgeAction Sync2WireCodec::onClockEdgeIsr(bool level_high,
   }
 
   if (state_ == Sync2wState::UplinkSpi) {
-    return handleUplinkPulseIsr(pulse_us, now_us);
+    const bool ack_gap_ok = prev_ack_armed &&
+                            has_gap &&
+                            (low_gap_us >= kC5cSync2wAckDataGapMinUs) &&
+                            (low_gap_us <= kC5cSync2wAckDataGapMaxUs);
+    return handleUplinkPulseIsr(pulse_us, now_us, ack_gap_ok);
   }
   return handleDownlinkPulseIsr(pulse_us, now_us);
-}
-
-bool Sync2WireCodec::tryPrimeIdleTxFrame(uint64_t now_us) {
-  if (state_ != Sync2wState::UplinkSpi || !active_frame_is_empty_ || in_high_) {
-    return false;
-  }
-  if (tx_count_ == 0U && !ack_dirty_ && !dl_err_flag_ && !dl_dup_flag_) {
-    return false;
-  }
-  if (now_us < last_edge_us_ || (now_us - last_edge_us_) < kC5cSync2wIdlePrimeGapUs) {
-    return false;
-  }
-  prepareNextTxFrameIsr();
-  return !active_frame_is_empty_;
 }
 
 bool Sync2WireCodec::checkWatchdogExpired(uint64_t now_us) const {

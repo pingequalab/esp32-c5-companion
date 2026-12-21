@@ -3,6 +3,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#include <atomic>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -162,26 +164,84 @@ class MockHal : public IRadioHal, public ITransportHal, public ISystemHal {
   int                           uart_attach_calls_ = 0;
   int                           uart_detach_calls_ = 0;
 
-  // SYNC-2W v1 mock transport controls (defaults disabled so legacy tests stay unaffected)
-  bool           sync2w_supported_ = false;
-  bool           sync2w_enter_runtime_fail_ = false;
-  bool           sync2w_active_ = false;
-  uint64_t       sync2w_now_us_ = 0ULL;
-  int            sync2w_enter_calls_ = 0;
-  int            sync2w_exit_calls_ = 0;
-  int            sync2w_reload_calls_ = 0;
-  int            sync2w_park_cs_calls_ = 0;
-  int            sync2w_isr_hiz_calls_ = 0;
-  Sync2WireCodec sync2w_codec_;
+  // SYNC-2W v2 mock transport controls & simulated 64B GPSPI2 shift FIFO
+  // (defaults disabled so legacy non-SYNC2W tests stay unaffected)
+  bool                         sync2w_supported_ = false;
+  bool                         sync2w_enter_runtime_fail_ = false;
+  bool                         sync2w_active_ = false;
+  alignas(4) volatile uint32_t sync2w_atomic_active_ = 0U;
+  mutable std::mutex           sync2w_mux_;
+  std::atomic<bool>            sync2w_cache_disabled_{false};
+  std::atomic<uint32_t>        sync2w_cache_off_edges_{0U};
+  uint64_t                     sync2w_now_us_ = 0ULL;
+  int                          sync2w_enter_calls_ = 0;
+  int                          sync2w_exit_calls_ = 0;
+  int                          sync2w_reload_calls_ = 0;
+  int                          sync2w_park_cs_calls_ = 0;
+  int                          sync2w_isr_hiz_calls_ = 0;
+  uint8_t                      sync2w_hw_fifo_[kC5cSync2wFrameBytes]{};
+  uint16_t                     sync2w_hw_bit_pos_ = 0U;
+  bool                         sync2w_cs_parked_ = true;
+  Sync2WireCodec               sync2w_codec_;
 
-  Sync2wEdgeAction sync2wClockEdge(bool level_high, uint64_t now_us) {
-    sync2w_now_us_ = now_us;
+  __attribute__((always_inline)) inline bool loadSync2wActiveSim() const {
+    return __atomic_load_n(&sync2w_atomic_active_, __ATOMIC_ACQUIRE) != 0U;
+  }
+  __attribute__((always_inline)) inline void storeSync2wActiveSim(bool active) {
+    sync2w_active_ = active;
+    __atomic_store_n(&sync2w_atomic_active_, active ? 1U : 0U, __ATOMIC_RELEASE);
+  }
+  __attribute__((always_inline)) inline bool exchangeSync2wActiveSim(bool active) {
+    sync2w_active_ = active;
+    return __atomic_exchange_n(&sync2w_atomic_active_, active ? 1U : 0U, __ATOMIC_ACQ_REL) != 0U;
+  }
+
+  void latchHwGpspi2FrameLocked() {
+    memcpy(sync2w_hw_fifo_, sync2w_codec_.activeTxFrame(), kC5cSync2wFrameBytes);
+    sync2w_hw_bit_pos_ = 0U;
+    sync2w_cs_parked_ = false;
+    sync2w_reload_calls_++;
+  }
+
+  uint8_t currentHwMisoBitLocked() const {
+    if (sync2w_cs_parked_ || sync2w_hw_bit_pos_ >= (kC5cSync2wFrameBytes * 8U)) {
+      return 0U;
+    }
+    const size_t byte_idx = static_cast<size_t>(sync2w_hw_bit_pos_ >> 3U);
+    const uint8_t bit_idx = static_cast<uint8_t>(7U - (sync2w_hw_bit_pos_ & 7U));
+    return static_cast<uint8_t>((sync2w_hw_fifo_[byte_idx] >> bit_idx) & 1U);
+  }
+
+  Sync2wEdgeAction sync2wClockEdge(bool level_high, uint64_t now_us, uint8_t* out_sampled_bit = nullptr) {
+    if (!loadSync2wActiveSim()) {
+      if (out_sampled_bit) *out_sampled_bit = 0U;
+      return Sync2wEdgeAction::None;
+    }
+    if (sync2w_cache_disabled_.load(std::memory_order_acquire)) {
+      sync2w_cache_off_edges_.fetch_add(1U, std::memory_order_relaxed);
+    }
+    std::lock_guard<std::mutex> lock(sync2w_mux_);
+    if (now_us > sync2w_now_us_) {
+      sync2w_now_us_ = now_us;
+    }
+    if (level_high && !sync2w_cs_parked_) {
+      // Mode 0 (CPOL=0, CPHA=0): master samples MISO on rising edge; slave shifts next bit on falling
+      if (out_sampled_bit) {
+        *out_sampled_bit = currentHwMisoBitLocked();
+      }
+    } else if (!level_high && !sync2w_cs_parked_) {
+      if (sync2w_hw_bit_pos_ < (kC5cSync2wFrameBytes * 8U)) {
+        sync2w_hw_bit_pos_++;
+      }
+    }
     const Sync2wEdgeAction act = sync2w_codec_.onClockEdgeIsr(level_high, now_us);
     if (act == Sync2wEdgeAction::ReloadTxFrame) {
-      sync2w_reload_calls_++;
+      latchHwGpspi2FrameLocked();
     } else if (act == Sync2wEdgeAction::EnterDownlink) {
+      sync2w_cs_parked_ = true;
       sync2w_park_cs_calls_++;
     } else if (act == Sync2wEdgeAction::ExitToUart) {
+      sync2w_cs_parked_ = true;
       sync2w_park_cs_calls_++;
       sync2w_isr_hiz_calls_++;
     }
@@ -189,7 +249,8 @@ class MockHal : public IRadioHal, public ITransportHal, public ISystemHal {
   }
 
   int sync2wReadRxByte() {
-    if (!sync2w_active_) return -1;
+    if (!loadSync2wActiveSim()) return -1;
+    std::lock_guard<std::mutex> lock(sync2w_mux_);
     return sync2w_codec_.dequeueRxByte();
   }
 
@@ -514,13 +575,10 @@ class MockHal : public IRadioHal, public ITransportHal, public ISystemHal {
       return true;
     }
     if (port == kPortUart1) {
-      if (sync2w_active_) {
-        const bool ok = sync2w_codec_.enqueueTxAtomic(
+      if (loadSync2wActiveSim()) {
+        std::lock_guard<std::mutex> lock(sync2w_mux_);
+        return sync2w_codec_.enqueueTxAtomic(
             reinterpret_cast<const uint8_t*>(data), len);
-        if (ok && sync2w_codec_.tryPrimeIdleTxFrame(sync2w_now_us_)) {
-          sync2w_reload_calls_++;
-        }
-        return ok;
       }
       if (!uart_tx_attached_) {
         return false;
@@ -537,12 +595,9 @@ class MockHal : public IRadioHal, public ITransportHal, public ISystemHal {
     if (port >= kC5cMaxPorts || !data) return false;
     if (port == kPortUsb && usb_backpressure_full_) return false;
     if (port == kPortUart1) {
-      if (sync2w_active_) {
-        const bool ok = sync2w_codec_.enqueueTxAtomic(data, len);
-        if (ok && sync2w_codec_.tryPrimeIdleTxFrame(sync2w_now_us_)) {
-          sync2w_reload_calls_++;
-        }
-        return ok;
+      if (loadSync2wActiveSim()) {
+        std::lock_guard<std::mutex> lock(sync2w_mux_);
+        return sync2w_codec_.enqueueTxAtomic(data, len);
       }
       if (!uart_tx_attached_) return false;
     }
@@ -551,7 +606,7 @@ class MockHal : public IRadioHal, public ITransportHal, public ISystemHal {
   }
 
   void uartTxAttach() override {
-    if (sync2w_active_) return;
+    if (loadSync2wActiveSim()) return;
     if (!uart_tx_attached_) {
       uart_tx_attached_ = true;
       uart_attach_calls_++;
@@ -559,23 +614,23 @@ class MockHal : public IRadioHal, public ITransportHal, public ISystemHal {
   }
 
   void uartTxDetach() override {
-    if (sync2w_active_) return;
+    if (loadSync2wActiveSim()) return;
     if (uart_tx_attached_) {
       uart_tx_attached_ = false;
       uart_detach_calls_++;
     }
   }
 
-  bool isUartTxAttached() const override { return uart_tx_attached_ || sync2w_active_; }
+  bool isUartTxAttached() const override { return uart_tx_attached_ || loadSync2wActiveSim(); }
   void uartTxFlush() override {
-    if (sync2w_active_) return;
+    if (loadSync2wActiveSim()) return;
     uart_flush_calls_++;
   }
   bool setPortBaudRate(PortId port, uint32_t baud_rate) override {
     if (port == kPortUsb) {
       return true;
     }
-    if (port != kPortUart1 || sync2w_active_) {
+    if (port != kPortUart1 || loadSync2wActiveSim()) {
       return false;
     }
     if (fail_baud_change_ || baud_rate < kC5cUartMinBaud || baud_rate > kC5cUartMaxBaud) {
@@ -603,20 +658,26 @@ class MockHal : public IRadioHal, public ITransportHal, public ISystemHal {
 #endif
       return false;
     }
-    if (sync2w_active_) return true;
+    if (loadSync2wActiveSim()) return true;
     sync2w_enter_calls_++;
-    sync2w_active_ = true;
     uart_tx_attached_ = false;
-    sync2w_now_us_ = static_cast<uint64_t>(now_ms_) * 1000ULL;
-    sync2w_codec_.reset(sync2w_now_us_);
-    sync2w_reload_calls_++;
+    {
+      std::lock_guard<std::mutex> lock(sync2w_mux_);
+      sync2w_now_us_ = static_cast<uint64_t>(now_ms_) * 1000ULL;
+      sync2w_codec_.reset(sync2w_now_us_);
+      latchHwGpspi2FrameLocked();
+    }
+    storeSync2wActiveSim(true);
     return true;
   }
 
   void exitSync2w() override {
-    if (!sync2w_active_) return;
+    if (!exchangeSync2wActiveSim(false)) return;
     sync2w_exit_calls_++;
-    sync2w_active_ = false;
+    {
+      std::lock_guard<std::mutex> lock(sync2w_mux_);
+      sync2w_cs_parked_ = true;
+    }
     uart1_baud_ = kC5cUartDefaultBaud;
 #if C5C_UART1_QUIET_HIZ
     uart_tx_attached_ = false;
@@ -625,20 +686,24 @@ class MockHal : public IRadioHal, public ITransportHal, public ISystemHal {
 #endif
   }
 
-  bool isSync2wActive() const override { return sync2w_active_; }
+  bool isSync2wActive() const override { return loadSync2wActiveSim(); }
 
   bool pollSync2w(uint32_t now_ms) override {
-    if (!sync2w_active_) return false;
-    const uint64_t now_us = static_cast<uint64_t>(now_ms) * 1000ULL;
-    if (now_us > sync2w_now_us_) {
-      sync2w_now_us_ = now_us;
+    if (!loadSync2wActiveSim()) return false;
+    bool need_exit = false;
+    {
+      std::lock_guard<std::mutex> lock(sync2w_mux_);
+      const uint64_t now_us = static_cast<uint64_t>(now_ms) * 1000ULL;
+      if (now_us > sync2w_now_us_) {
+        sync2w_now_us_ = now_us;
+      }
+      if (sync2w_codec_.isExitRequested() || sync2w_codec_.checkWatchdogExpired(sync2w_now_us_)) {
+        need_exit = true;
+      }
     }
-    if (sync2w_codec_.isExitRequested() || sync2w_codec_.checkWatchdogExpired(sync2w_now_us_)) {
+    if (need_exit) {
       exitSync2w();
       return true;
-    }
-    if (sync2w_codec_.tryPrimeIdleTxFrame(sync2w_now_us_)) {
-      sync2w_reload_calls_++;
     }
     return false;
   }

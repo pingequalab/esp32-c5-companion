@@ -6,6 +6,7 @@ Driven directly from declarative single source of truth: boards/version.json & b
 
 from __future__ import annotations
 
+import collections
 import hashlib
 import json
 import pathlib
@@ -33,6 +34,548 @@ EXPECTED_ROLE_OFFSETS: dict[str, int] = {
 
 REPO_ROOT = SCRIPT_DIR.parent
 DIST_ROOT = REPO_ROOT / "build" / "dist"
+BUILD_OBJ_ROOT = REPO_ROOT / "build" / "obj"
+
+CALLER_SAVED_REGS = (1, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 17, 28, 29, 30, 31)
+
+
+def _sign_ext(val: int, bits: int) -> int:
+    sign = 1 << (bits - 1)
+    return (val & (sign - 1)) - (val & sign)
+
+
+def audit_rv32imc_elf_iram_callgraph(elf_path: pathlib.Path) -> tuple[bool, str]:
+    """Pure-Python RV32IMC static call-graph & Flash dereference auditor for SYNC-2W GPIO ISR.
+
+    Recursively decodes 32-bit RV32IM and 16-bit RVC instructions starting from:
+      - gpio_intr_service
+      - Esp32C5Hal::onSync2wClkEdgeIsr
+      - systimer_ticks_to_us
+    Enforces zero tolerance on:
+      1. Any reachable instruction target outside .iram0.text / mask ROM (0x40000000..0x40060000)
+      2. Any .flash.text / .flash.rodata memory load/store dereference or Flash pointer setup
+      3. Any unknown indirect jump/call (c.jr / c.jalr / jalr) outside the two audited ESP-IDF
+         kernel dispatchers whose concrete targets are already anchored in the root set.
+    """
+    if not elf_path.is_file():
+        return False, f"missing ELF file {elf_path}"
+    data = elf_path.read_bytes()
+    if len(data) < 52 or data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1:
+        return False, "invalid ELF32 little-endian header"
+
+    (
+        _e_type,
+        e_machine,
+        _e_version,
+        _e_entry,
+        _e_phoff,
+        e_shoff,
+        _e_flags,
+        _e_ehsize,
+        _e_phentsize,
+        _e_phnum,
+        e_shentsize,
+        e_shnum,
+        e_shstrndx,
+    ) = struct.unpack_from("<HHIIIIIHHHHHH", data, 16)
+    if e_machine != 243:
+        return False, f"unexpected ELF e_machine={e_machine} (want 243 EM_RISCV)"
+    if e_shnum == 0 or e_shstrndx >= e_shnum:
+        return False, "missing ELF section header table"
+
+    raw_secs = [
+        struct.unpack_from("<10I", data, e_shoff + i * e_shentsize)
+        for i in range(e_shnum)
+    ]
+    shstr_off, shstr_sz = raw_secs[e_shstrndx][4], raw_secs[e_shstrndx][5]
+    shstr = data[shstr_off : shstr_off + shstr_sz]
+
+    def get_cstr(blob: bytes, off: int) -> str:
+        end = blob.find(b"\x00", off)
+        if end < 0:
+            return ""
+        return blob[off:end].decode("utf-8", errors="replace")
+
+    sec_info: list[tuple[str, int, int, int, int, int]] = []
+    for sh in raw_secs:
+        sec_info.append((get_cstr(shstr, sh[0]), sh[1], sh[2], sh[3], sh[4], sh[5]))
+
+    def classify_addr(vaddr: int) -> tuple[str, bool, bool]:
+        # Returns (section_name, is_exec_iram_or_rom, is_flash_xip)
+        if 0x40000000 <= vaddr < 0x40060000:
+            return "ROM", True, False
+        matched_sec = ""
+        for sname, _stype, sflags, saddr, _soff, ssize in sec_info:
+            if (sflags & 0x2) and sname != ".flash_rodata_dummy" and saddr <= vaddr < saddr + ssize:
+                matched_sec = sname
+                is_iram_exec = sname.startswith(".iram0.") and bool(sflags & 0x4)
+                is_flash = (
+                    sname.startswith(".flash.")
+                    or sname == ".eh_frame"
+                    or (0x42000000 <= vaddr < 0x44000000)
+                )
+                return sname, is_iram_exec, is_flash
+        if 0x42000000 <= vaddr < 0x44000000:
+            return matched_sec or "FLASH_XIP", False, True
+        return matched_sec or "OTHER", False, False
+
+    def read_code(vaddr: int, length: int) -> bytes | None:
+        for _sname, stype, sflags, saddr, soff, ssize in sec_info:
+            if (sflags & 0x2) and stype == 1 and saddr <= vaddr and vaddr + length <= saddr + ssize:
+                off = soff + (vaddr - saddr)
+                return data[off : off + length]
+        return None
+
+    func_syms: list[tuple[int, int, str, str]] = []
+    syms_by_addr: dict[int, str] = {}
+    gp_addr: int | None = None
+    root_gpio_service: int | None = None
+    root_sync2w_isr: int | None = None
+    root_systimer_us: int | None = None
+
+    for sh in raw_secs:
+        if sh[1] != 2:  # SHT_SYMTAB
+            continue
+        sym_off, sym_sz, str_idx, entsz = sh[4], sh[5], sh[6], sh[9] or 16
+        strtab = data[raw_secs[str_idx][4] : raw_secs[str_idx][4] + raw_secs[str_idx][5]]
+        for off in range(sym_off, sym_off + sym_sz, entsz):
+            st_name, st_value, st_size, st_info, _st_other, st_shndx = struct.unpack_from(
+                "<IIIBBH", data, off
+            )
+            sname = get_cstr(strtab, st_name)
+            if not sname:
+                continue
+            if sname == "__global_pointer$":
+                gp_addr = st_value
+            stype = st_info & 0xF
+            if st_value != 0:
+                if st_value not in syms_by_addr or stype == 2:
+                    syms_by_addr[st_value] = sname
+                if stype == 2 and st_shndx < len(sec_info):
+                    sec_name = sec_info[st_shndx][0]
+                    func_syms.append((st_value & ~1, st_size, sname, sec_name))
+                    if sname == "gpio_intr_service":
+                        root_gpio_service = st_value & ~1
+                    elif "Esp32C5Hal" in sname and "onSync2wClkEdgeIsr" in sname:
+                        root_sync2w_isr = st_value & ~1
+                    elif sname == "systimer_ticks_to_us":
+                        root_systimer_us = st_value & ~1
+
+    missing_roots = [
+        rname
+        for rname, rval in (
+            ("gpio_intr_service", root_gpio_service),
+            ("Esp32C5Hal::onSync2wClkEdgeIsr", root_sync2w_isr),
+            ("systimer_ticks_to_us", root_systimer_us),
+        )
+        if rval is None
+    ]
+    if missing_roots:
+        return False, f"missing required ISR audit root symbol(s): {', '.join(missing_roots)}"
+
+    func_syms.sort(key=lambda x: (x[0], -x[1]))
+
+    def resolve_func(vaddr: int) -> tuple[int, int, str, str] | None:
+        cand_idx = -1
+        for idx, (faddr, _fsz, _fname, _fsec) in enumerate(func_syms):
+            if faddr <= vaddr:
+                cand_idx = idx
+            else:
+                break
+        if cand_idx < 0:
+            return None
+        faddr, fsz, fname, fsec = func_syms[cand_idx]
+        if fsz > 0:
+            if vaddr < faddr + fsz:
+                return (faddr, fsz, fname, fsec)
+            return None
+        if vaddr == faddr:
+            for naddr, _nsz, _nname, nsec in func_syms[cand_idx + 1 :]:
+                if naddr > faddr and nsec == fsec:
+                    return (faddr, naddr - faddr, fname, fsec)
+        return None
+
+    assert root_gpio_service is not None
+    assert root_sync2w_isr is not None
+    assert root_systimer_us is not None
+    queue: collections.deque[tuple[int, str]] = collections.deque(
+        [
+            (root_gpio_service, "root:gpio_intr_service"),
+            (root_sync2w_isr, "root:onSync2wClkEdgeIsr"),
+            (root_systimer_us, "root:systimer_ticks_to_us"),
+        ]
+    )
+    visited_funcs: set[int] = set()
+    visited_rom: set[int] = set()
+    violations: list[str] = []
+    audited_insns = 0
+
+    def invalidate_caller_saved(regs: dict[int, int]) -> None:
+        for r in CALLER_SAVED_REGS:
+            regs.pop(r, None)
+
+    def reset_regs() -> dict[int, int]:
+        base = {0: 0}
+        if gp_addr is not None:
+            base[3] = gp_addr
+        return base
+
+    def check_target_edge(tgt: int, caller_desc: str, finfo: tuple[int, int, str, str]) -> None:
+        faddr, fsz, _fname, _fsec = finfo
+        tsec, is_ok_exec, is_flash = classify_addr(tgt)
+        if is_flash or not is_ok_exec:
+            tsym = syms_by_addr.get(tgt, hex(tgt))
+            violations.append(f"{caller_desc} -> {tsym}@{hex(tgt)} [{tsec}] (non-IRAM code target)")
+            return
+        if not (faddr <= tgt < faddr + fsz):
+            queue.append((tgt, caller_desc))
+
+    def check_mem_deref(maddr: int, op_desc: str, caller_desc: str) -> None:
+        msec, _is_exec, is_flash = classify_addr(maddr)
+        if is_flash:
+            msym = syms_by_addr.get(maddr, hex(maddr))
+            violations.append(f"{caller_desc}: {op_desc} dereferences Flash {msym}@{hex(maddr)} [{msec}]")
+
+    def check_ptr_materialize(maddr: int, fname: str, caller_desc: str) -> None:
+        msec, _is_exec, is_flash = classify_addr(maddr)
+        # Also catch %hi20 LUI/AUIPC targeting the page immediately below 0x42000000
+        # (used when %lo12 sign-extends negative for an address near 0x42000000..0x420007ff)
+        if not is_flash and not (0x41FFF000 <= maddr < 0x44000000):
+            return
+        # ESP-IDF FreeRTOS vPortExitCritical materializes __FILE__/__func__/expr literals ONLY on
+        # its fatal uxCriticalNesting==0 panic path into __assert_func (which checks
+        # spi_flash_cache_enabled() before dereferencing). All user & non-assert ISR functions
+        # have strict 0 tolerance even on materializing a Flash pointer via LUI/AUIPC (+ ADDI).
+        if fname == "vPortExitCritical":
+            return
+        msym = syms_by_addr.get(maddr, hex(maddr))
+        violations.append(
+            f"{caller_desc}: materializes Flash address {msym}@{hex(maddr)} [{msec or 'FLASH_HI20'}]"
+        )
+
+    while queue:
+        target_addr, via = queue.popleft()
+        tsec, is_ok_exec, is_flash = classify_addr(target_addr)
+        if is_flash or not is_ok_exec:
+            tsym = syms_by_addr.get(target_addr, hex(target_addr))
+            violations.append(f"{via} -> {tsym}@{hex(target_addr)} [{tsec}]")
+            continue
+        if tsec == "ROM":
+            visited_rom.add(target_addr)
+            continue
+
+        finfo = resolve_func(target_addr)
+        if finfo is None:
+            violations.append(f"{via} -> unresolved IRAM symbol @{hex(target_addr)} [{tsec}]")
+            continue
+        faddr, fsz, fname, fsec = finfo
+        if faddr in visited_funcs:
+            continue
+        visited_funcs.add(faddr)
+
+        if not fsec.startswith(".iram0."):
+            violations.append(f"{fname}@{hex(faddr)} placed in [{fsec}] instead of .iram0.text")
+            continue
+        code = read_code(faddr, fsz)
+        if code is None:
+            violations.append(f"{fname}@{hex(faddr)} unreadable section bytes")
+            continue
+
+        regs = reset_regs()
+        after_uncond = False
+        branch_snapshots: dict[int, dict[int, int]] = {}
+        known_kernel_indirect = 0
+        off = 0
+
+        def propagate_local_branch(tgt_pc: int, cur_regs: dict[int, int]) -> None:
+            if faddr <= tgt_pc < faddr + fsz:
+                snap = branch_snapshots.get(tgt_pc)
+                if snap is None:
+                    branch_snapshots[tgt_pc] = dict(cur_regs)
+                else:
+                    for rk, rv in cur_regs.items():
+                        if rk not in snap:
+                            snap[rk] = rv
+
+        while off < fsz:
+            pc = faddr + off
+            if pc in branch_snapshots:
+                snap = branch_snapshots[pc]
+                if after_uncond:
+                    regs = dict(snap)
+                else:
+                    for rk, rv in snap.items():
+                        if rk not in regs:
+                            regs[rk] = rv
+            after_uncond = False
+            loc = f"{fname}+{hex(pc - faddr)}({hex(pc)})"
+            h0 = struct.unpack_from("<H", code, off)[0]
+            audited_insns += 1
+
+            if (h0 & 0x3) != 0x3:
+                # 16-bit RVC instruction
+                op = h0 & 0x3
+                funct3 = (h0 >> 13) & 0x7
+                if op == 0:
+                    if funct3 == 0:  # C.ADDI4SPN
+                        rd_p = 8 + ((h0 >> 2) & 0x7)
+                        regs.pop(rd_p, None)
+                    elif funct3 == 2:  # C.LW
+                        rd_p = 8 + ((h0 >> 2) & 0x7)
+                        rs1_p = 8 + ((h0 >> 7) & 0x7)
+                        uimm = (
+                            (((h0 >> 6) & 1) << 2)
+                            | (((h0 >> 10) & 7) << 3)
+                            | (((h0 >> 5) & 1) << 6)
+                        )
+                        if rs1_p in regs:
+                            check_mem_deref((regs[rs1_p] + uimm) & 0xFFFFFFFF, "c.lw", loc)
+                        regs.pop(rd_p, None)
+                    elif funct3 == 6:  # C.SW
+                        rs1_p = 8 + ((h0 >> 7) & 0x7)
+                        uimm = (
+                            (((h0 >> 6) & 1) << 2)
+                            | (((h0 >> 10) & 7) << 3)
+                            | (((h0 >> 5) & 1) << 6)
+                        )
+                        if rs1_p in regs:
+                            check_mem_deref((regs[rs1_p] + uimm) & 0xFFFFFFFF, "c.sw", loc)
+                elif op == 1:
+                    if funct3 == 0:  # C.ADDI / C.NOP
+                        rd = (h0 >> 7) & 0x1F
+                        imm = _sign_ext((((h0 >> 12) & 1) << 5) | ((h0 >> 2) & 0x1F), 6)
+                        if rd not in (0, 3):
+                            if rd in regs:
+                                val = (regs[rd] + imm) & 0xFFFFFFFF
+                                check_ptr_materialize(val, fname, loc)
+                                regs[rd] = val
+                            else:
+                                regs.pop(rd, None)
+                    elif funct3 in (1, 5):  # C.JAL (1), C.J (5)
+                        imm = _sign_ext(
+                            (((h0 >> 12) & 1) << 11)
+                            | (((h0 >> 11) & 1) << 4)
+                            | (((h0 >> 9) & 3) << 8)
+                            | (((h0 >> 8) & 1) << 10)
+                            | (((h0 >> 7) & 1) << 6)
+                            | (((h0 >> 6) & 1) << 7)
+                            | (((h0 >> 3) & 7) << 1)
+                            | (((h0 >> 2) & 1) << 5),
+                            12,
+                        )
+                        tgt = (pc + imm) & 0xFFFFFFFF
+                        check_target_edge(tgt, loc, finfo)
+                        if funct3 == 1:
+                            invalidate_caller_saved(regs)
+                        else:
+                            propagate_local_branch(tgt, regs)
+                            regs = reset_regs()
+                            after_uncond = True
+                    elif funct3 == 2:  # C.LI
+                        rd = (h0 >> 7) & 0x1F
+                        imm = _sign_ext((((h0 >> 12) & 1) << 5) | ((h0 >> 2) & 0x1F), 6)
+                        if rd not in (0, 3):
+                            regs[rd] = imm & 0xFFFFFFFF
+                    elif funct3 == 3:  # C.LUI / C.ADDI16SP
+                        rd = (h0 >> 7) & 0x1F
+                        if rd not in (0, 2, 3):
+                            imm = _sign_ext(
+                                (((h0 >> 12) & 1) << 17) | (((h0 >> 2) & 0x1F) << 12), 18
+                            )
+                            val = imm & 0xFFFFFFFF
+                            check_ptr_materialize(val, fname, loc)
+                            regs[rd] = val
+                    elif funct3 == 4:  # C.SRLI / C.SRAI / C.ANDI / C.SUB / C.XOR / C.OR / C.AND
+                        rd_p = 8 + ((h0 >> 7) & 0x7)
+                        regs.pop(rd_p, None)
+                    elif funct3 in (6, 7):  # C.BEQZ / C.BNEZ
+                        imm = _sign_ext(
+                            (((h0 >> 12) & 1) << 8)
+                            | (((h0 >> 10) & 3) << 3)
+                            | (((h0 >> 5) & 3) << 6)
+                            | (((h0 >> 3) & 3) << 1)
+                            | (((h0 >> 2) & 1) << 5),
+                            9,
+                        )
+                        tgt = (pc + imm) & 0xFFFFFFFF
+                        check_target_edge(tgt, loc, finfo)
+                        propagate_local_branch(tgt, regs)
+                elif op == 2:
+                    if funct3 in (0, 2):  # C.SLLI / C.LWSP
+                        rd = (h0 >> 7) & 0x1F
+                        if rd not in (0, 3):
+                            regs.pop(rd, None)
+                    elif funct3 == 4:
+                        bit12 = (h0 >> 12) & 1
+                        rs1 = (h0 >> 7) & 0x1F
+                        rs2 = (h0 >> 2) & 0x1F
+                        if rs2 == 0 and rs1 != 0:
+                            if bit12 == 0 and rs1 == 1:
+                                regs = reset_regs()  # c.jr ra (ret)
+                                after_uncond = True
+                            elif rs1 in regs:
+                                tgt = regs[rs1] & ~1 & 0xFFFFFFFF
+                                check_target_edge(tgt, loc, finfo)
+                                if bit12 == 1:
+                                    invalidate_caller_saved(regs)
+                                else:
+                                    propagate_local_branch(tgt, regs)
+                                    regs = reset_regs()
+                                    after_uncond = True
+                            else:
+                                mnem = "c.jalr" if bit12 else "c.jr"
+                                if (
+                                    fname in ("gpio_intr_service", "esp_timer_impl_get_time", "esp_timer_get_time")
+                                    and known_kernel_indirect == 0
+                                ):
+                                    known_kernel_indirect += 1
+                                else:
+                                    violations.append(f"{loc}: unknown indirect {mnem} x{rs1}")
+                                if bit12 == 1:
+                                    invalidate_caller_saved(regs)
+                                else:
+                                    regs = reset_regs()
+                                    after_uncond = True
+                        elif rs2 != 0 and rs1 != 0:
+                            if bit12 == 0:  # C.MV rd, rs2
+                                if rs1 != 3:
+                                    if rs2 in regs:
+                                        regs[rs1] = regs[rs2]
+                                    else:
+                                        regs.pop(rs1, None)
+                            else:  # C.ADD rd, rs2
+                                if rs1 in regs:
+                                    check_ptr_materialize(regs[rs1], fname, loc)
+                                if rs2 in regs:
+                                    check_ptr_materialize(regs[rs2], fname, loc)
+                                if rs1 != 3:
+                                    regs.pop(rs1, None)
+                off += 2
+            else:
+                # 32-bit RV32IM instruction
+                if off + 4 > fsz:
+                    violations.append(f"{loc}: truncated 32-bit instruction at function boundary")
+                    break
+                w = struct.unpack_from("<I", code, off)[0]
+                opcode = w & 0x7F
+                rd = (w >> 7) & 0x1F
+                funct3 = (w >> 12) & 0x7
+                rs1 = (w >> 15) & 0x1F
+                rs2 = (w >> 20) & 0x1F
+
+                if opcode == 0x37:  # LUI
+                    val = w & 0xFFFFF000
+                    check_ptr_materialize(val, fname, loc)
+                    if rd not in (0, 3):
+                        regs[rd] = val
+                elif opcode == 0x17:  # AUIPC
+                    val = (pc + _sign_ext(w & 0xFFFFF000, 32)) & 0xFFFFFFFF
+                    check_ptr_materialize(val, fname, loc)
+                    if rd not in (0, 3):
+                        regs[rd] = val
+                elif opcode == 0x6F:  # JAL
+                    imm = _sign_ext(
+                        (((w >> 31) & 1) << 20)
+                        | (((w >> 21) & 0x3FF) << 1)
+                        | (((w >> 20) & 1) << 11)
+                        | (((w >> 12) & 0xFF) << 12),
+                        21,
+                    )
+                    tgt = (pc + imm) & 0xFFFFFFFF
+                    check_target_edge(tgt, loc, finfo)
+                    if rd == 1:
+                        invalidate_caller_saved(regs)
+                    elif rd == 0:
+                        propagate_local_branch(tgt, regs)
+                        regs = reset_regs()
+                        after_uncond = True
+                    elif rd != 3:
+                        regs.pop(rd, None)
+                elif opcode == 0x67:  # JALR
+                    imm = _sign_ext((w >> 20) & 0xFFF, 12)
+                    if rd == 0 and rs1 == 1 and imm == 0:
+                        regs = reset_regs()  # ret
+                        after_uncond = True
+                    elif rs1 in regs:
+                        tgt = (regs[rs1] + imm) & ~1 & 0xFFFFFFFF
+                        check_target_edge(tgt, loc, finfo)
+                        if rd == 1:
+                            invalidate_caller_saved(regs)
+                        elif rd == 0:
+                            propagate_local_branch(tgt, regs)
+                            regs = reset_regs()
+                            after_uncond = True
+                        elif rd != 3:
+                            regs.pop(rd, None)
+                    else:
+                        if (
+                            fname in ("gpio_intr_service", "esp_timer_impl_get_time", "esp_timer_get_time")
+                            and known_kernel_indirect == 0
+                        ):
+                            known_kernel_indirect += 1
+                        else:
+                            violations.append(f"{loc}: unknown indirect jalr x{rd}, {imm}(x{rs1})")
+                        if rd == 1:
+                            invalidate_caller_saved(regs)
+                        elif rd == 0:
+                            regs = reset_regs()
+                            after_uncond = True
+                        elif rd != 3:
+                            regs.pop(rd, None)
+                elif opcode == 0x63:  # BRANCH
+                    imm = _sign_ext(
+                        (((w >> 31) & 1) << 12)
+                        | (((w >> 25) & 0x3F) << 5)
+                        | (((w >> 8) & 0xF) << 1)
+                        | (((w >> 7) & 1) << 11),
+                        13,
+                    )
+                    tgt = (pc + imm) & 0xFFFFFFFF
+                    check_target_edge(tgt, loc, finfo)
+                    propagate_local_branch(tgt, regs)
+                elif opcode == 0x03:  # LOAD
+                    imm = _sign_ext((w >> 20) & 0xFFF, 12)
+                    if rs1 in regs:
+                        check_mem_deref((regs[rs1] + imm) & 0xFFFFFFFF, "load", loc)
+                    if rd not in (0, 3):
+                        regs.pop(rd, None)
+                elif opcode == 0x23:  # STORE
+                    imm = _sign_ext((((w >> 25) & 0x7F) << 5) | ((w >> 7) & 0x1F), 12)
+                    if rs1 in regs:
+                        check_mem_deref((regs[rs1] + imm) & 0xFFFFFFFF, "store", loc)
+                elif opcode == 0x13:  # OP-IMM
+                    imm = _sign_ext((w >> 20) & 0xFFF, 12)
+                    if funct3 == 0:  # ADDI
+                        if rs1 == 0:
+                            if rd not in (0, 3):
+                                regs[rd] = imm & 0xFFFFFFFF
+                        elif rs1 in regs:
+                            val = (regs[rs1] + imm) & 0xFFFFFFFF
+                            check_ptr_materialize(val, fname, loc)
+                            if rd not in (0, 3):
+                                regs[rd] = val
+                        elif rd not in (0, 3):
+                            regs.pop(rd, None)
+                    elif rd not in (0, 3):
+                        regs.pop(rd, None)
+                elif opcode == 0x33:  # OP (detect indexed Flash table base in ADD)
+                    if rs1 in regs:
+                        check_ptr_materialize(regs[rs1], fname, loc)
+                    if rs2 in regs:
+                        check_ptr_materialize(regs[rs2], fname, loc)
+                    if rd not in (0, 3):
+                        regs.pop(rd, None)
+                else:
+                    if rd not in (0, 3):
+                        regs.pop(rd, None)
+                off += 4
+
+    if violations:
+        return False, "; ".join(violations[:6])
+    return (
+        True,
+        f"iram_funcs={len(visited_funcs)} rom_funcs={len(visited_rom)} insns={audited_insns}",
+    )
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -328,8 +871,19 @@ def verify_target(gate: Gate, board: dict[str, Any]) -> None:
         gate.check(oss_qm_tok in app, f"{target}: OSS QM board string {ident['qm_board_name']} present")
         gate.check(ident["flash_url"].encode("ascii") in app, f"{target}: OSS flash_url present")
 
+    elf_path = BUILD_OBJ_ROOT / target / "esp32_c5_companion.ino.elf"
+    iram_ok, iram_detail = audit_rv32imc_elf_iram_callgraph(elf_path)
+    gate.check(
+        iram_ok,
+        f"{target}: RV32IMC ELF IRAM ISR call-graph static audit (0 Flash text/rodata/indirect)",
+        iram_detail,
+    )
+
     pct = len(app) * 100.0 / HUGE_APP0_SIZE
-    print(f"[OK] {target}: app={len(app):,} B ({pct:.1f}% of 3MB huge_app), merged={len(merged):,} B")
+    print(
+        f"[OK] {target}: app={len(app):,} B ({pct:.1f}% of 3MB huge_app), "
+        f"merged={len(merged):,} B, iram_audit=({iram_detail})"
+    )
 
 
 def main() -> int:
