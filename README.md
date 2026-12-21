@@ -10,13 +10,19 @@ One firmware image lets any ESP32-C5 companion board speak **five orthogonal ser
 
 ## Architecture Highlights
 
+The Quartermaster adapter also includes a native direct-node ESP-NOW hub
+candidate. See [the hub integration guide](docs/QM_HUB.md) for commands, peer
+limits, ownership, transport requirements and the remaining hardware checks.
+The hub listens on its home channel instead of scanning locally. Companion AIR
+leaf mode and third-party or multihop relaying are not implemented.
+
 - **Protocol-Agnostic Plugin Engine (`src/core/companion_engine.*`)**: Zero `switch(proto)` and zero protocol-specific `strcmp` in the engine. Every protocol lives in `src/protocols/` as an `IProtocolAdapter` owning its own case-sensitive `matchLine()` whitelist and registers into `ProtocolRegistry` via `ProtocolBundle`.
 - **Compile-Time & Runtime Pruning**: Built-in adapters toggle independently via `C5C_ENABLE_PROTO_EVIL`, `C5C_ENABLE_PROTO_QM`, `C5C_ENABLE_PROTO_PORKCHOP`, `C5C_ENABLE_PROTO_C5P`, and `C5C_ENABLE_PROTO_MARAUDER` (`0`..`5` subsets, including zero-protocol builds), and can also be masked at runtime via `C5cSettings::disabled_proto_mask`.
 - **Static 384 KB No-PSRAM Memory Model**:
   - **Purified `RadioCore`**: Single static 256-slot dual-band AP table (`sizeof(ApRecord) <= 64 B`) stripped of protocol-private fields, guarded by monotonic `generation` counters against LRU slot-reuse crosstalk. Non-blocking async scan state machine (`esp_wifi_scan_start(..., false)` + `WIFI_EVENT_SCAN_DONE`) keeps command RTT in milliseconds even during full 2.4/5 GHz sweeps.
   - **RF Startup & Self-Healing**: Enforces `QUIET_HIZ` before `150 ms` rail stabilization and automatically erases only the `"phy"` NVS calibration namespace (preserving `"c5c"` user settings) + restarts the Wi-Fi stack once if a cold dual-band sweep sees 0 APs.
   - **Radio-Off Idle Power Saving**: Automatically calls `esp_wifi_stop()` after `5 s` of scan idle or USB host disconnect while keeping native USB-CDC (`/dev/ttyACM0`) 100% online (avoiding `esp_light_sleep_start()` USB drops).
-  - **Shared 4 KB `SessionScratchPool`**: Mutually exclusive foreground session protocols share one zero-cleared 4096-byte static pool (`sizeof(SessionScratchPool) == 4096`).
+  - **Shared 32 KB `SessionScratchPool`**: Mutually exclusive foreground session protocols share one zero-cleared 32768-byte static pool. Quartermaster scanner deduplication and hub state use this same pool in their respective roles.
   - **`RadioArbiter`**: 3-tier lease arbitration (`ForegroundSession > OneShotScan > Background`) with RAII `ScopedRadioLease`.
   - **`SettingsStore` (`ISettingsHal`)**: Static POD (`<= 128 B`, `schema_ver=2`, `CRC32`) persisted to NVS `"c5c"/"cfg_v2"` with transactional rollback on save error.
 - **Zero-Heap Lock-Free Sniffing & Extension Hooks**: Lock-free SPSC `PromiscuousRing` (`32 × 256 B`) feeds `CompanionEngine::onPromiscuousFrame()` for receive-only 802.11 Beacon/Probe sniffing; generalized `PortId` indexing (`0=USB-CDC`, `1=UART1`, `2..3` reserved) supports post-handshake `RawStream` binary bypass and baud negotiation (`ITransportHal::setPortBaudRate()`, auto-reverting to `115200` + `QUIET_HIZ` on exit/idle).
@@ -52,7 +58,7 @@ No global `toUpperCase()` is performed on serial input. Idle shared UART1 enforc
 
 | Priority | Protocol Adapter | Prefix / Token Rule | Case Rule | Collisions |
 | :---: | :--- | :--- | :--- | :---: |
-| 10 | **Quartermaster v1** (`src/protocols/proto_qm.*`, clean-room from public `PROTOCOL.md`) | `#HELLO`, `#PLAN,...`, `#START`, `#STOP`, `#IDENT`, `#LED`, `#BOOTLOADER`, `#REBOOT`, `#HUB`/`#AIR` (`@H`/`@W`/`@S`/`@A`/`@L` + `*hh`) | `#` + UPPERCASE | 0 |
+| 10 | **Quartermaster v1** (`src/protocols/proto_qm.*`, public protocol implementation) | Wired scanner plus native direct hub: `#HUB`, `#USB`, `#PAIR`, `#ADMIT`, `#FORGET`, `#TO`; `#AIR` is unsupported. See [hub details](docs/QM_HUB.md). | `#` + UPPERCASE | 0 |
 | 20 | **C5+ Neutral Protocol** (`src/protocols/proto_c5p.*`, CC0 1.0) | `C5+HELLO`, `C5+SCAN [ALL\|2G\|5G]`, `C5+STOP`, `C5+QUIET`, `C5+JSON [0\|1]` | `C5+` prefix | 0 |
 | 30 | **Evil V2 UART + BG ESP-NOW** (`src/protocols/proto_evil.*`) | `PING`, `IDENT`, `INFO`, `SCAN`, `SCAN ALL`, `BAND ALL\|2G\|5G`, `CHAN ...`, `START`, `STOP`, `QUIET`, `CMD\|<TYPE>\|<SEQ>` | STRICT UPPERCASE | 0 |
 | 40 | **M5PORKCHOP / OnePork `JanusHog`** (`src/protocols/proto_porkchop.*`) | `ping`, `pork_caps` (`gps=0`, `fw=c5-companion`), `scan_networks`, `show_scan_results`, `stop`, `channel_view` | strict lowercase | 0 |

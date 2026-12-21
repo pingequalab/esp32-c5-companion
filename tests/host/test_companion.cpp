@@ -305,14 +305,16 @@ void test_quartermaster_protocol_v1_full() {
   eng.begin();
   hal.clearOutputs();
 
-  // #HELLO with valid independent *hh checksum -> @A then @H (11 fields after H -> 11 commas)
+  // #HELLO with valid independent *hh checksum -> @A, explicit @I, then @H.
   sendStr(eng, Origin::Uart, appendIndependentQmXor("#HELLO"));
   assert(hal.isUartTxAttached());
-  assert(hal.uart_lines_.size() == 2);
+  assert(hal.uart_lines_.size() == 3);
   assert(verifyQmChecksum(hal.uart_lines_[0]));
   assert(verifyQmChecksum(hal.uart_lines_[1]));
+  assert(verifyQmChecksum(hal.uart_lines_[2]));
   assert(hal.uart_lines_[0].rfind("@A,0,HELLO,ok,*", 0) == 0);
-  assert(hal.uart_lines_[1].rfind("@H,1,44bd8ddb4914,", 0) == 0);
+  assert(hal.uart_lines_[1].rfind("@I,1,44bd8ddb4914,44bd8ddb4914,efuse6*", 0) == 0);
+  assert(hal.uart_lines_[2].rfind("@H,1,44bd8ddb4914,", 0) == 0);
   assert(std::string(C5C_QM_BOARD_NAME) != "stamp-c5");
 #if C5C_BRAND_SCOUT_CAP
   assert(std::string(C5C_QM_BOARD_NAME) == "scout-c5");
@@ -324,8 +326,8 @@ void test_quartermaster_protocol_v1_full() {
 #else
   assert(std::string(C5C_QM_CAPABILITIES) == "wifi24+wifi5+compat");
 #endif
-  assert(hal.uart_lines_[1].find(",4,0," C5C_QM_BOARD_NAME "," C5C_QM_CAPABILITIES ",01,0,idle*") != std::string::npos);
-  assert(countCommas(hal.uart_lines_[1]) == 11);
+  assert(hal.uart_lines_[2].find(",4,0," C5C_QM_BOARD_NAME "," C5C_QM_CAPABILITIES ",01,0,idle*") != std::string::npos);
+  assert(countCommas(hal.uart_lines_[2]) == 11);
 
   // Known golden vector from PROTOCOL.md:63 (#PLAN,3,US,0842,1e,30,80,110,0*77)
   hal.clearOutputs();

@@ -21,6 +21,7 @@ SRCS=(
   "${REPO_ROOT}/src/core/radio_arbiter.cpp"
   "${REPO_ROOT}/src/core/settings_store.cpp"
   "${REPO_ROOT}/src/protocols/proto_evil.cpp"
+  "${REPO_ROOT}/src/core/qm_hub.cpp"
   "${REPO_ROOT}/src/protocols/proto_qm.cpp"
   "${REPO_ROOT}/src/protocols/proto_porkchop.cpp"
   "${REPO_ROOT}/src/protocols/proto_c5p.cpp"
@@ -46,6 +47,7 @@ PROTO_ENGINE_SRCS=(
   "${REPO_ROOT}/src/core/radio_arbiter.cpp"
   "${REPO_ROOT}/src/core/settings_store.cpp"
   "${REPO_ROOT}/src/protocols/proto_evil.cpp"
+  "${REPO_ROOT}/src/core/qm_hub.cpp"
   "${REPO_ROOT}/src/protocols/proto_qm.cpp"
   "${REPO_ROOT}/src/protocols/proto_porkchop.cpp"
   "${REPO_ROOT}/src/protocols/proto_c5p.cpp"
@@ -63,6 +65,7 @@ MATRIX_SRCS=(
   "${REPO_ROOT}/src/core/radio_arbiter.cpp"
   "${REPO_ROOT}/src/core/settings_store.cpp"
   "${REPO_ROOT}/src/protocols/proto_evil.cpp"
+  "${REPO_ROOT}/src/core/qm_hub.cpp"
   "${REPO_ROOT}/src/protocols/proto_qm.cpp"
   "${REPO_ROOT}/src/protocols/proto_porkchop.cpp"
   "${REPO_ROOT}/src/protocols/proto_c5p.cpp"
@@ -80,6 +83,7 @@ C5PV2_SRCS=(
   "${REPO_ROOT}/src/core/radio_arbiter.cpp"
   "${REPO_ROOT}/src/core/settings_store.cpp"
   "${REPO_ROOT}/src/protocols/proto_evil.cpp"
+  "${REPO_ROOT}/src/core/qm_hub.cpp"
   "${REPO_ROOT}/src/protocols/proto_qm.cpp"
   "${REPO_ROOT}/src/protocols/proto_porkchop.cpp"
   "${REPO_ROOT}/src/protocols/proto_c5p.cpp"
@@ -97,6 +101,7 @@ SYNC2W_SRCS=(
   "${REPO_ROOT}/src/core/radio_arbiter.cpp"
   "${REPO_ROOT}/src/core/settings_store.cpp"
   "${REPO_ROOT}/src/protocols/proto_evil.cpp"
+  "${REPO_ROOT}/src/core/qm_hub.cpp"
   "${REPO_ROOT}/src/protocols/proto_qm.cpp"
   "${REPO_ROOT}/src/protocols/proto_porkchop.cpp"
   "${REPO_ROOT}/src/protocols/proto_c5p.cpp"
@@ -262,3 +267,18 @@ clang++ "${CXXFLAGS[@]}" \
   "${SYNC2W_SRCS[@]}" \
   -o "${OUT_DIR}/test_sync2w"
 "${OUT_DIR}/test_sync2w"
+
+
+echo "==> Quartermaster native direct hub and engine integration"
+clang++ "${CXXFLAGS[@]}" -I"${REPO_ROOT}/src/core" \
+  "${REPO_ROOT}/src/core/qm_hub.cpp" \
+  "${REPO_ROOT}/tests/host/test_qm_hub.cpp" \
+  -o "${OUT_DIR}/test_qm_hub"
+"${OUT_DIR}/test_qm_hub"
+QM_HUB_ENGINE_SRCS=("${PROTO_ENGINE_SRCS[@]:0:${#PROTO_ENGINE_SRCS[@]}-1}")
+clang++ "${CXXFLAGS[@]}" -I"${REPO_ROOT}/src/core" \
+  -I"${REPO_ROOT}/src/protocols" -I"${REPO_ROOT}/tests/host" \
+  -DC5C_TARGET_CARDPUTER_ADV_EXT_CAP_SCOUTCAP=1 \
+  "${QM_HUB_ENGINE_SRCS[@]}" "${REPO_ROOT}/tests/host/test_qm_hub_integration.cpp" \
+  -o "${OUT_DIR}/test_qm_hub_integration"
+"${OUT_DIR}/test_qm_hub_integration"

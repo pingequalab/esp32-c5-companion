@@ -121,6 +121,7 @@ class RadioCore {
   bool setRadioPower(bool enable);
   bool ensureRadioAwake();
   bool isRadioPowered() const { return radio_enabled_; }
+  IQmHubHal* qmHubHal() { return radio_.qmHubHal(); }
 
   // Boot dual-band 0-AP RF calibration self-heal observability (max 1 attempt per boot)
   RfRecalState rfRecalState() const { return rf_recal_state_; }

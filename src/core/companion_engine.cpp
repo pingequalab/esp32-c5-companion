@@ -32,6 +32,7 @@ CompanionEngine::CompanionEngine(IRadioHal& radio_hal,
 }
 
 void CompanionEngine::begin() {
+  if (active_session_) active_session_->onSessionExit();
   for (size_t p = 0; p < kC5cMaxPorts; ++p) {
     port_acc_[p].reset();
     raw_stream_owner_[p] = nullptr;

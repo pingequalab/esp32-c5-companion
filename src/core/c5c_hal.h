@@ -7,6 +7,8 @@
 
 namespace c5c {
 
+class IQmHubHal;
+
 enum class LedKind : uint8_t {
   None = 0,
   Gpio = 1,
@@ -40,6 +42,10 @@ using PromiscuousCallback = void (*)(const PromiscuousFrame& frame, void* ctx);
 class IRadioHal {
  public:
   virtual ~IRadioHal() = default;
+
+  // Optional native Quartermaster hub support. A null pointer means that this
+  // platform has no viable hub implementation and must not advertise it.
+  virtual IQmHubHal* qmHubHal() { return nullptr; }
 
   virtual bool applyCountry(const CountryRule& rule) = 0;
 

@@ -948,11 +948,13 @@ void test_qm01_identity_2048_dedup_and_5_slice_streaming() {
     eng.begin();
     hal.clearOutputs();
 
-    // 1) Identical factory & legacy MAC -> no @I emitted
+    // 1) Explicit factory identity is emitted even when the legacy MAC matches.
     eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>("#HELLO\n"), 7);
-    assert(hal.usb_lines_.size() == 2U);
+    assert(hal.usb_lines_.size() == 3U);
     assert(hal.usb_lines_[0].rfind("@A,0,HELLO,ok,*", 0) == 0);
-    assert(hal.usb_lines_[1].rfind("@H,1,44bd8ddb4914,", 0) == 0);
+    assert(hal.usb_lines_[1].rfind("@I,1,44bd8ddb4914,44bd8ddb4914,efuse6*", 0) == 0);
+    assert(hal.usb_lines_[2].rfind("@H,1,44bd8ddb4914,", 0) == 0);
+    for (const auto& line : hal.usb_lines_) assert(verifyQmFrameXor(line));
     assert(eng.qm().nextSeq() == 1U);
 
     // 2) Diverged ESP32-C5 EUI-64 6B prefix -> @I emitted immediately before @H without consuming seq_
@@ -1381,8 +1383,9 @@ void test_qm02_ondemand_nimble_200ms_stagger_and_512_ble_dedup() {
     // Non-BLE session (#HELLO + #PLAN ble=0 + #PLAN ble=1 while idle) -> still 0 BLE init!
     hal.clearOutputs();
     eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>("#HELLO\n"), 7);
-    assert(hal.usb_lines_.size() == 2U);
-    assert(hal.usb_lines_[1].find("+ble,") != std::string::npos);
+    assert(hal.usb_lines_.size() == 3U);
+    assert(hal.usb_lines_[1].rfind("@I,1,44bd8ddb4914,44bd8ddb4914,efuse6*", 0) == 0);
+    assert(hal.usb_lines_[2].find("+ble,") != std::string::npos);
     assert(hal.ble_start_calls_ == 0);
 
     const char* p_off = "#PLAN,1,US,0040,0001,30,80,110,0\n#START\n";

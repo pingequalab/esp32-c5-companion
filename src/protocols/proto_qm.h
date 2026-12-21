@@ -9,6 +9,7 @@
 #include "../core/c5c_protocol.h"
 #include "../core/c5c_types.h"
 #include "../core/settings_store.h"
+#include "../core/qm_hub.h"
 
 namespace c5c {
 
@@ -53,9 +54,9 @@ struct QmScanSlice {
   bool          passive;
 };
 
-// Clean-room wired subset of Quartermaster Node serial protocol v1
-// Implemented strictly from public PROTOCOL.md (zero GPL code).
-class ProtoQuartermaster final : public IProtocolAdapter {
+// Quartermaster Node serial protocol v1 scanner and native direct-node hub.
+// Implemented from the public protocol specification.
+class ProtoQuartermaster final : public IProtocolAdapter, private IQmHubOutput {
  public:
   static constexpr uint8_t  kMaxSlices = 5U;
   // Pre-start admission watermark (ensures headroom for ~38 KiB on-demand NimBLE bring-up)
@@ -74,6 +75,7 @@ class ProtoQuartermaster final : public IProtocolAdapter {
                      ISystemHal& sys,
                      RadioArbiter* arbiter = nullptr,
                      SettingsStore* settings = nullptr);
+  ~ProtoQuartermaster() override { destroyHub(); }
 
   const ProtocolDescriptor& descriptor() const override;
   MatchResult matchLine(const char* line,
@@ -87,8 +89,10 @@ class ProtoQuartermaster final : public IProtocolAdapter {
   void onTick(uint32_t now_ms) override;
 
   bool isSessionActive() const override { return session_active_; }
-  bool isRadioBusy() const override { return running_; }
-  bool blocksIdleQuiet() const override { return running_ && (active_port_ == kPortUart1); }
+  bool isRadioBusy() const override {
+    return running_ || (hub_ && hub_->isHub()) || hubCleanupPending();
+  }
+  bool blocksIdleQuiet() const override { return isRadioBusy() && (active_port_ == kPortUart1); }
 
   void stopSession();
 
@@ -124,6 +128,13 @@ class ProtoQuartermaster final : public IProtocolAdapter {
   bool isBleWindowPending() const { return ble_window_pending_; }
 
  private:
+  bool emitHubRecord(char kind, const char* fields, bool sequenced) override;
+  bool handleHubCommand(PortId target, const char* cmd, const char* args, uint32_t now_ms);
+  void destroyHub();
+  bool hubCleanupPending() const {
+    IQmHubHal* hal = radio_.qmHubHal();
+    return hal && !hal->cleanupComplete() && !hub_;
+  }
   void clearPool();
   bool isWifiSlotUsed(size_t idx) const;
   void markWifiSlotUsed(size_t idx);
@@ -148,7 +159,7 @@ class ProtoQuartermaster final : public IProtocolAdapter {
   bool advanceSliceAfterWifiOrBle(uint32_t end_ms);
   void rebuildScanSlices();
   bool sendFramed(PortId target, const char* body_without_at_and_star);
-  void emitIdentityIfDiverged(PortId target,
+  void emitIdentity(PortId target,
                               const uint8_t factory_mac[6],
                               const char factory_hex12[13]);
   void emitHello(PortId target);
@@ -173,6 +184,8 @@ class ProtoQuartermaster final : public IProtocolAdapter {
   RadioArbiter*        arbiter_;
   SettingsStore*       settings_;
   QmScratchPoolLayout* pool_;
+  void*               scratch_;
+  QmHub*              hub_;
 
   PortId      active_port_;
   bool        session_active_;

@@ -16,6 +16,7 @@
 #include "../core/promiscuous_ring.h"
 #include "../core/sync2w_codec.h"
 #include "../core/c5c_hal.h"
+#include "qm_hub_hal.h"
 
 namespace c5c {
 
@@ -41,6 +42,13 @@ class Esp32C5Hal : public IRadioHal,
   int readUartByte() { return readPortByte(kPortUart1); }
 
   // IRadioHal
+  IQmHubHal* qmHubHal() override {
+#if C5C_ENABLE_PROTO_QM
+    return &qm_hub_;
+#else
+    return nullptr;
+#endif
+  }
   bool applyCountry(const CountryRule& rule) override;
   int scanBitmap(const ScanRequest& req,
                  RawApObservation* out_buf,
@@ -118,6 +126,15 @@ class Esp32C5Hal : public IRadioHal,
   void factoryResetStorage() override;
 
  private:
+  friend class Esp32QmHubHal;
+  bool prepareQmHubRadio();
+  bool qmHubOwnsRadio() const {
+#if C5C_ENABLE_PROTO_QM
+    return qm_hub_.ownsRadio();
+#else
+    return false;
+#endif
+  }
   static void onWifiScanDone(void* arg,
                              esp_event_base_t base,
                              int32_t event_id,
@@ -138,6 +155,9 @@ class Esp32C5Hal : public IRadioHal,
 
   HardwareSerial uart1_;
   Preferences    prefs_;
+#if C5C_ENABLE_PROTO_QM
+  Esp32QmHubHal  qm_hub_;
+#endif
 
   esp_event_handler_instance_t scan_done_handler_;
   portMUX_TYPE                 scan_mux_;

@@ -163,6 +163,9 @@ static void fillObservationFromEspRecord(const wifi_ap_record_t& src, RawApObser
 
 Esp32C5Hal::Esp32C5Hal()
     : uart1_(1),
+#if C5C_ENABLE_PROTO_QM
+      qm_hub_(*this),
+#endif
       scan_done_handler_(nullptr),
       scan_mux_(portMUX_INITIALIZER_UNLOCKED),
       async_scan_state_(kAsyncScanIdle),
@@ -319,6 +322,7 @@ int Esp32C5Hal::readPortByte(PortId port) {
 }
 
 bool Esp32C5Hal::applyCountry(const CountryRule& rule) {
+  if (qmHubOwnsRadio()) return false;
   if (!radio_enabled_) return false;
   wifi_country_t cfg;
   memset(&cfg, 0, sizeof(cfg));
@@ -358,6 +362,7 @@ RadioScanMode Esp32C5Hal::supportedScanMode() const {
 }
 
 bool Esp32C5Hal::startScanAsync(const ScanRequest& req) {
+  if (qmHubOwnsRadio()) return false;
   if (!scan_done_handler_) return false;
   uint8_t cur_state = kAsyncScanIdle;
   portENTER_CRITICAL(&scan_mux_);
@@ -467,6 +472,7 @@ void Esp32C5Hal::abortScanAsync() {
 int Esp32C5Hal::scanBitmap(const ScanRequest& req,
                            RawApObservation* out_buf,
                            size_t max_count) {
+  if (qmHubOwnsRadio()) return -1;
   if (!out_buf || max_count == 0) return 0;
   abortScanAsync();
   if (promisc_active_.load(std::memory_order_acquire)) {
@@ -498,6 +504,7 @@ int Esp32C5Hal::scanBitmap(const ScanRequest& req,
 }
 
 void Esp32C5Hal::ensureEspNowReady(const uint8_t peer_mac[6], uint8_t home_ch) {
+  if (qmHubOwnsRadio()) return;
   const uint8_t ch = home_ch ? home_ch : 1U;
   esp_wifi_set_band(WIFI_BAND_2G);
   esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
@@ -533,6 +540,7 @@ void Esp32C5Hal::ensureEspNowReady(const uint8_t peer_mac[6], uint8_t home_ch) {
 bool Esp32C5Hal::espNowSendAp(const uint8_t peer_mac[6],
                               uint8_t home_ch,
                               const EvilStructMessage& msg) {
+  if (qmHubOwnsRadio()) return false;
   abortScanAsync();
   if (promisc_active_.load(std::memory_order_acquire)) {
     disablePromiscuousInternal();
@@ -629,6 +637,7 @@ void Esp32C5Hal::setPromiscuousDataEapol(bool enable) {
 }
 
 void Esp32C5Hal::setPromiscuous(bool enable, uint8_t channel) {
+  if (qmHubOwnsRadio()) return;
   if (!enable) {
     disablePromiscuousInternal();
     return;
@@ -679,6 +688,7 @@ bool Esp32C5Hal::transmitRaw80211(uint8_t channel,
                                   const uint8_t* frame,
                                   size_t len,
                                   bool en_sys_seq) {
+  if (qmHubOwnsRadio()) return false;
 #if C5C_ENABLE_RESEARCH_TX
   if (!frame || (!isChannel2g(channel) && !isChannel5g(channel)) ||
       isPassiveOnlyChannel(channel) || !validateRawTxFrameHeader(frame, len)) {
@@ -748,8 +758,33 @@ uint32_t Esp32C5Hal::randomU32() {
   return esp_random();
 }
 
+bool Esp32C5Hal::prepareQmHubRadio() {
+  if (qmHubOwnsRadio()) return false;
+  esp_now_peer_num_t peers{};
+  const esp_err_t espnow_state = esp_now_get_peer_num(&peers);
+  if (!espnow_initialized_ && espnow_state != ESP_ERR_ESPNOW_NOT_INIT) return false;
+  if (!setRadioEnabled(true)) return false;
+  abortScanAsync();
+  stopBleObserver();
+  if (ble_observer_active_) return false;
+  disablePromiscuousInternal();
+  if (espnow_initialized_) {
+    const esp_err_t ended = esp_now_deinit();
+    if (ended != ESP_OK && ended != ESP_ERR_ESPNOW_NOT_INIT) return false;
+    espnow_initialized_ = false;
+    espnow_peer_added_ = false;
+    espnow_peer_ch_ = 0U;
+    memset(espnow_peer_mac_, 0, sizeof(espnow_peer_mac_));
+  }
+  return true;
+}
+
 bool Esp32C5Hal::setRadioEnabled(bool enable) {
   if (!enable) {
+#if C5C_ENABLE_PROTO_QM
+    qm_hub_.end();
+#endif
+    if (qmHubOwnsRadio()) return false;
     if (!radio_enabled_) return true;
     abortScanAsync();
     if (espnow_initialized_) {
@@ -903,6 +938,7 @@ static int onBleGapEventTrampoline(struct ble_gap_event* event, void* arg) {
 #endif
 
 bool Esp32C5Hal::startBleObserver() {
+  if (qmHubOwnsRadio()) return false;
 #if defined(CONFIG_BT_ENABLED) && defined(CONFIG_BT_NIMBLE_ENABLED)
   if (ble_observer_active_) {
     return true;
@@ -1624,6 +1660,10 @@ void Esp32C5Hal::requestBootloader() {
 }
 
 void Esp32C5Hal::factoryResetStorage() {
+#if C5C_ENABLE_PROTO_QM
+  qm_hub_.end();
+  qm_hub_.clearStorage();
+#endif
   if (prefs_.begin("c5c", false)) {
     prefs_.clear();
     prefs_.end();

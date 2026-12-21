@@ -5,10 +5,14 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <new>
 
 #include "../core/c5c_format.h"
 
 namespace c5c {
+
+static_assert(sizeof(QmHub) <= kC5cSessionPoolBytes,
+              "Quartermaster hub must fit in the shared session pool");
 
 namespace {
 
@@ -49,7 +53,9 @@ ProtoQuartermaster::ProtoQuartermaster(RadioCore& radio,
       sys_(sys),
       arbiter_(arbiter),
       settings_(settings),
-      pool_(nullptr) {
+      pool_(nullptr),
+      scratch_(nullptr),
+      hub_(nullptr) {
   reset();
 }
 
@@ -74,6 +80,7 @@ bool ProtoQuartermaster::isRecognizedCommand(const char* cmd, size_t clen) {
          fmt::strEq(cmd, clen, "PAIR") ||
          fmt::strEq(cmd, clen, "ADMIT") ||
          fmt::strEq(cmd, clen, "FORGET") ||
+         fmt::strEq(cmd, clen, "COORD") ||
          fmt::strEq(cmd, clen, "TO");
 }
 
@@ -353,12 +360,14 @@ void ProtoQuartermaster::rebuildScanSlices() {
 }
 
 void ProtoQuartermaster::reset() {
+  destroyHub();
   teardownBleObserver();
   radio_.abortSweepByOwner(ProtocolId::Quartermaster);
   if (arbiter_) {
     arbiter_->release(ProtocolId::Quartermaster);
   }
   pool_                   = nullptr;
+  scratch_                = nullptr;
   active_port_            = kPortUsb;
   session_active_         = false;
   running_                = false;
@@ -395,15 +404,19 @@ void ProtoQuartermaster::reset() {
 }
 
 void ProtoQuartermaster::onSessionEnter(PortId port, void* scratch_pool, size_t pool_bytes) {
+  destroyHub();
   active_port_ = port;
   session_active_ = true;
   ble_disabled_low_mem_ = false;
   const uintptr_t addr = reinterpret_cast<uintptr_t>(scratch_pool);
-  const bool aligned = (addr % alignof(QmScratchPoolLayout)) == 0U;
+  const bool aligned = (addr % alignof(QmScratchPoolLayout)) == 0U &&
+                       (addr % alignof(QmHub)) == 0U;
   if (scratch_pool && aligned && pool_bytes >= sizeof(QmScratchPoolLayout)) {
+    scratch_ = scratch_pool;
     pool_ = static_cast<QmScratchPoolLayout*>(scratch_pool);
     clearPool();
   } else {
+    scratch_ = nullptr;
     pool_ = nullptr;
   }
 }
@@ -412,9 +425,11 @@ void ProtoQuartermaster::onSessionExit() {
   stopSession();
   ble_disabled_low_mem_ = false;
   pool_ = nullptr;
+  scratch_ = nullptr;
 }
 
 void ProtoQuartermaster::stopSession() {
+  destroyHub();
   teardownBleObserver();
   radio_.abortSweepByOwner(ProtocolId::Quartermaster);
   sweep_pending_ = false;
@@ -526,7 +541,11 @@ bool ProtoQuartermaster::sendFramed(PortId target, const char* body_without_at_a
   // Final wire line: "@" + body + "*HH\n" <= 240 bytes
   const size_t body_len = strlen(body_without_at_and_star);
   // Reserve 1('@') + 3('*HH') + 1('\n') = 5 bytes -> max body_len = 235
-  const size_t safe_len = (body_len > (kC5cMaxLineBytes - 5U)) ? (kC5cMaxLineBytes - 5U) : body_len;
+  if (body_len > (kC5cMaxLineBytes - 5U)) {
+    lines_dropped_++;
+    return false;
+  }
+  const size_t safe_len = body_len;
 
   char wire[kC5cMaxLineBytes + 1];
   wire[0] = '@';
@@ -542,7 +561,7 @@ bool ProtoQuartermaster::sendFramed(PortId target, const char* body_without_at_a
   return true;
 }
 
-void ProtoQuartermaster::emitIdentityIfDiverged(PortId target,
+void ProtoQuartermaster::emitIdentity(PortId target,
                                                 const uint8_t factory_mac[6],
                                                 const char factory_hex12[13]) {
   uint8_t legacy_mac[6] = {0};
@@ -554,9 +573,7 @@ void ProtoQuartermaster::emitIdentityIfDiverged(PortId target,
       break;
     }
   }
-  if (!non_zero || memcmp(factory_mac, legacy_mac, 6U) == 0) {
-    return;
-  }
+  if (!non_zero) memcpy(legacy_mac, factory_mac, 6U);
   char legacy_hex12[13];
   formatNodeIdLower(legacy_mac, legacy_hex12);
 
@@ -572,13 +589,19 @@ void ProtoQuartermaster::emitHello(PortId target) {
   sys_.getFactoryMac(mac);
   formatNodeIdLower(mac, node_id);
 
-  emitIdentityIfDiverged(target, mac, node_id);
+  emitIdentity(target, mac, node_id);
 
-  char caps_buf[48];
+  char caps_buf[80];
   if (radio_.supportsBleObserver() && !ble_disabled_low_mem_) {
     snprintf(caps_buf, sizeof(caps_buf), "%s+ble", C5C_QM_CAPABILITIES);
   } else {
     snprintf(caps_buf, sizeof(caps_buf), "%s", C5C_QM_CAPABILITIES);
+  }
+  if (radio_.qmHubHal()) {
+    strncat(caps_buf, "+espnow+hub", sizeof(caps_buf) - strlen(caps_buf) - 1U);
+    if (hub_ && hub_->isHub()) {
+      strncat(caps_buf, "+coord1", sizeof(caps_buf) - strlen(caps_buf) - 1U);
+    }
   }
 
   // @H has 11 fields after type letter:
@@ -595,9 +618,89 @@ void ProtoQuartermaster::emitHello(PortId target) {
            caps_buf,
            plan_.country,
            static_cast<unsigned long>(has_plan_ ? plan_.version : 0UL),
-           running_ ? "run" : "idle");
+           (hub_ ? hub_->running() : running_) ? "run" : "idle");
   sendFramed(target, body);
   last_hello_ms_ = sys_.millisNow();
+}
+
+bool ProtoQuartermaster::emitHubRecord(char kind, const char* fields, bool sequenced) {
+  char body[kC5cMaxLineBytes];
+  const int n = sequenced
+      ? snprintf(body, sizeof(body), "%c,%lu,%s", kind,
+                 static_cast<unsigned long>(seq_), fields)
+      : snprintf(body, sizeof(body), "%c,%s", kind, fields);
+  if (n < 0 || static_cast<size_t>(n) > kC5cMaxLineBytes - 5U) return false;
+  if (!sendFramed(active_port_, body)) return false;
+  if (sequenced) ++seq_;
+  return true;
+}
+
+void ProtoQuartermaster::destroyHub() {
+  if (!hub_) return;
+  hub_->~QmHub();
+  hub_ = nullptr;
+  pool_ = static_cast<QmScratchPoolLayout*>(scratch_);
+  clearPool();
+}
+
+bool ProtoQuartermaster::handleHubCommand(PortId target, const char* cmd,
+                                          const char* args, uint32_t now_ms) {
+  const bool entering = fmt::strEqZ(cmd, "HUB") && !hub_;
+  if (entering) {
+    IQmHubHal* hal = radio_.qmHubHal();
+    if (!hal || !scratch_) {
+      emitAck(target, cmd, false, hal ? "memory" : "unsupported");
+      return true;
+    }
+    QmHubResult validation{};
+    if (!QmHub::validateHubArguments(args, validation)) {
+      emitAck(target, cmd, false, validation.detail);
+      return true;
+    }
+    if (arbiter_ && !arbiter_->acquire(ProtocolId::Quartermaster, RadioPriority::ForegroundSession)) {
+      emitAck(target, cmd, false, "busy");
+      return true;
+    }
+    teardownBleObserver();
+    radio_.abortSweep();
+    sweep_pending_ = false;
+    running_ = false;
+    slice_idx_ = 0U;
+    if (!radio_.ensureRadioAwake()) {
+      if (arbiter_) arbiter_->release(ProtocolId::Quartermaster);
+      emitAck(target, cmd, false, "radio");
+      return true;
+    }
+    pool_ = nullptr;
+    hub_ = new (scratch_) QmHub(*hal, *this);
+    hub_->setCountry(plan_.country);
+  }
+  if (!hub_) {
+    if (fmt::strEqZ(cmd, "USB")) {
+      if (args && *args) emitAck(target, cmd, false, "args");
+      else {
+        if (hubCleanupPending()) radio_.qmHubHal()->end();
+        const bool clean = !hubCleanupPending();
+        emitAck(target, cmd, clean, clean ? "" : "busy");
+      }
+      return true;
+    }
+    return false;
+  }
+  hub_->noteHost(now_ms);
+  QmHubResult result{};
+  const bool handled = hub_->command(cmd, args, now_ms, result);
+  if (handled) {
+    if (!fmt::strEqZ(cmd, "COORD") || !result.ok)
+      emitAck(target, cmd, result.ok, result.detail);
+    if (!hub_->isHub()) {
+      destroyHub();
+      if (arbiter_ && !hubCleanupPending()) arbiter_->release(ProtocolId::Quartermaster);
+    } else {
+      hub_->tick(now_ms);
+    }
+  }
+  return handled;
 }
 
 void ProtoQuartermaster::emitAck(PortId target, const char* cmd, bool ok, const char* detail) {
@@ -871,8 +974,13 @@ void ProtoQuartermaster::handlePlan(PortId target, const char* args) {
 
   ChannelBitmap act_bm, pas_bm;
   RadioCore::splitActivePassive(bm, *rule, act_bm, pas_bm);
-  if (!RadioCore::bitmapHasAnyChannel(act_bm) && !RadioCore::bitmapHasAnyChannel(pas_bm)) {
-    emitAck(target, "PLAN", false, "bitmap");
+  const uint32_t effective_2g = (act_bm.ghz_2_channels | pas_bm.ghz_2_channels) & 0x7FFEU;
+  const uint32_t effective_5g = (act_bm.ghz_5_channels | pas_bm.ghz_5_channels) & 0x1FFFFFFEUL;
+  // A specific assignment must be applied exactly. The zero wildcard remains
+  // country-limited, and bit zero deliberately disables that whole band.
+  if (((bm2_raw & 1U) == 0U && bm2_raw != 0U && effective_2g != bm2_raw) ||
+      ((bm5_raw & 1U) == 0U && bm5_raw != 0U && effective_5g != bm5_raw)) {
+    emitAck(target, "PLAN", false, "country");
     return;
   }
 
@@ -1102,12 +1210,19 @@ void ProtoQuartermaster::handleLine(const LineContext& ctx, DispatchEffect& effe
     args = body + cmd_end + 1;
   }
 
+  if (handleHubCommand(ctx.port, cmd, args, now)) return;
+
   if (fmt::strEqZ(cmd, "HELLO")) {
     emitAck(ctx.port, "HELLO", true, "");
     emitHello(ctx.port);
+    if (hub_) { hub_->requestReport(); hub_->tick(now); }
   } else if (fmt::strEqZ(cmd, "PLAN")) {
     handlePlan(ctx.port, args);
   } else if (fmt::strEqZ(cmd, "START")) {
+    if (hubCleanupPending()) {
+      emitAck(ctx.port, "START", false, "busy");
+      return;
+    }
     if (arbiter_ && !arbiter_->acquire(ProtocolId::Quartermaster, RadioPriority::ForegroundSession)) {
       running_ = false;
       emitAck(ctx.port, "START", false, "busy");
@@ -1152,6 +1267,7 @@ void ProtoQuartermaster::handleLine(const LineContext& ctx, DispatchEffect& effe
   } else if (fmt::strEqZ(cmd, "LED")) {
     handleLed(ctx.port, args);
   } else if (fmt::strEqZ(cmd, "BOOTLOADER")) {
+    destroyHub();
     teardownBleObserver();
     radio_.abortSweepByOwner(ProtocolId::Quartermaster);
     sweep_pending_ = false;
@@ -1164,6 +1280,7 @@ void ProtoQuartermaster::handleLine(const LineContext& ctx, DispatchEffect& effe
     if (ctx.port == kPortUart1) transport_.uartTxFlush();
     sys_.requestBootloader();
   } else if (fmt::strEqZ(cmd, "REBOOT")) {
+    destroyHub();
     teardownBleObserver();
     radio_.abortSweepByOwner(ProtocolId::Quartermaster);
     sweep_pending_ = false;
@@ -1243,7 +1360,29 @@ bool ProtoQuartermaster::advanceSliceAfterWifiOrBle(uint32_t end_ms) {
 }
 
 void ProtoQuartermaster::onTick(uint32_t now_ms) {
+  if (hubCleanupPending()) {
+    radio_.qmHubHal()->end();
+    if (hubCleanupPending()) return;
+    if (arbiter_) arbiter_->release(ProtocolId::Quartermaster);
+  }
   if (!session_active_) return;
+
+  if (hub_) {
+    if ((active_port_ == kPortUart1 && !transport_.isUartTxAttached()) ||
+        (arbiter_ && arbiter_->currentOwner() != ProtocolId::Quartermaster)) {
+      destroyHub();
+      if (arbiter_) arbiter_->release(ProtocolId::Quartermaster);
+      return;
+    }
+    hub_->tick(now_ms);
+    if (!hub_->isHub()) {
+      destroyHub();
+      if (arbiter_ && !hubCleanupPending()) arbiter_->release(ProtocolId::Quartermaster);
+      return;
+    }
+    if ((now_ms - last_hello_ms_) >= kC5cQmHelloRunMs) emitHello(active_port_);
+    return;
+  }
 
   // 30s host silence timeout while running (PROTOCOL.md line 54)
   if (running_ && (now_ms - last_host_line_ms_) >= kC5cQmHostTimeoutMs) {
@@ -1282,7 +1421,7 @@ void ProtoQuartermaster::onTick(uint32_t now_ms) {
     emitHello(active_port_);
   }
 
-  if (!running_ || slice_count_ == 0U) return;
+  if (!running_) return;
 
   if (arbiter_ && arbiter_->currentOwner() != ProtocolId::Quartermaster) {
     teardownBleObserver();
@@ -1290,6 +1429,28 @@ void ProtoQuartermaster::onTick(uint32_t now_ms) {
     sweep_pending_ = false;
     slice_idx_ = 0U;
     running_ = false;
+    return;
+  }
+
+  // An intentionally empty Wi-Fi plan parks this radio without disabling BLE.
+  if (slice_count_ == 0U) {
+    if (ble_active_) {
+      drainAndEmitBleObservations(now_ms);
+      if (!checkBleRuntimeHeap()) {
+        degradeBleLowMemory(active_port_);
+      } else {
+        if (ble_window_pending_ && (!radio_.isBleScanWindowPending() ||
+            now_ms - ble_window_start_ms_ >= kBleSliceDurationMs)) {
+          radio_.cancelBleScanWindow();
+          ble_window_pending_ = false;
+        }
+        if (!ble_window_pending_ && radio_.startBleScanWindow(kBleSliceDurationMs)) {
+          ble_window_pending_ = true;
+          ble_window_start_ms_ = now_ms;
+        }
+      }
+    }
+    if ((now_ms - last_status_ms_) >= kC5cQmStatusIntervalMs) emitStatus(active_port_, now_ms);
     return;
   }
 
