@@ -87,19 +87,24 @@ The [CardputerZero hardware reference](https://docs.m5stack.com/en/CardputerZero
 identifies USB2/USB3 as dedicated host ports and USB4 as the switchable
 `EXT #1/HAT_P0` D+ and `EXT #3/HAT_P1` D- connection.
 
-The [Scout hardware reference](https://www.pingequa.com/blogs/guides-tutorials/scout-cap-cardputer-adv-hardware-architecture-specs)
-maps EXT #3 through `R_RST_LINK` and `Q_RST` to C5 EN. The
-[current Scout guide](https://wiki.pingequa.com/scout-cap) requires the host to
-leave BCM23 as INPUT and use `rst=-1`. An INPUT setting is a software ownership
-rule; it does not establish electrical isolation from USB signals switched
-onto that same header contact.
+The manufacturer references describe different EXT #3 arrangements. The
+[older Scout hardware reference](https://www.pingequa.com/blogs/guides-tutorials/scout-cap-cardputer-adv-hardware-architecture-specs)
+maps it through `R_RST_LINK` and `Q_RST` to C5 EN, while the
+[current ecosystem FAQ](https://wiki.pingequa.com/m5stack) describes Scout v1.0
+EXT #3 as unpopulated/high-impedance. The
+[SYNC-2W host guide](../host/rpi_sync2w/README.md) labels it NC / Legacy Reset.
+These descriptions do not identify the circuit fitted to each existing unit
+or stacking adapter. The [current Scout guide](https://wiki.pingequa.com/scout-cap)
+still requires BCM23 as INPUT and `rst=-1` across batches. That software rule
+does not, by itself, establish electrical isolation from switched USB signals.
 
 Simultaneous Scout use and USB data on that switched header pair remain
 unvalidated and must stay blocked by the host guard. Enabling it requires
-verified board-level isolation or a confirmed compatible hardware revision,
-followed by electrical and runtime testing. A Companion firmware update or a
-channel-capability reply cannot provide that isolation. This change does not
-enable that USB route or change GPS pins, power control or the mux setting.
+manufacturer confirmation of the actual board revision or verified isolation,
+followed by electrical and runtime testing. This is not a claim that every
+Scout revision or stacking adapter is electrically incompatible. A firmware
+update or a channel-capability reply cannot provide that isolation. This change
+does not enable that USB route or change GPS pins, power control or the mux setting.
 
 ---
 
