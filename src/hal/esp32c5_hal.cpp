@@ -872,7 +872,12 @@ void Esp32C5Hal::bleHostTask(void* param) {
 #if defined(CONFIG_BT_ENABLED) && defined(CONFIG_BT_NIMBLE_ENABLED)
   nimble_port_run();
   g_ble_host_task_running.store(false, std::memory_order_release);
-  nimble_port_freertos_deinit();
+  // Suspend instead of calling nimble_port_freertos_deinit() inside this task:
+  // libbt.a's esp_nimble_disable() calls vTaskDelete(host_task_h) before clearing
+  // host_task_h = 0, so self-deletion skips clearing the handle and leaks TCB cleanup.
+  for (;;) {
+    vTaskSuspend(nullptr);
+  }
 #endif
 }
 
@@ -998,7 +1003,7 @@ bool Esp32C5Hal::startBleObserver() {
   nimble_port_freertos_init(&Esp32C5Hal::bleHostTask);
 
   const uint32_t wait_start_ms = millis();
-  while (!g_ble_synced.load(std::memory_order_acquire) && (millis() - wait_start_ms) < 250UL) {
+  while (!g_ble_synced.load(std::memory_order_acquire) && (millis() - wait_start_ms) < 1000UL) {
     delay(2);
   }
   if (!g_ble_synced.load(std::memory_order_acquire)) {
@@ -1041,9 +1046,9 @@ void Esp32C5Hal::stopBleObserver() {
     // Fail-safe: refuse to deinit/free while NimBLE host task has not exited (prevent stack tear)
     return;
   }
-  // Allow FreeRTOS idle task to reclaim host task TCB/stack before tearing down NimBLE/controller
-  vTaskDelay(2);
-
+  // Delete host task synchronously from loopTask so libbt.a clears host_task_h = 0
+  // and immediately reclaims the 5,120 B host task stack before tearing down NimBLE.
+  nimble_port_freertos_deinit();
   (void)nimble_port_deinit();
   // Return controller to IDLE (frees dynamic allocations) without irreversible btMemRelease()
   (void)btStop();

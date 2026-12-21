@@ -37,6 +37,7 @@ class HubHal final : public IQmHubHal {
   }
   void end() override { ++ends; if (!hold_cleanup) active = false; }
   bool cleanupComplete() const override { return !active; }
+  bool isActive() const override { return active; }
   bool addPeer(const uint8_t[6], const uint8_t[16]) override { return active; }
   void removePeer(const uint8_t[6]) override {}
   bool send(const uint8_t[6], const uint8_t*, size_t, bool) override { return active; }
@@ -319,6 +320,47 @@ void test_identity_is_explicit_even_without_legacy_mac_difference() {
   assert(contains(hal.usb_lines_, "@H,1,44bd8ddb4914,"));
   assertFrames(hal.usb_lines_);
 }
+
+void test_external_radio_off_syncs_upper_hub_state() {
+  RadioWithHub hal;
+  CompanionEngine engine(hal, hal, hal);
+  engine.begin();
+  feed(engine, kHub);
+  assert(hal.hub.active && engine.qm().isRadioBusy());
+  const unsigned begins_before = hal.hub.begins;
+
+  // Case 1: onTick detects external hal.hub.end() (e.g., USB standby setRadioEnabled(false))
+  hal.hub.end();
+  assert(!hal.hub.isActive());
+  engine.tick();
+  assert(!engine.qm().isRadioBusy());
+  assert(engine.arbiter().currentOwner() != ProtocolId::Quartermaster);
+
+  // Re-sending the same #HUB command cleanly re-initializes the hub radio
+  hal.clearOutputs();
+  feed(engine, kHub);
+  assert(contains(hal.usb_lines_, ",HUB,ok,"));
+  assert(hal.hub.active && hal.hub.begins == begins_before + 1U);
+
+  // Case 2: #HELLO detects external hal.hub.end() and drops +coord1
+  hal.hub.end();
+  hal.clearOutputs();
+  feed(engine, "#HELLO\n");
+  assert(!contains(hal.usb_lines_, "+coord1"));
+  assert(!engine.qm().isRadioBusy());
+  assert(engine.arbiter().currentOwner() != ProtocolId::Quartermaster);
+
+  // Case 3: direct re-send of same #HUB immediately after external hal.hub.end()
+  hal.clearOutputs();
+  feed(engine, kHub);
+  assert(contains(hal.usb_lines_, ",HUB,ok,"));
+  assert(hal.hub.active && hal.hub.begins == begins_before + 2U);
+  hal.hub.end();
+  hal.clearOutputs();
+  feed(engine, kHub);
+  assert(contains(hal.usb_lines_, ",HUB,ok,"));
+  assert(hal.hub.active && hal.hub.begins == begins_before + 3U);
+}
 }  // namespace
 
 int main() {
@@ -331,5 +373,6 @@ int main() {
   test_explicit_unsupported_plan_bits_are_rejected_without_widening();
   test_empty_wifi_plan_preserves_ble_without_full_band_fallback();
   test_identity_is_explicit_even_without_legacy_mac_difference();
+  test_external_radio_off_syncs_upper_hub_state();
   puts("Quartermaster hub integration tests passed");
 }

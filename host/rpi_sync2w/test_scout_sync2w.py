@@ -709,7 +709,7 @@ class TestSync2wHostInterop(unittest.TestCase):
                 cmd = bytes(rx_acc[:idx]).strip()
                 del rx_acc[: idx + 1]
                 if cmd == b"#HELLO":
-                    sim.enqueue_c5_tx(b"@H,1,AABBCCDDEEFF,0.4.0-rc,scout-c5,+ble*00\n")
+                    sim.enqueue_c5_tx(b"@H,1,AABBCCDDEEFF,0.4.0,scout-c5,+ble*00\n")
                 elif cmd == b"C5+HELLO":
                     sim.enqueue_c5_tx(b"@OK\tC5P\t1.0\tESP32-C5\t2G,5G\n")
                 elif cmd == b"PING":

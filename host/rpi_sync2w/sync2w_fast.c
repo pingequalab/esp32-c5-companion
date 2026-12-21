@@ -139,14 +139,12 @@ uint16_t sync2w_crc16_ccitt(const uint8_t* data, size_t len) {
     return crc;
   }
   for (size_t i = 0; i < len; ++i) {
-    crc ^= (uint16_t)((uint16_t)data[i] << 8u);
-    for (int b = 0; b < 8; ++b) {
-      if (crc & 0x8000u) {
-        crc = (uint16_t)((crc << 1u) ^ 0x1021u);
-      } else {
-        crc = (uint16_t)(crc << 1u);
-      }
-    }
+    uint8_t x = (uint8_t)((crc >> 8u) ^ data[i]);
+    x ^= (uint8_t)(x >> 4u);
+    crc = (uint16_t)((crc << 8u) ^
+                     ((uint16_t)x << 12u) ^
+                     ((uint16_t)x << 5u) ^
+                     (uint16_t)x);
   }
   return crc;
 }

@@ -55,7 +55,7 @@ The Cardputer-ADV top 14-pin `EXT` header shares several GPIOs across Wi-Fi comp
 
 CardputerZero's top 14-pin header exposes only **one** hardware UART on `EXT #12/#14` (`Pi GPIO14/15`, `/dev/serial0`), which is typically dedicated to an NMEA GNSS receiver (`115200 8N1`). `EXT #13/#5` (`Pi GPIO7/22`) have no hardware UART mux, and firmware software UART (`rpi-fw-uart` `/dev/ttyRFU0`) is capped at `<= 420 B/s` while conflicting with onboard audio.
 
-### Option A — Cable-Free Top-Header `SYNC-2W v1` (`host/rpi_sync2w`, 8–30 KB/s)
+### Option A — Cable-Free Top-Header `SYNC-2W v1` (`host/rpi_sync2w`, 12.90 KB/s Bench-Proven)
 
 Use the MIT-licensed `SYNC-2W v1` host bridge in `host/rpi_sync2w/` directly over the top 14-pin header with **zero external USB cable** and **no audio/kernel lock**:
 
@@ -66,9 +66,9 @@ Use the MIT-licensed `SYNC-2W v1` host bridge in `host/rpi_sync2w/` directly ove
 2. **Pre-Flight Safety Guards (Built In)**:
    - Keep `ext_usb_gpio_fun = 0` (`/sys/class/leds/ext_usb_gpio_fun/brightness`) and disable `dtoverlay=rpi-fw-uart` so VPU does not contend with ARM on `BCM7`.
    - `BCM23` (`EXT #3`) is enforced as **`INPUT`** at all times (`C-01`, never driven).
-3. **Dual Backends**:
-   - Zero-compile pure Python `mmap("/dev/gpiomem")`: `host/rpi_sync2w/scout_sync2w.py --backend python` (target `8–12 KB/s`).
-   - Single-file C accelerator: `host/rpi_sync2w/sync2w_fast.c` (target `20–30 KB/s`, `< 3%` single-core CPU).
+3. **Dual Backends (Real CardputerZero `Linux 6.18.39+rpt-rpi-v8` Non-RT Desktop Measurements)**:
+   - Single-file C accelerator (**recommended**): `host/rpi_sync2w/sync2w_fast.c` at `333 kHz` (`--half-period-ns 1500`) — bench-verified at **`12.90 KB/s`** half-duplex `#HELLO` burst (**`30.7×`** `rpi-fw-uart`'s `<= 420 B/s` cap; pure unidirectional uplink `@W/@B` streams run higher), **`0` frame errors**, **`0` dropped lines**, **60 s concurrent 2.4G/5G Wi-Fi + passive BLE + `/dev/serial0` GNSS zero errors**, and **`3.30%` single-core CPU** under standard non-RT desktop scheduling.
+   - Zero-compile pure Python `mmap("/dev/gpiomem")` fallback: `host/rpi_sync2w/scout_sync2w.py --backend python` — bursts `5.99–7.54 KB/s` (`>= 14×` `rpi-fw-uart`), though busy non-RT desktop preemption can time out interactive commands on Pi Zero 2 W.
 
 ### Option B — Full-Speed USB-C Data + Top-Header Power/GNSS (~92 KB/s)
 
@@ -107,5 +107,5 @@ After flashing any target from `build/dist/<target>/` at `115200` baud over nati
 | `PING` | `PONG fw=0.3.0` (or `PONG scoutCapFw=0.3.0` on overlay) | Evil V2 UART |
 | `C5+HELLO` | `@OK\tC5P\t1.0\tESP32-C5\t2G,5G` | C5+ (CC0) |
 | `pork_caps` | `pork_caps\|proto=1\|file_get=0\|gps=0\|fw=c5-companion` | M5PORKCHOP `JanusHog` |
-| `#HELLO` | `@A,0,HELLO,ok,*HH` followed by optional `@I` and `@H,1,<12-hex-node_id>,0.4.0-rc,...,+ble,...*HH` (NimBLE host stack/task/ring stay unallocated until `#PLAN ... ble=1` + `#START` passes >=48 KiB largest-block / >=64 KiB free-heap guard; `esp32-hal-alloc-ble-mem.h` retains the BLE controller static segment for on-demand start/stop, exact C5 heap delta pending HIL verification) | Quartermaster v1 |
+| `#HELLO` | `@A,0,HELLO,ok,*HH` followed by `@I,1,<factory12>,<legacy12>,efuse6*HH` and `@H,1,<12-hex-node_id>,0.4.0,...,+ble+espnow+hub,...*HH` (NimBLE stays unallocated until `#PLAN ... ble=1` + `#START` passes `>= 24 KiB` largest-block / `>= 64 KiB` free-heap guard; real ESP32-C5 4 MB no-PSRAM heap: `~78.9 KiB` baseline / `~40.5 KiB` active / `~78.7 KiB` after `#STOP`) | Quartermaster v1 |
 | `scanall` / `stopscan` | Dual-band scan summary / stop ack | Marauder-Lite |

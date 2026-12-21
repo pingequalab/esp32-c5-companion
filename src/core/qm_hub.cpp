@@ -17,7 +17,7 @@ void write32(uint8_t* p, uint32_t n) {
   for (unsigned i = 0; i < 4U; ++i) p[i] = static_cast<uint8_t>(n >> (i * 8U));
 }
 bool before(uint32_t now, uint32_t end) { return static_cast<int32_t>(end - now) > 0; }
-uint32_t elapsed(uint32_t now, uint32_t then) { return now - then; }
+uint32_t elapsed(uint32_t now, uint32_t then) { return before(now, then) ? 0U : (now - then); }
 uint32_t saturatingAdd(uint32_t a, uint32_t b) { return UINT32_MAX - a < b ? UINT32_MAX : a + b; }
 bool nonzero(const uint8_t* bytes, size_t count) {
   uint8_t combined = 0U;
@@ -276,7 +276,15 @@ bool QmHub::admit(const uint8_t mac[6], uint32_t now, const char*& failure) {
     if (added) { hal_.removePeer(mac); memset(item, 0, sizeof(*item)); }
     failure = "storage"; return false;
   }
-  if (!hal_.send(kBroadcast, packet, sizeof(packet), false)) { failure = "radio"; return false; }
+  if (!hal_.send(kBroadcast, packet, sizeof(packet), false)) {
+    if (added) {
+      hal_.removePeer(mac);
+      memset(item, 0, sizeof(*item));
+      if (!saveSaved(channel_, key_, peers_)) loaded_ = false;
+    }
+    failure = "radio";
+    return false;
+  }
   if (pairing_until_ - now < 30000U) pairing_until_ = now + 30000U;
   report_pending_ = true;
   return true;
@@ -329,7 +337,7 @@ void QmHub::answer(Peer& item, uint32_t session, uint32_t frame, uint8_t flags, 
 void QmHub::receiveData(const QmHubRx& packet, uint32_t now) {
   Peer* item = peer(packet.source);
   if (!item || packet.length < 18U || packet.length > kQmHubPacketBytes || (packet.data[16] & 0xf0U) ||
-      now - packet.received_ms > 0x7fffffffU) return;
+      elapsed(now, packet.received_ms) > 0x7fffffffU) return;
   const uint32_t session = read32(packet.data + 3U), frame = read32(packet.data + 7U), clock = read32(packet.data + 11U);
   const uint8_t flags = packet.data[16], count = packet.data[17];
   const bool poll = (flags & 2U) != 0U;

@@ -57,7 +57,8 @@ Esp32QmHubHal::Esp32QmHubHal(Esp32C5Hal& radio)
     : radio_(radio), queue_(nullptr), peers_mux_(portMUX_INITIALIZER_UNLOCKED),
       channel_(0), owned_(false), saved_radio_(false), previous_mode_(WIFI_BAND_MODE_AUTO),
       previous_band_(WIFI_BAND_2G), previous_ps_(WIFI_PS_NONE), previous_channel_(1),
-      previous_secondary_(WIFI_SECOND_CHAN_NONE), active_(false), sending_(false), dropped_(0) {
+      previous_secondary_(WIFI_SECOND_CHAN_NONE), active_(false), sending_(false), dropped_(0),
+      rx_staging_(false), rx_stage_{} {
   memset(peers_, 0, sizeof(peers_));
   memset(peer_used_, 0, sizeof(peer_used_));
   memset(local_mac_, 0, sizeof(local_mac_));
@@ -114,6 +115,7 @@ bool Esp32QmHubHal::begin(uint8_t channel, const uint8_t key[16]) {
   }
   dropped_.store(0U, std::memory_order_relaxed);
   sending_.store(false, std::memory_order_release);
+  rx_staging_.store(false, std::memory_order_release);
   active_.store(true, std::memory_order_release);
   g_hub.store(this, std::memory_order_release);
   return true;
@@ -121,12 +123,32 @@ bool Esp32QmHubHal::begin(uint8_t channel, const uint8_t key[16]) {
 
 void Esp32QmHubHal::restoreRadio() {
   if (!saved_radio_) return;
-  const bool mode = esp_wifi_set_band_mode(previous_mode_) == ESP_OK;
-  const bool band = esp_wifi_set_band(previous_band_) == ESP_OK;
-  const bool channel = previous_channel_ == 0U ||
-      esp_wifi_set_channel(previous_channel_, previous_secondary_) == ESP_OK;
-  const bool power_save = esp_wifi_set_ps(previous_ps_) == ESP_OK;
-  if (mode && band && channel && power_save) saved_radio_ = false;
+  wifi_band_mode_t effective_mode = previous_mode_;
+  if (esp_wifi_set_band_mode(previous_mode_) != ESP_OK) {
+    if (esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO) == ESP_OK) {
+      effective_mode = WIFI_BAND_MODE_AUTO;
+    }
+  }
+  if (effective_mode == WIFI_BAND_MODE_AUTO) {
+    (void)esp_wifi_set_band(previous_band_);
+  }
+  if (previous_channel_ != 0U) {
+    if (esp_wifi_set_channel(previous_channel_, previous_secondary_) != ESP_OK) {
+      if (effective_mode == WIFI_BAND_MODE_AUTO) {
+        (void)esp_wifi_set_band(previous_channel_ > 14U ? WIFI_BAND_5G : WIFI_BAND_2G);
+      }
+      if (esp_wifi_set_channel(previous_channel_, previous_secondary_) != ESP_OK) {
+        if (effective_mode == WIFI_BAND_MODE_AUTO) {
+          (void)esp_wifi_set_band(WIFI_BAND_2G);
+        }
+        (void)esp_wifi_set_channel(1U, WIFI_SECOND_CHAN_NONE);
+      }
+    }
+  }
+  if (esp_wifi_set_ps(previous_ps_) != ESP_OK) {
+    (void)esp_wifi_set_ps(WIFI_PS_NONE);
+  }
+  saved_radio_ = false;
 }
 
 void Esp32QmHubHal::end() {
@@ -246,13 +268,23 @@ void Esp32QmHubHal::accept(const esp_now_recv_info_t& info, const uint8_t* data,
   // policy supplies link protection; never invent such metadata in QmHubRx.
   const bool admitted = data[2] == 4U && hasPeer(info.src_addr) && memcmp(info.des_addr, local_mac_, 6U) == 0;
   if (!join && !admitted) return;
-  QmHubRx packet{};
-  memcpy(packet.source, info.src_addr, 6U);
-  packet.rssi = info.rx_ctrl->rssi;
-  packet.received_ms = millis();
-  packet.length = length;
-  memcpy(packet.data, data, length);
-  if (xQueueSend(queue_, &packet, 0) != pdTRUE) dropped_.fetch_add(1U, std::memory_order_relaxed);
+  bool expected = false;
+  if (!rx_staging_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+    dropped_.fetch_add(1U, std::memory_order_relaxed);
+    return;
+  }
+  memcpy(rx_stage_.source, info.src_addr, 6U);
+  rx_stage_.rssi = info.rx_ctrl->rssi;
+  rx_stage_.received_ms = millis();
+  rx_stage_.length = length;
+  memcpy(rx_stage_.data, data, length);
+  if (length < sizeof(rx_stage_.data)) {
+    memset(rx_stage_.data + length, 0, sizeof(rx_stage_.data) - length);
+  }
+  if (xQueueSend(queue_, &rx_stage_, 0) != pdTRUE) {
+    dropped_.fetch_add(1U, std::memory_order_relaxed);
+  }
+  rx_staging_.store(false, std::memory_order_release);
 }
 
 bool Esp32QmHubHal::receive(QmHubRx& out) {

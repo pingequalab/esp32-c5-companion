@@ -431,6 +431,9 @@ void ProtoQuartermaster::onSessionExit() {
 void ProtoQuartermaster::stopSession() {
   destroyHub();
   teardownBleObserver();
+  if (ble_disabled_low_mem_ && checkBleAdmissionHeap()) {
+    ble_disabled_low_mem_ = false;
+  }
   radio_.abortSweepByOwner(ProtocolId::Quartermaster);
   sweep_pending_ = false;
   slice_idx_ = 0U;
@@ -584,6 +587,7 @@ void ProtoQuartermaster::emitIdentity(PortId target,
 }
 
 void ProtoQuartermaster::emitHello(PortId target) {
+  syncHubWithHal();
   uint8_t mac[6];
   char node_id[13];
   sys_.getFactoryMac(mac);
@@ -643,8 +647,18 @@ void ProtoQuartermaster::destroyHub() {
   clearPool();
 }
 
+void ProtoQuartermaster::syncHubWithHal() {
+  if (!hub_ || !hub_->isHub()) return;
+  IQmHubHal* hal = radio_.qmHubHal();
+  if (!hal || !hal->isActive()) {
+    destroyHub();
+    if (arbiter_ && !hubCleanupPending()) arbiter_->release(ProtocolId::Quartermaster);
+  }
+}
+
 bool ProtoQuartermaster::handleHubCommand(PortId target, const char* cmd,
                                           const char* args, uint32_t now_ms) {
+  syncHubWithHal();
   const bool entering = fmt::strEqZ(cmd, "HUB") && !hub_;
   if (entering) {
     IQmHubHal* hal = radio_.qmHubHal();
@@ -1031,9 +1045,12 @@ void ProtoQuartermaster::handlePlan(PortId target, const char* args) {
       if (!ble_disabled_low_mem_) {
         degradeBleLowMemory(target);
       }
-    } else if (!ble_disabled_low_mem_ && running_) {
-      // Only initialize NimBLE while actively scanning (idle stays strictly 0 host/heap allocation)
-      tryActivateBleObserver(target);
+    } else {
+      ble_disabled_low_mem_ = false;
+      if (running_) {
+        // Only initialize NimBLE while actively scanning (idle stays strictly 0 host/heap allocation)
+        tryActivateBleObserver(target);
+      }
     }
   }
 }
@@ -1250,10 +1267,16 @@ void ProtoQuartermaster::handleLine(const LineContext& ctx, DispatchEffect& effe
     has_completed_cycle_ = false;
     emitAck(ctx.port, "START", true, "");
     if (has_plan_ && plan_.ble_requested && radio_.supportsBleObserver()) {
+      if (ble_disabled_low_mem_ && checkBleAdmissionHeap()) {
+        ble_disabled_low_mem_ = false;
+      }
       tryActivateBleObserver(ctx.port);
     }
   } else if (fmt::strEqZ(cmd, "STOP")) {
     teardownBleObserver();
+    if (ble_disabled_low_mem_ && checkBleAdmissionHeap()) {
+      ble_disabled_low_mem_ = false;
+    }
     radio_.abortSweepByOwner(ProtocolId::Quartermaster);
     sweep_pending_ = false;
     slice_idx_ = 0U;
@@ -1365,6 +1388,7 @@ void ProtoQuartermaster::onTick(uint32_t now_ms) {
     if (hubCleanupPending()) return;
     if (arbiter_) arbiter_->release(ProtocolId::Quartermaster);
   }
+  syncHubWithHal();
   if (!session_active_) return;
 
   if (hub_) {

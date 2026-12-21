@@ -901,10 +901,52 @@ static void test_five_protocols_transparent_passthrough() {
   printf("PASS: test_five_protocols_transparent_passthrough\n");
 }
 
+static uint16_t refCrc16Ccitt(const uint8_t* data, size_t len, uint16_t init = 0xFFFFU) {
+  uint16_t crc = init;
+  for (size_t i = 0U; i < len; ++i) {
+    crc ^= static_cast<uint16_t>(static_cast<uint16_t>(data[i]) << 8U);
+    for (uint8_t b = 0U; b < 8U; ++b) {
+      if ((crc & 0x8000U) != 0U) {
+        crc = static_cast<uint16_t>((crc << 1U) ^ 0x1021U);
+      } else {
+        crc = static_cast<uint16_t>(crc << 1U);
+      }
+    }
+  }
+  return crc;
+}
+
+static void test_crc16_tableless_algebra_exact_equivalence() {
+  // Verify all 256 byte values against bitwise reference with init 0xFFFF
+  // and verify algebraic single-step equivalence across all 256 * 65536 states.
+  for (uint32_t s = 0U; s <= 0xFFFFU; ++s) {
+    const uint16_t start = static_cast<uint16_t>(s);
+    for (uint32_t byte_v = 0U; byte_v < 256U; ++byte_v) {
+      const uint8_t b = static_cast<uint8_t>(byte_v);
+      uint8_t x = static_cast<uint8_t>((start >> 8U) ^ b);
+      x ^= static_cast<uint8_t>(x >> 4U);
+      const uint16_t fast = static_cast<uint16_t>(
+          (start << 8U) ^ (static_cast<uint16_t>(x) << 12U) ^
+          (static_cast<uint16_t>(x) << 5U) ^ static_cast<uint16_t>(x));
+      assert(fast == refCrc16Ccitt(&b, 1U, start));
+    }
+  }
+  // Verify Sync2WireCodec::crc16Ccitt directly across empty, 1B..256B random streams
+  assert(Sync2WireCodec::crc16Ccitt(nullptr, 10U) == 0xFFFFU);
+  XorShift32 rng;
+  uint8_t buf[256];
+  for (size_t n = 0U; n <= sizeof(buf); ++n) {
+    for (size_t i = 0U; i < n; ++i) buf[i] = static_cast<uint8_t>(rng.next() & 0xFFU);
+    assert(Sync2WireCodec::crc16Ccitt(buf, n) == refCrc16Ccitt(buf, n));
+  }
+  printf("PASS: test_crc16_tableless_algebra_exact_equivalence\n");
+}
+
 }  // namespace
 
 int main() {
   test_control_command_4_layer_gate();
+  test_crc16_tableless_algebra_exact_equivalence();
   test_1mb_chaos_uplink_and_downlink_recovery();
   test_fast_empty_prime_guard_and_backpressure();
   test_triple_exit_to_quiet_hiz();

@@ -570,7 +570,7 @@ class MockC5pV2Transport(BenchTransport):
             caps = "SCAN_2G,SCAN_5G,DFS_PAS,BIN_COBS,SNIFF_EAPOL,SPEC_HIST"
             if self.research_tx:
                 caps += ",TX_NON_DFS"
-            self._emit_line(f"C5+HELLO_ACK\tv=2.0\tfw=0.4.0-rc\tcaps={caps}\treg=US")
+            self._emit_line(f"C5+HELLO_ACK\tv=2.0\tfw=0.4.0\tcaps={caps}\treg=US")
             return
         if line.startswith("C5+BAUD\t"):
             parts = line.split("\t")

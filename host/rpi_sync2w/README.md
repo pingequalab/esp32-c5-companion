@@ -11,10 +11,12 @@ On CardputerZero's 14-pin top header:
 
 `SYNC-2W v1` keeps `Scout Cap v1.0` in standard `115200 8N1 UART1 + QUIET_HIZ` at boot (100% compatible with Cardputer-ADV), then upgrades the link on demand via `#SYNC2W,1*7F` to a synchronous half-duplex transport backed by ESP32-C5's hardware `GPSPI2` non-DMA 64-byte slave engine:
 
-| Backend | Build Step | Target Payload Throughput | Host CPU (Idle/Scan) | Dependencies |
+| Backend | Build Step | Measured Payload (Non-RT Desktop CardputerZero) | Host CPU | Dependencies |
 | :--- | :--- | :---: | :---: | :--- |
-| **Pure Python `mmap`** (`scout_sync2w.py --backend python`) | Zero build | **8–12 KB/s** (`>= 4.2 KB/s` gate) | Low | Python 3.9+ stdlib only |
-| **Single-File C** (`sync2w_fast.c` / `--backend c`) | 1 `cc` command | **20–30 KB/s** (`15–30 KB/s` gate) | **< 3%** (single core) | Pure POSIX `libc` only |
+| **Single-File C (`333 kHz`, recommended)** (`sync2w_fast.c` / `--backend c`) | 1 `cc` command | **`12.90 KB/s`** half-duplex `#HELLO` burst (**`30.7×`** `rpi-fw-uart`, `0` bad frames, `0` dropped lines; pure unidirectional uplink `@W/@B` runs higher) | **`3.30%`** (single core) | Pure POSIX `libc` only |
+| **Pure Python `mmap`** (`scout_sync2w.py --backend python`) | Zero build | `5.99–7.54 KB/s` burst (`>= 14×` `rpi-fw-uart`; non-RT OS preemption can time out interactive commands on Pi Zero 2 W) | Low | Python 3.9+ stdlib only |
+
+> **Honest Hardware Notes**: Measurements above were captured on a real **CardputerZero** (`Linux 6.18.39+rpt-rpi-v8 aarch64`, standard **non-RT desktop** kernel) with `Scout Cap v1.0` seated on the top 14-pin header and `/dev/serial0` GNSS active concurrently (60 s soak: `107` `@W`, `137` `@B`, `1,136` valid NMEA sentences, `0` errors). `#HELLO` interleaves downlink PWM commands on every round-trip, so pure unidirectional uplink (`@W/@B`) delivers higher throughput. `500 kHz` measured `12.76 KB/s` with higher retries and `666 kHz` hits the GPIO Matrix RC ceiling, making **`333 kHz` (`--half-period-ns 1500`)** the optimal sweet spot.
 
 All 5 coexisting protocols (`Quartermaster v1`, `C5+`, `Evil`, `M5PORKCHOP`, `Marauder-Lite`) pass through `/run/ttySCOUT0` transparently.
 
@@ -60,7 +62,7 @@ sudo python3 /path/to/esp32-c5-companion/host/rpi_sync2w/scout_sync2w.py \
   --backend python --pty /run/ttySCOUT0
 ```
 
-### 3. Single-File C Accelerator Backend (Recommended for 20–30 KB/s)
+### 3. Single-File C Accelerator Backend (Recommended: `333 kHz` = `12.90 KB/s`, `3.30%` CPU)
 
 ```bash
 cc -O2 -Wall -Wextra -Werror \

@@ -4,6 +4,7 @@
 > Anyone may freely implement, modify, extend, or embed this protocol in any firmware or host software (MIT, Apache-2.0, GPL-3.0, AGPL-3.0, or commercial) without restriction or attribution requirement.
 >
 > **Reference Implementation**: ESP32-C5 Companion v0.4.0 (`src/protocols/proto_c5p.{h,cpp}`). Wire format v1.0 & v2.0.
+> Note: Quartermaster v1 (`src/protocols/proto_qm.*`) now emits `@I` unconditionally before `@H`, exposes `+ble+espnow+hub` on supported builds (`+coord1` while acting as Hub), and enables on-demand passive NimBLE `@B` scanning with `24 KiB` largest-block / `64 KiB` free-heap pre-start admission (runtime floor `12 KiB / 24 KiB`).
 
 ## 1. Transport & Line Discipline
 

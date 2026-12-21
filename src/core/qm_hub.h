@@ -31,6 +31,7 @@ class IQmHubHal {
   virtual bool begin(uint8_t channel, const uint8_t cluster_key[16]) = 0;
   virtual void end() = 0;
   virtual bool cleanupComplete() const { return true; }
+  virtual bool isActive() const { return true; }
   virtual size_t peerCapacity() const { return kQmHubPeers; }
   virtual bool addPeer(const uint8_t mac[6], const uint8_t cluster_key[16]) = 0;
   virtual void removePeer(const uint8_t mac[6]) = 0;

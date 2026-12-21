@@ -59,8 +59,8 @@ struct QmScanSlice {
 class ProtoQuartermaster final : public IProtocolAdapter, private IQmHubOutput {
  public:
   static constexpr uint8_t  kMaxSlices = 5U;
-  // Pre-start admission watermark (ensures headroom for ~38 KiB on-demand NimBLE bring-up)
-  static constexpr uint32_t kBleMinLargestBlockBytes        = 49152UL;  // 48 KiB
+  // Pre-start admission watermark (NimBLE host task stack is ~5 KiB; 24 KiB prevents post-#STOP fragmentation false-refusal)
+  static constexpr uint32_t kBleMinLargestBlockBytes        = 24576UL;  // 24 KiB
   static constexpr uint32_t kBleMinFreeHeapBytes            = 65536UL;  // 64 KiB
   // Post-start runtime safety floor (HIL-calibrated on ESP32-C5 4MB no-PSRAM: ~40.5 KiB free / ~23.5 KiB largest block)
   static constexpr uint32_t kBleRuntimeMinLargestBlockBytes = 12288UL;  // 12 KiB
@@ -131,6 +131,7 @@ class ProtoQuartermaster final : public IProtocolAdapter, private IQmHubOutput {
   bool emitHubRecord(char kind, const char* fields, bool sequenced) override;
   bool handleHubCommand(PortId target, const char* cmd, const char* args, uint32_t now_ms);
   void destroyHub();
+  void syncHubWithHal();
   bool hubCleanupPending() const {
     IQmHubHal* hal = radio_.qmHubHal();
     return hal && !hal->cleanupComplete() && !hub_;

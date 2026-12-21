@@ -47,6 +47,7 @@ class Fake final : public IQmHubHal, public IQmHubOutput {
     if (cleanup_ready) { active = false; peers.clear(); incoming.clear(); }
   }
   bool cleanupComplete() const override { return !active; }
+  bool isActive() const override { return active; }
   size_t peerCapacity() const override { return capacity; }
   bool addPeer(const uint8_t* value, const uint8_t*) override {
     assert(active); Mac m; memcpy(m.data(), value, 6U);
@@ -293,6 +294,70 @@ void test_report_backpressure_progress_and_age_room() {
   test.receive(test.data(1U, 1U, 2U, {long_line}));
   assert(test.hal.sent.size() == sends && test.hub.linesDropped() == 0U);
 }
+void test_preempted_future_received_ms_does_not_underflow() {
+  Rig test;
+  test.now = 5000U;
+  test.start();
+  assert(test.command("PAIR", "600").ok);
+
+  // Simulate Wi-Fi callback stamping received_ms 1ms and 50ms ahead of loopTask snapshot `now`
+  QmHubRx join_pkt{};
+  const auto m1 = mac(1U);
+  memcpy(join_pkt.source, m1.data(), 6U);
+  join_pkt.rssi = -45;
+  join_pkt.received_ms = test.now + 1U;
+  join_pkt.length = 84U;
+  join_pkt.data[0] = 'Q';
+  join_pkt.data[1] = 1U;
+  join_pkt.data[2] = 1U;
+  memcpy(join_pkt.data + 3U, "1.3.3", 5U);
+  memcpy(join_pkt.data + 11U, "c5", 2U);
+  memset(join_pkt.data + 19U, 0x05, 65U);
+  join_pkt.data[19] = 4U;
+  test.hal.incoming.push_back(join_pkt);
+  test.hub.tick(test.now);
+  assert(test.hal.count('J') == 1U);
+  assert(test.command("ADMIT", id(m1)).ok);
+
+  // Data packet stamped 50ms ahead of `now` must NOT underflow and drop or corrupt @N/@R age
+  const std::string line = "@W,1,20,AA:BB:CC:DD:EE:FF,-40,6,2437,3,4,4,1,61";
+  auto data_pkt = test.data(1U, 10U, 1U, {line});
+  data_pkt.received_ms = test.now + 50U;
+  test.hal.records.clear();
+  test.hal.incoming.push_back(data_pkt);
+  test.hub.requestReport();
+  test.hub.tick(test.now);
+
+  auto peer_rec = std::find_if(test.hal.records.begin(), test.hal.records.end(),
+                               [](const Record& r) { return r.kind == 'N'; });
+  assert(peer_rec != test.hal.records.end());
+  assert(peer_rec->fields.find(",up,0,") != std::string::npos);
+  assert(peer_rec->fields.find("4294967") == std::string::npos);
+
+  auto relay_rec = std::find_if(test.hal.records.begin(), test.hal.records.end(),
+                                [](const Record& r) { return r.kind == 'R'; });
+  assert(relay_rec != test.hal.records.end());
+  assert(relay_rec->fields.find("@W,1,120,") != std::string::npos);
+  assert(relay_rec->fields.find("4294967") == std::string::npos);
+}
+void test_admit_send_failure_rolls_back_peer_and_storage() {
+  Rig test;
+  test.hal.capacity = 1U;
+  test.start();
+  assert(test.command("PAIR", "600").ok);
+  test.join(1U);
+  test.hal.fail_send = true;
+  auto res = test.command("ADMIT", id(mac(1U)));
+  assert(!res.ok && !strcmp(res.detail, "radio"));
+  assert(test.hub.peerCount() == 0U);
+  assert(test.hal.peers.empty());
+
+  // Quota and NVS must be cleanly rolled back so retry succeeds and persists
+  test.hal.fail_send = false;
+  assert(test.command("ADMIT", id(mac(1U))).ok);
+  assert(test.hub.peerCount() == 1U);
+  assert(test.hal.peers.size() == 1U);
+}
 }  // namespace
 
 int main() {
@@ -306,6 +371,8 @@ int main() {
   test_full_direct_cluster_and_untrusted_frames();
   test_cleanup_barrier_and_automatic_settlement();
   test_report_backpressure_progress_and_age_room();
+  test_preempted_future_received_ms_does_not_underflow();
+  test_admit_send_failure_rolls_back_peer_and_storage();
   printf("Quartermaster native hub tests passed (core %zu bytes)\n", sizeof(QmHub));
   return 0;
 }

@@ -1421,12 +1421,12 @@ void test_qm02_ondemand_nimble_200ms_stagger_and_512_ble_dedup() {
   }
 
   {
-    // Guard 2: freeHeap ample (90000), largestBlock < 48 KiB (49151) -> REFUSED
+    // Guard 2: freeHeap ample (90000), largestBlock < 24 KiB (24575) -> REFUSED
     MockHal hal;
     hal.ble_observer_supported_ = true;
     hal.ble_heap_cost_bytes_ = 32768U;
     hal.free_heap_ = 90000U;
-    hal.largest_free_block_override_ = 49151;
+    hal.largest_free_block_override_ = 24575;
     CompanionEngine eng(hal, hal, hal);
     eng.begin();
     const char* p_try2 = "#PLAN,3,US,0040,0001,30,80,110,1\n#START\n";
@@ -1436,12 +1436,12 @@ void test_qm02_ondemand_nimble_200ms_stagger_and_512_ble_dedup() {
   }
 
   {
-    // Exact threshold PASS: freeHeap == 65536, largestBlock == 49152 -> ALLOWED
+    // Exact threshold PASS: freeHeap == 65536, largestBlock == 24576 -> ALLOWED
     MockHal hal;
     hal.ble_observer_supported_ = true;
     hal.ble_heap_cost_bytes_ = 0U;
     hal.free_heap_ = 65536U;
-    hal.largest_free_block_override_ = 49152;
+    hal.largest_free_block_override_ = 24576;
     CompanionEngine eng(hal, hal, hal);
     eng.begin();
     const char* p_pass = "#PLAN,4,US,0040,0001,30,80,110,1\n#START\n";
@@ -1449,6 +1449,46 @@ void test_qm02_ondemand_nimble_200ms_stagger_and_512_ble_dedup() {
     assert(hal.ble_start_calls_ == 1);
     assert(eng.qm().isBleActive());
     assert(!eng.qm().isBleDisabledLowMem());
+  }
+
+  {
+    // Same-power-cycle #START -> #STOP -> fragmented heap (36 KiB lfb / 78.7 KiB free) -> 2nd & 3rd #START MUST re-enable BLE
+    MockHal hal;
+    hal.ble_observer_supported_ = true;
+    hal.ble_heap_cost_bytes_ = 38500U;
+    hal.free_heap_ = 78944U;
+    hal.largest_free_block_override_ = 61428;
+    CompanionEngine eng(hal, hal, hal);
+    eng.begin();
+    const char* p_on = "#PLAN,5,US,0040,0001,30,80,110,1\n#START\n";
+    eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>(p_on), strlen(p_on));
+    assert(hal.ble_start_calls_ == 1 && eng.qm().isBleActive());
+    eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>("#STOP\n"), 6);
+    assert(hal.ble_stop_calls_ == 1 && !eng.qm().isBleActive());
+
+    // Simulate post-#STOP fragmentation on ESP32-C5 4MB no-PSRAM (78.7 KiB free split into 36+40 KiB blocks)
+    hal.free_heap_ = 78700U;
+    hal.largest_free_block_override_ = 36000;
+    eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>("#START\n"), 7);
+    assert(hal.ble_start_calls_ == 2 && eng.qm().isBleActive() && !eng.qm().isBleDisabledLowMem());
+    eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>("#STOP\n"), 6);
+    assert(hal.ble_stop_calls_ == 2 && !eng.qm().isBleActive());
+    eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>("#START\n"), 7);
+    assert(hal.ble_start_calls_ == 3 && eng.qm().isBleActive() && !eng.qm().isBleDisabledLowMem());
+
+    // Transient low-mem degrade must unlock once heap recovers on #STOP -> #START
+    hal.largest_free_block_override_ = 12287;
+    hal.now_ms_ += 60U;
+    eng.tick();
+    assert(eng.qm().isBleDisabledLowMem() && !eng.qm().isBleActive());
+    hal.largest_free_block_override_ = 36000;
+    eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>("#STOP\n"), 6);
+    assert(!eng.qm().isBleDisabledLowMem());
+    hal.clearOutputs();
+    eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>("#HELLO\n"), 7);
+    assert(hal.usb_lines_[2].find("+ble") != std::string::npos);
+    eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>("#START\n"), 7);
+    assert(hal.ble_start_calls_ == 4 && eng.qm().isBleActive());
   }
 
   // -------------------------------------------------------------------------
