@@ -97,6 +97,12 @@ MatchResult ProtoQuartermaster::matchLine(const char* line,
   }
   const char* cmd = line + 1;
   const size_t clen = cmd_end - 1;
+  // Capability discovery must not switch protocols or take a session from
+  // another port. Establish QM with HELLO first; keep UART QUIET_HIZ otherwise.
+  if (fmt::strEq(cmd, clen, "CHANMASK")) {
+    return (is_active_session && session_active_ && port == active_port_)
+               ? MatchResult::Match : MatchResult::NoMatch;
+  }
   if (isRecognizedCommand(cmd, clen)) {
     return MatchResult::Match;
   }
@@ -1208,6 +1214,27 @@ void ProtoQuartermaster::handleLine(const LineContext& ctx, DispatchEffect& effe
   const char* args = nullptr;
   if (cmd_end < body_len && body[cmd_end] == ',') {
     args = body + cmd_end + 1;
+  }
+
+  if (fmt::strEqZ(cmd, "CHANMASK")) {
+    // Read the policy table only. Do not set the country, modify PLAN, acquire
+    // the radio, or pass this local-radio query through the hub command path.
+    if (body_len != 12U || !args || args[0] == '\0' || args[1] == '\0' || args[2] != '\0') {
+      emitAck(ctx.port, "CHANMASK", false, "args");
+      return;
+    }
+    const CountryRule* rule = findCountryRule(args);
+    if (!rule) {
+      emitAck(ctx.port, "CHANMASK", false, "country");
+      return;
+    }
+    const ChannelBitmap allowed = RadioCore::bitmapForBand(BandMode::All, *rule);
+    char detail[24];
+    snprintf(detail, sizeof(detail), "1:%s:%04x:%08lx", rule->cc,
+             static_cast<unsigned>(allowed.ghz_2_channels & 0x7FFEU),
+             static_cast<unsigned long>(allowed.ghz_5_channels & 0x1FFFFFFEUL));
+    emitAck(ctx.port, "CHANMASK", true, detail);
+    return;
   }
 
   if (handleHubCommand(ctx.port, cmd, args, now)) return;

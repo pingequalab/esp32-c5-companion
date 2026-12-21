@@ -63,6 +63,12 @@ silently reduced. The native bit-zero band-disable marker can leave both Wi-Fi
 bands empty while a requested Bluetooth observer continues to operate. An
 empty Wi-Fi assignment does not fall back to a full-band scan.
 
+Hosts can discover the local radio's exact per-country accepted channel masks
+with the optional [CHANMASK query](QM_CHANNEL_MASKS.md) after establishing a
+Quartermaster session. The result also works in hub role, but describes the
+local radio, not its leaves. It neither changes a PLAN nor relaxes country
+restrictions.
+
 ## Host sequence
 
 Normal Quartermaster software should construct commands and handle replies.

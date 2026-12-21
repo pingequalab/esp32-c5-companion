@@ -79,6 +79,28 @@ Use the MIT-licensed `SYNC-2W v1` host bridge in `host/rpi_sync2w/` directly ove
    - Instead, `ESP32-C5 Companion` automatically enters **Radio-Off** (`esp_wifi_stop()`) `5 s` after the host closes `/dev/ttyACM0` (or after `5 s` of explicit scan idle), cutting Wi-Fi RF current while keeping `/dev/ttyACM0` 100% online and waking transparently on the next command.
 4. **Host Reset Pin Safety (`C-01`)**: Keep `Pi GPIO23` (`EXT #3`) and `Pi GPIO22` (`EXT #5`) configured as `INPUT` at boot so no open-drain reset circuit or bus contention ever occurs.
 
+### Dedicated USB ports and the switched header USB pair
+
+Dedicated host USB adapters are separate from the Scout two-wire connection.
+They must not be confused with CardputerZero's switched top-header USB pair.
+The [CardputerZero hardware reference](https://docs.m5stack.com/en/CardputerZero)
+identifies USB2/USB3 as dedicated host ports and USB4 as the switchable
+`EXT #1/HAT_P0` D+ and `EXT #3/HAT_P1` D- connection.
+
+The [Scout hardware reference](https://www.pingequa.com/blogs/guides-tutorials/scout-cap-cardputer-adv-hardware-architecture-specs)
+maps EXT #3 through `R_RST_LINK` and `Q_RST` to C5 EN. The
+[current Scout guide](https://wiki.pingequa.com/scout-cap) requires the host to
+leave BCM23 as INPUT and use `rst=-1`. An INPUT setting is a software ownership
+rule; it does not establish electrical isolation from USB signals switched
+onto that same header contact.
+
+Simultaneous Scout use and USB data on that switched header pair remain
+unvalidated and must stay blocked by the host guard. Enabling it requires
+verified board-level isolation or a confirmed compatible hardware revision,
+followed by electrical and runtime testing. A Companion firmware update or a
+channel-capability reply cannot provide that isolation. This change does not
+enable that USB route or change GPS pins, power control or the mux setting.
+
 ---
 
 ## 4. Electrical Protection Best Practices (DIY Checklist)
