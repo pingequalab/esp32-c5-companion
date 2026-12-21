@@ -176,6 +176,14 @@ required plan/start sequence; it must not assume the previous session survived.
 
 ## Coordination receipts
 
+An empty native poll exchanges status and pending commands without consuming
+the leaf's data sequence. The following data packet can reuse that number,
+including a clock reply produced by a command in the poll acknowledgment.
+The hub tracks the current session separately from the last accepted data
+sequence. Empty polls do not erase data duplicate history, and a retired
+session does not become current again through a poll. Polls containing data
+records are invalid. This matches the existing native leaf transport.
+
 The local wired scanner accepts an explicitly empty Wi-Fi PLAN (`1,1`) so the
 host can park Wi-Fi while retaining requested Bluetooth observation. It rejects
 specific channel bits that its country policy excludes instead of silently

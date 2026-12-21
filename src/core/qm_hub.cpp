@@ -334,6 +334,7 @@ void QmHub::receiveData(const QmHubRx& packet, uint32_t now) {
   const uint32_t session = read32(packet.data + 3U), frame = read32(packet.data + 7U), clock = read32(packet.data + 11U);
   const uint8_t flags = packet.data[16], count = packet.data[17];
   const bool poll = (flags & 2U) != 0U;
+  if (poll && count != 0U) return;
   if (item->forgotten) { answer(*item, session, frame, 0U, poll); return; }
   size_t offset = 18U;
   char input[kQmHubInnerBytes + 1U], aged[kQmHubInnerBytes + 1U];
@@ -347,12 +348,15 @@ void QmHub::receiveData(const QmHubRx& packet, uint32_t now) {
     if (strlen(input) != length || !permittedLine(input) || !agedLine(input, UINT32_MAX, aged, sizeof(aged))) return;
   }
   if (offset != packet.length) return;
-  if (item->sequence_valid && item->session != session) {
+  if (item->heard && item->session != session) {
     for (uint32_t previous : item->previous_sessions) if (previous == session && session != 0U) return;
   }
-  const bool new_session = !item->sequence_valid || item->session != session;
-  const bool duplicate = !new_session && frame == item->frame;
-  if (!new_session && static_cast<int32_t>(frame - item->frame) < 0) {
+  const bool new_session = !item->heard || item->session != session;
+  // A native poll does not consume the sender's data sequence. Its following
+  // data packet deliberately reuses that number, including a CLOCK reply.
+  const bool comparable = !poll && !new_session && item->sequence_valid;
+  const bool duplicate = comparable && frame == item->frame;
+  if (comparable && static_cast<int32_t>(frame - item->frame) < 0) {
     ++item->resent; item->last_seen = packet.received_ms; item->rssi = packet.rssi;
     answer(*item, session, frame, 0U, poll); return;
   }
@@ -361,7 +365,8 @@ void QmHub::receiveData(const QmHubRx& packet, uint32_t now) {
     answer(*item, session, frame, 8U, true); return;
   }
   if (new_session) {
-    if (item->sequence_valid) item->previous_sessions[item->session_cursor++ % 4U] = item->session;
+    if (item->heard) item->previous_sessions[item->session_cursor++ % 4U] = item->session;
+    item->sequence_valid = false;
     item->command_ids_valid = false;
   }
   if (!item->command_ids_valid) {
@@ -388,7 +393,8 @@ void QmHub::receiveData(const QmHubRx& packet, uint32_t now) {
     agedLine(input, clock - written, row.line, sizeof(row.line)); ++relay_count_;
   }
   const bool first = !item->heard;
-  item->session = session; item->frame = frame; item->sequence_valid = item->heard = true;
+  item->session = session; item->heard = true;
+  if (!poll) { item->frame = frame; item->sequence_valid = true; }
   item->newly_admitted = false; item->last_seen = packet.received_ms; item->rssi = packet.rssi;
   if (count != 0U) ++item->frames;
   answer(*item, session, frame, 0U, poll);
