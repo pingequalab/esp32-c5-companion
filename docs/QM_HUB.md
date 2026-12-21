@@ -28,6 +28,12 @@ firmware or its host connector. Companion SYNC-2W and Quartermaster's FLOW2
 38400 transport have different framing, ownership and recovery rules. A new
 hub command implementation does not make those transports interchangeable.
 
+The optional [observation clock extension](QM_OBSERVATION_CLOCK.md) supplies
+source timing evidence for local Wi-Fi and capable native leaves. It preserves
+legacy W/B records when not negotiated, and keeps BLE timing explicitly unknown.
+It requires matching host support and separate hardware acceptance before use
+as a geolocated replacement for an existing installation.
+
 ## Roles and ownership
 
 | Role | Companion radio work | Host commands |

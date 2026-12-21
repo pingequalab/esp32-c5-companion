@@ -293,6 +293,27 @@ void test_report_backpressure_progress_and_age_room() {
   test.receive(test.data(1U, 1U, 2U, {long_line}));
   assert(test.hal.sent.size() == sends && test.hub.linesDropped() == 0U);
 }
+
+void test_clock_and_observation_provenance_survive_relay_wait() {
+  Rig test; test.start(); test.admit(1U); test.command("START");
+  assert(test.command("TO", id(mac(1U)) + ",CLOCK,0123456789abcdef,1111111111111111").ok);
+  const std::string clock = "@T,1,0123456789abcdef,1111111111111111,87654321,fffffff0";
+  const std::string timed = "@O,1,0123456789abcdef,87654321,ffffff20,ffffff80,W,2,100,02:03:04:05:06:07,-50,36,5180,3,3,3,0,6170";
+  test.hal.block_relay = true;
+  test.receive(test.data(1U, 33U, 1U, {clock, timed}, 2U, 0U, 700U, 100U));
+  assert(test.hub.relayQueued() == 2U);
+  const auto before = test.hal.count('R');
+  test.now += 8000U;
+  // STOP/START cannot refresh an already queued source observation or clock.
+  assert(test.command("STOP").ok); assert(test.command("START").ok);
+  test.hal.block_relay = false; test.hub.tick(test.now);
+  assert(test.hal.count('R') == before + 2U);
+  assert(test.hal.records[test.hal.records.size() - 2U].fields == id(mac(1U)) + "," + clock);
+  assert(test.hal.records.back().fields == id(mac(1U)) + "," + timed);
+  // A repeated packet cannot repeat the record or retime it to this receipt.
+  test.receive(test.data(1U, 33U, 1U, {clock, timed}, 2U, 0U, 9000U, 100U));
+  assert(test.hal.count('R') == before + 2U);
+}
 }  // namespace
 
 int main() {
@@ -306,6 +327,7 @@ int main() {
   test_full_direct_cluster_and_untrusted_frames();
   test_cleanup_barrier_and_automatic_settlement();
   test_report_backpressure_progress_and_age_room();
+  test_clock_and_observation_provenance_survive_relay_wait();
   printf("Quartermaster native hub tests passed (core %zu bytes)\n", sizeof(QmHub));
   return 0;
 }

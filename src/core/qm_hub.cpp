@@ -92,7 +92,7 @@ bool hubArguments(const char* args, uint8_t& channel, uint8_t key[16], QmHubResu
   if (!hexBytes(parts[1], 16U, key) || !nonzero(key, 16U)) { result(out, false, "key"); return false; }
   channel = static_cast<uint8_t>(value); result(out, true, ""); return true;
 }
-// Rewrite only the age field of W/B. All other records, especially Q, remain
+// Rewrite only the age field of W/B. All other records, especially Q/O/T, remain
 // opaque. The source timestamp is in the sender's own wrapping clock.
 bool agedLine(const char* input, uint32_t wait, char* output, size_t capacity) {
   if (input[0] != '@' || input[2] != ',') return false;
@@ -115,7 +115,7 @@ bool agedLine(const char* input, uint32_t wait, char* output, size_t capacity) {
 }
 bool permittedLine(const char* line) {
   return strlen(line) >= 3U && line[0] == '@' && line[2] == ',' &&
-         strchr("IHWBSALQ", line[1]) != nullptr && clean(line, kQmHubInnerBytes);
+         strchr("IHWBSALQOT", line[1]) != nullptr && clean(line, kQmHubInnerBytes);
 }
 }  // namespace
 
@@ -301,7 +301,8 @@ bool QmHub::forward(const char* args, const char*& failure, uint8_t target[6]) {
   if (size == 0U || size > 9U || !clean(body, kQmHubCommandBytes - 2U)) { failure = "args"; return false; }
   char name[10]; memcpy(name, body, size); name[size] = '\0';
   if (strcmp(name, "HELLO") && strcmp(name, "PLAN") && strcmp(name, "IDENT") &&
-      strcmp(name, "LED") && strcmp(name, "REBOOT") && strcmp(name, "COORD")) { failure = "command"; return false; }
+      strcmp(name, "LED") && strcmp(name, "REBOOT") && strcmp(name, "COORD") &&
+      strcmp(name, "CLOCK")) { failure = "command"; return false; }
   if (item->command_count == 4U) { failure = "busy"; return false; }
   Command& value = item->commands[item->command_count++];
   value.id = item->command_ids_valid ? item->next_command++ : 0U;

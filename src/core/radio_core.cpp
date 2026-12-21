@@ -305,6 +305,7 @@ void RadioCore::reset() {
 }
 
 void RadioCore::clearApTable() {
+  for (auto& interval : intervals_) interval = {0U, UINT32_MAX};
   memset(table_, 0, sizeof(table_));
   networks_added_total_ = 0;
 }
@@ -520,7 +521,8 @@ bool RadioCore::bitmapHasAnyChannel(const ChannelBitmap& bm) {
 }
 
 void RadioCore::ingestPhaseObservations(int n,
-                                        uint32_t mid_ms,
+                                        uint32_t phase_start_ms,
+                                        uint32_t phase_end_ms,
                                         SweepStats& stats,
                                         bool seen_slot[kC5cApTableCapacity]) {
   if (n < 0) {
@@ -528,6 +530,8 @@ void RadioCore::ingestPhaseObservations(int n,
     return;
   }
   const size_t cap = sizeof(scratch_buf_) / sizeof(scratch_buf_[0]);
+  const uint32_t phase_span = phase_end_ms - phase_start_ms;
+  const uint32_t mid_ms = phase_start_ms + phase_span / 2U;
   const size_t count = (static_cast<size_t>(n) > cap) ? cap : static_cast<size_t>(n);
   for (size_t i = 0; i < count; ++i) {
     RawApObservation obs = scratch_buf_[i];
@@ -536,6 +540,11 @@ void RadioCore::ingestPhaseObservations(int n,
     }
     const int idx = upsertObservation(obs);
     if (idx >= 0) {
+      // Include one millisecond on each edge for timestamp quantization. An
+      // out-of-phase HAL stamp cannot turn into timing evidence for this scan.
+      if (phase_span < 0x7ffffffeUL && obs.seen_ms - phase_start_ms <= phase_span) {
+        intervals_[idx] = {phase_start_ms - 1U, phase_span + 2U};
+      }
       stats.observed_count++;
       if (!seen_slot[idx] && stats.updated_count < kC5cApTableCapacity) {
         seen_slot[idx] = true;
@@ -788,8 +797,8 @@ void RadioCore::tickSweep(uint32_t now_ms) {
   if (poll == AsyncScanPoll::Completed) {
     const int n = radio_.collectScanAsync(
         scratch_buf_, sizeof(scratch_buf_) / sizeof(scratch_buf_[0]));
-    const uint32_t mid_ms = sweep_phase_start_ms_ + ((now_ms - sweep_phase_start_ms_) / 2U);
-    ingestPhaseObservations(n, mid_ms, sweep_stats_, sweep_seen_slot_);
+    const uint32_t collected_ms = sys_.millisNow();
+    ingestPhaseObservations(n, sweep_phase_start_ms_, collected_ms, sweep_stats_, sweep_seen_slot_);
     advanceAfterPhaseComplete(now_ms);
     return;
   }
@@ -891,8 +900,7 @@ SweepStats RadioCore::runSweep(const ChannelBitmap& requested,
     const uint32_t phase_start = sys_.millisNow();
     const int n = radio_.scanBitmap(req, scratch_buf_, sizeof(scratch_buf_) / sizeof(scratch_buf_[0]));
     const uint32_t phase_end = sys_.millisNow();
-    const uint32_t mid_ms = phase_start + ((phase_end - phase_start) / 2U);
-    ingestPhaseObservations(n, mid_ms, stats, seen_slot);
+    ingestPhaseObservations(n, phase_start, phase_end, stats, seen_slot);
   };
 
   run_phase(active_bm, false);
@@ -964,6 +972,7 @@ int RadioCore::upsertObservation(const RawApObservation& obs, bool* out_is_new) 
     if (table_[i].used) {
       if (memcmp(table_[i].bssid, obs.bssid, 6) == 0) {
         ApRecord& rec = table_[i];
+        intervals_[i] = {0U, UINT32_MAX};
         if (obs.ssid_len > 0 || rec.ssid_len == 0) {
           const uint8_t slen = (obs.ssid_len > 32) ? 32 : obs.ssid_len;
           memcpy(rec.ssid, obs.ssid, slen);
@@ -1000,6 +1009,7 @@ int RadioCore::upsertObservation(const RawApObservation& obs, bool* out_is_new) 
 
   const int target = (empty_idx >= 0) ? empty_idx : lru_idx;
   ApRecord& rec = table_[target];
+  intervals_[target] = {0U, UINT32_MAX};
   memset(&rec, 0, sizeof(rec));
   rec.used = true;
   rec.generation = allocGeneration();

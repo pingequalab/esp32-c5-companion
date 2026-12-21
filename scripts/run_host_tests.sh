@@ -282,3 +282,11 @@ clang++ "${CXXFLAGS[@]}" -I"${REPO_ROOT}/src/core" \
   "${QM_HUB_ENGINE_SRCS[@]}" "${REPO_ROOT}/tests/host/test_qm_hub_integration.cpp" \
   -o "${OUT_DIR}/test_qm_hub_integration"
 "${OUT_DIR}/test_qm_hub_integration"
+
+echo "==> Quartermaster optional observation timing"
+clang++ "${CXXFLAGS[@]}" -I"${REPO_ROOT}/src/core" \
+  -I"${REPO_ROOT}/src/protocols" -I"${REPO_ROOT}/tests/host" \
+  -DC5C_TARGET_CARDPUTER_ADV_EXT_CAP_SCOUTCAP=1 \
+  "${QM_HUB_ENGINE_SRCS[@]}" "${REPO_ROOT}/tests/host/test_qm_timing.cpp" \
+  -o "${OUT_DIR}/test_qm_timing"
+"${OUT_DIR}/test_qm_timing"
