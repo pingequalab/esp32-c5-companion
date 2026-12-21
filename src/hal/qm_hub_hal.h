@@ -26,7 +26,9 @@ class Esp32QmHubHal final : public IQmHubHal {
   ~Esp32QmHubHal() override;
   bool begin(uint8_t channel, const uint8_t cluster_key[16]) override;
   void end() override;
-  bool cleanupComplete() const override { return !owned_ && queue_ == nullptr && !saved_radio_; }
+  bool cleanupComplete() const override {
+    return !owned_ && queue_ == nullptr && rx_stage_ == nullptr && !saved_radio_;
+  }
   bool isActive() const override { return active_.load(std::memory_order_acquire) && owned_; }
   size_t peerCapacity() const override;
   bool addPeer(const uint8_t mac[6], const uint8_t cluster_key[16]) override;
@@ -69,7 +71,7 @@ class Esp32QmHubHal final : public IQmHubHal {
   std::atomic<bool> sending_;
   std::atomic<uint32_t> dropped_;
   std::atomic<bool> rx_staging_;
-  QmHubRx rx_stage_;
+  QmHubRx* rx_stage_;
 };
 
 }  // namespace c5c

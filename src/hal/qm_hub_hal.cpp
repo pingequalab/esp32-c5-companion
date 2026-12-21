@@ -12,6 +12,7 @@
 #include <mbedtls/platform_util.h>
 #include <mbedtls/sha256.h>
 #include <nvs.h>
+#include <new>
 #include <string.h>
 
 #include "esp32c5_hal.h"
@@ -58,7 +59,7 @@ Esp32QmHubHal::Esp32QmHubHal(Esp32C5Hal& radio)
       channel_(0), owned_(false), saved_radio_(false), previous_mode_(WIFI_BAND_MODE_AUTO),
       previous_band_(WIFI_BAND_2G), previous_ps_(WIFI_PS_NONE), previous_channel_(1),
       previous_secondary_(WIFI_SECOND_CHAN_NONE), active_(false), sending_(false), dropped_(0),
-      rx_staging_(false), rx_stage_{} {
+      rx_staging_(false), rx_stage_(nullptr) {
   memset(peers_, 0, sizeof(peers_));
   memset(peer_used_, 0, sizeof(peer_used_));
   memset(local_mac_, 0, sizeof(local_mac_));
@@ -76,7 +77,7 @@ size_t Esp32QmHubHal::peerCapacity() const {
 }
 
 bool Esp32QmHubHal::begin(uint8_t channel, const uint8_t key[16]) {
-  if (owned_ || saved_radio_ || queue_ || g_hub.load(std::memory_order_acquire) ||
+  if (owned_ || saved_radio_ || queue_ || rx_stage_ || g_hub.load(std::memory_order_acquire) ||
       channel < 1U || channel > 11U || !keyPresent(key) || peerCapacity() == 0U) return false;
   // The main-loop owner must already hold the foreground radio lease. Only
   // Esp32C5Hal's known background instance may be released for this handoff.
@@ -87,14 +88,23 @@ bool Esp32QmHubHal::begin(uint8_t channel, const uint8_t key[16]) {
       esp_wifi_get_ps(&previous_ps_) != ESP_OK) return false;
   saved_radio_ = true;
   queue_ = xQueueCreate(kRxSlots, sizeof(QmHubRx));
-  if (!queue_) { restoreRadio(); return false; }
+  rx_stage_ = new (std::nothrow) QmHubRx{};
+  if (!queue_ || !rx_stage_) {
+    if (queue_) { vQueueDelete(queue_); queue_ = nullptr; }
+    if (rx_stage_) { delete rx_stage_; rx_stage_ = nullptr; }
+    restoreRadio();
+    return false;
+  }
   if (esp_wifi_set_band_mode(WIFI_BAND_MODE_2G_ONLY) != ESP_OK ||
       esp_wifi_set_band(WIFI_BAND_2G) != ESP_OK ||
       esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE) != ESP_OK ||
       esp_wifi_set_ps(WIFI_PS_NONE) != ESP_OK ||
       esp_wifi_get_mac(WIFI_IF_STA, local_mac_) != ESP_OK ||
       esp_now_init() != ESP_OK) {
-    vQueueDelete(queue_); queue_ = nullptr; restoreRadio(); return false;
+    vQueueDelete(queue_); queue_ = nullptr;
+    delete rx_stage_; rx_stage_ = nullptr;
+    restoreRadio();
+    return false;
   }
   owned_ = true;
   channel_ = channel;
@@ -168,6 +178,7 @@ void Esp32QmHubHal::end() {
     owned_ = false;
   }
   if (queue_) { vQueueDelete(queue_); queue_ = nullptr; }
+  if (rx_stage_) { delete rx_stage_; rx_stage_ = nullptr; }
   portENTER_CRITICAL(&peers_mux_);
   memset(peer_used_, 0, sizeof(peer_used_));
   memset(peers_, 0, sizeof(peers_));
@@ -260,7 +271,7 @@ void Esp32QmHubHal::onReceive(const esp_now_recv_info_t* info, const uint8_t* da
 }
 
 void Esp32QmHubHal::accept(const esp_now_recv_info_t& info, const uint8_t* data, size_t length) {
-  if (!active_.load(std::memory_order_acquire) || !queue_ || !info.src_addr || !info.des_addr || !info.rx_ctrl ||
+  if (!active_.load(std::memory_order_acquire) || !queue_ || !rx_stage_ || !info.src_addr || !info.des_addr || !info.rx_ctrl ||
       !unicast(info.src_addr) || length < 3U || length > kQmHubPacketBytes ||
       data[0] != 'Q' || data[1] != 1U || memcmp(info.src_addr, local_mac_, 6U) == 0) return;
   const bool join = data[2] == 1U && length == 84U && memcmp(info.des_addr, kBroadcast, 6U) == 0;
@@ -273,15 +284,15 @@ void Esp32QmHubHal::accept(const esp_now_recv_info_t& info, const uint8_t* data,
     dropped_.fetch_add(1U, std::memory_order_relaxed);
     return;
   }
-  memcpy(rx_stage_.source, info.src_addr, 6U);
-  rx_stage_.rssi = info.rx_ctrl->rssi;
-  rx_stage_.received_ms = millis();
-  rx_stage_.length = length;
-  memcpy(rx_stage_.data, data, length);
-  if (length < sizeof(rx_stage_.data)) {
-    memset(rx_stage_.data + length, 0, sizeof(rx_stage_.data) - length);
+  memcpy(rx_stage_->source, info.src_addr, 6U);
+  rx_stage_->rssi = info.rx_ctrl->rssi;
+  rx_stage_->received_ms = millis();
+  rx_stage_->length = length;
+  memcpy(rx_stage_->data, data, length);
+  if (length < sizeof(rx_stage_->data)) {
+    memset(rx_stage_->data + length, 0, sizeof(rx_stage_->data) - length);
   }
-  if (xQueueSend(queue_, &rx_stage_, 0) != pdTRUE) {
+  if (xQueueSend(queue_, rx_stage_, 0) != pdTRUE) {
     dropped_.fetch_add(1U, std::memory_order_relaxed);
   }
   rx_staging_.store(false, std::memory_order_release);

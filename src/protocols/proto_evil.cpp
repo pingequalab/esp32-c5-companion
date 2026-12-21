@@ -550,6 +550,7 @@ void ProtoEvil::sendInfo(PortId target) {
   sendFmt(target, "deviceMac: %s", mac_str);
   sendFmt(target, "uptimeMs: %lu", static_cast<unsigned long>(sys_.millisNow()));
   sendFmt(target, "freeHeap: %lu", static_cast<unsigned long>(sys_.freeHeapBytes()));
+  sendFmt(target, "largestFreeBlock: %lu", static_cast<unsigned long>(sys_.largestFreeBlockBytes()));
   sendFmt(target, "flashUrl: %s", C5C_FLASH_URL);
   sendFmt(target, "supportUrl: %s", C5C_SUPPORT_URL);
   sendFmt(target, "%s: %s", C5C_INFO_FW_KEY, C5C_FW_VERSION);

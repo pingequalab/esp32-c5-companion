@@ -111,8 +111,6 @@ static CipherType mapEspCipher(wifi_cipher_type_t c) {
   }
 }
 
-static wifi_ap_record_t g_esp_scan_records[64];
-
 static constexpr uint8_t kAsyncScanIdle      = 0U;
 static constexpr uint8_t kAsyncScanPending   = 1U;
 static constexpr uint8_t kAsyncScanCompleted = 2U;
@@ -157,6 +155,28 @@ static void fillObservationFromEspRecord(const wifi_ap_record_t& src, RawApObser
   if (src.ftm_responder) flags |= kApFlagFtm;
   dst->flags = flags;
   dst->seen_ms = 0;  // Let RadioCore stamp exact midpoint timestamp
+}
+
+// Stream scanned AP records one-by-one onto a single stack struct (96 B) instead
+// of retaining a permanent 6,144 B static wifi_ap_record_t[64] buffer in DRAM.
+static int collectScannedRecords(RawApObservation* out_buf, size_t max_count) {
+  const size_t limit = (max_count < 64U) ? max_count : 64U;
+  size_t count = 0U;
+  wifi_ap_record_t rec;
+  while (count < limit) {
+    const esp_err_t err = esp_wifi_scan_get_ap_record(&rec);
+    if (err == ESP_OK) {
+      fillObservationFromEspRecord(rec, &out_buf[count++]);
+    } else if (err == ESP_FAIL) {
+      break;
+    } else {
+      (void)esp_wifi_clear_ap_list();
+      return -1;
+    }
+  }
+  // Free any remaining driver-buffered records beyond limit (no-op when empty).
+  (void)esp_wifi_clear_ap_list();
+  return static_cast<int>(count);
 }
 
 }  // namespace
@@ -437,17 +457,7 @@ int Esp32C5Hal::collectScanAsync(RawApObservation* out_buf, size_t max_count) {
     return 0;
   }
 
-  uint16_t num = static_cast<uint16_t>((max_count < 64U) ? max_count : 64U);
-  const esp_err_t err = esp_wifi_scan_get_ap_records(&num, g_esp_scan_records);
-  if (err != ESP_OK) {
-    (void)esp_wifi_clear_ap_list();
-    return -1;
-  }
-
-  for (uint16_t i = 0; i < num; ++i) {
-    fillObservationFromEspRecord(g_esp_scan_records[i], &out_buf[i]);
-  }
-  return static_cast<int>(num);
+  return collectScannedRecords(out_buf, max_count);
 }
 
 void Esp32C5Hal::abortScanAsync() {
@@ -489,18 +499,7 @@ int Esp32C5Hal::scanBitmap(const ScanRequest& req,
     return -1;
   }
 
-  uint16_t num = static_cast<uint16_t>(
-      (max_count < 64U) ? max_count : 64U);
-  err = esp_wifi_scan_get_ap_records(&num, g_esp_scan_records);
-  if (err != ESP_OK) {
-    (void)esp_wifi_clear_ap_list();
-    return -1;
-  }
-
-  for (uint16_t i = 0; i < num; ++i) {
-    fillObservationFromEspRecord(g_esp_scan_records[i], &out_buf[i]);
-  }
-  return static_cast<int>(num);
+  return collectScannedRecords(out_buf, max_count);
 }
 
 void Esp32C5Hal::ensureEspNowReady(const uint8_t peer_mac[6], uint8_t home_ch) {

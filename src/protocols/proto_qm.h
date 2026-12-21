@@ -61,8 +61,9 @@ struct QmScanSlice {
 class ProtoQuartermaster final : public IProtocolAdapter, private IQmHubOutput {
  public:
   static constexpr uint8_t  kMaxSlices = 5U;
-  // Pre-start admission watermark (NimBLE host task stack is ~5 KiB; 24 KiB prevents post-#STOP fragmentation false-refusal)
-  static constexpr uint32_t kBleMinLargestBlockBytes        = 24576UL;  // 24 KiB
+  // Pre-start admission watermark (ESP-IDF 5.5 TLSF post-#STOP split reports 24,564 B = 24 KiB - 12 B header;
+  // 16 KiB avoids the TLSF bucket cliff while remaining well above NimBLE's ~5 KiB host stack / ~6.4 KiB ring)
+  static constexpr uint32_t kBleMinLargestBlockBytes        = 16384UL;  // 16 KiB
   static constexpr uint32_t kBleMinFreeHeapBytes            = 65536UL;  // 64 KiB
   // Post-start runtime safety floor (HIL-calibrated on ESP32-C5 4MB no-PSRAM: ~40.5 KiB free / ~23.5 KiB largest block)
   static constexpr uint32_t kBleRuntimeMinLargestBlockBytes = 12288UL;  // 12 KiB
