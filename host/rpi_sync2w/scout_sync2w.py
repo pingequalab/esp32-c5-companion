@@ -53,19 +53,20 @@ FLAG_DL_DUP = 0x08
 
 # Pulse targets (microseconds) centered inside firmware tolerance windows
 CLK_MAX_US = 110
-ACK_TARGET_US = 220         # fw window: 160..340 us
-ENTER_DL_TARGET_US = 560    # fw window: 450..720 us (also RESTART_DOWNLINK)
+ACK_TARGET_US = 210         # fw window: 160..340 us
+ENTER_DL_TARGET_US = 550    # fw window: 450..720 us (also RESTART_DOWNLINK)
 NAK_TARGET_US = 1150        # fw window: 900..1600 us
 EXIT_TARGET_US = 4500       # fw window: >= 3000 us
-DL_BIT0_TARGET_US = 8       # fw window: 3..18 us
-DL_BIT1_TARGET_US = 38      # fw window: 26..65 us
-COMMIT_TARGET_US = 220      # fw window: 160..340 us
+DL_BIT0_TARGET_US = 6       # fw window: 3..18 us
+DL_BIT1_TARGET_US = 34      # fw window: 26..65 us
+COMMIT_TARGET_US = 210      # fw window: 160..340 us
 
 # Safe host measurement thresholds to detect OS preemption mid-pulse
-DL_BIT0_SAFE_MIN_US = 4
-DL_BIT0_SAFE_MAX_US = 15
-DL_BIT1_SAFE_MIN_US = 28
-DL_BIT1_SAFE_MAX_US = 60
+DL_BIT0_SAFE_MIN_US = 3
+DL_BIT0_SAFE_MAX_US = 17
+DL_BIT1_SAFE_MIN_US = 27
+DL_BIT1_SAFE_MAX_US = 63
+DL_TX_CHUNK_BYTES = 12
 PREEMPT_CLK_WARN_US = 95
 PREEMPT_EXIT_SUSPECT_US = 2800
 
@@ -606,6 +607,53 @@ class GpioMemTransport(GpioTransport):
         assert self._regs is not None
         return 1 if (self._regs[REG_GPLEV0] & self.miso_mask) else 0
 
+    def bitbang_uart_tx(self, data: bytes, baud: int = 115200) -> bool:
+        """Tight local-variable 8N1 UART TX for reliable 115200 bps on Pi Zero 2W."""
+        regs = self._regs
+        assert regs is not None
+        clk_mask = self.clk_mask
+        now_ns = time.monotonic_ns
+        set_idx = REG_GPSET0
+        clr_idx = REG_GPCLR0
+        bit_ns = round(1_000_000_000 / baud)
+        max_jitter_ns = bit_ns  # tolerate Python loop jitter (<1 bit) while catching OS preempts
+
+        regs[set_idx] = clk_mask
+        t_idle = now_ns() + 2_000_000
+        while now_ns() < t_idle:
+            pass
+
+        for byte in data:
+            t_start = now_ns()
+            # Start bit (LOW)
+            regs[clr_idx] = clk_mask
+            t_next = t_start + bit_ns
+            now = now_ns()
+            while now < t_next:
+                now = now_ns()
+            if (now - t_next) > max_jitter_ns:
+                regs[set_idx] = clk_mask
+                return False
+
+            # 8 data bits (LSB first)
+            for b in (0, 1, 2, 3, 4, 5, 6, 7):
+                regs[set_idx if ((byte >> b) & 1) else clr_idx] = clk_mask
+                t_next += bit_ns
+                now = now_ns()
+                while now < t_next:
+                    now = now_ns()
+                if (now - t_next) > max_jitter_ns:
+                    regs[set_idx] = clk_mask
+                    return False
+
+            # Stop bit (HIGH)
+            regs[set_idx] = clk_mask
+            t_next += bit_ns
+            while now_ns() < t_next:
+                pass
+
+        return True
+
     def clock_read_byte(self) -> Tuple[int, int]:
         """Unrolled 8-bit SPI Mode-0 shift loop for 8-12+ KB/s pure-Python throughput."""
         regs = self._regs
@@ -722,7 +770,7 @@ class Sync2wHostEngine:
         self,
         transport: GpioTransport,
         max_handshake_attempts: int = 8,
-        handshake_settle_s: float = 0.015,
+        handshake_settle_s: float = 0.030,
     ) -> None:
         self.io = transport
         self.max_handshake_attempts = max_handshake_attempts
@@ -760,7 +808,12 @@ class Sync2wHostEngine:
         for _ in range(self.max_handshake_attempts):
             self._reset_session_seq()
             # Clear any partial UART RX line with a bare LF then send #SYNC2W,1*7F\n
-            tx_ok = self.io.bitbang_uart_tx(b"\n" + ENTER_SYNC2W_CMD, baud=115200)
+            tx_ok = False
+            for _ in range(5):
+                if self.io.bitbang_uart_tx(b"\n" + ENTER_SYNC2W_CMD, baud=115200):
+                    tx_ok = True
+                    break
+                self.io.sleep_s(0.005)
             if not tx_ok:
                 self.io.sleep_s(0.01)
                 continue
@@ -794,7 +847,7 @@ class Sync2wHostEngine:
             for shift in (7, 6, 5, 4, 3, 2, 1, 0):
                 bit = (byte >> shift) & 1
                 target = DL_BIT1_TARGET_US if bit else DL_BIT0_TARGET_US
-                actual_us = self.io.emit_pulse_us(target, low_gap_us=10)
+                actual_us = self.io.emit_pulse_us(target, low_gap_us=12)
                 if actual_us >= PREEMPT_EXIT_SUSPECT_US:
                     self.stats.preempt_recoveries += 1
                     self._connected = False
@@ -820,18 +873,18 @@ class Sync2wHostEngine:
             return b"", False, None
         if dt0 >= PREEMPT_CLK_WARN_US:
             self.stats.preempt_recoveries += 1
-            self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=20)
+            self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=100)
             return b"", False, None
 
         if b0 == SYNC2W_EMPTY_MAGIC:
             self.stats.uplink_empty_fast += 1
             # ACK_NEXT keeps GPSPI2 bit-counter reset to 0 and feeds the 30s C5 watchdog
-            self.io.emit_pulse_us(ACK_TARGET_US, low_gap_us=20)
+            self.io.emit_pulse_us(ACK_TARGET_US, low_gap_us=100)
             return b"", False, UplinkFrame(magic=0, is_empty_fast=True, crc_ok=True)
 
         if b0 != SYNC2W_UPLINK_MAGIC:
             self.stats.uplink_crc_retries += 1
-            self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=20)
+            self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=100)
             return b"", False, None
 
         buf[0] = b0
@@ -843,14 +896,14 @@ class Sync2wHostEngine:
                 return b"", False, None
             if dti >= PREEMPT_CLK_WARN_US:
                 self.stats.preempt_recoveries += 1
-                self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=20)
+                self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=100)
                 return b"", False, None
             buf[idx] = bi
 
         frame = decode_uplink_frame(buf)
         if not frame.crc_ok:
             self.stats.uplink_crc_retries += 1
-            self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=20)
+            self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=100)
             return b"", False, frame
 
         self._last_rx_ack_seq = frame.rx_ack_seq
@@ -871,7 +924,7 @@ class Sync2wHostEngine:
             self.stats.uplink_ack_frames += 1
 
         # Advance C5 frame pointer
-        ack_dt = self.io.emit_pulse_us(ACK_TARGET_US, low_gap_us=20)
+        ack_dt = self.io.emit_pulse_us(ACK_TARGET_US, low_gap_us=100)
         if ack_dt >= PREEMPT_EXIT_SUSPECT_US:
             self.stats.preempt_recoveries += 1
             self._connected = False
@@ -906,7 +959,7 @@ class Sync2wHostEngine:
             # Transmit bits with up to 4 inline RESTART_DOWNLINK recoveries
             bits_sent = False
             left_dl = False
-            for _ in range(5):
+            for _ in range(12):
                 ok, exited_dl = self._emit_downlink_bits(wire)
                 if ok:
                     bits_sent = True
@@ -926,7 +979,7 @@ class Sync2wHostEngine:
                     break
 
             if bits_sent:
-                commit_dt = self.io.emit_pulse_us(COMMIT_TARGET_US, low_gap_us=25)
+                commit_dt = self.io.emit_pulse_us(COMMIT_TARGET_US, low_gap_us=100)
                 if commit_dt >= PREEMPT_EXIT_SUSPECT_US:
                     self.stats.preempt_recoveries += 1
                     self._connected = False
@@ -935,10 +988,10 @@ class Sync2wHostEngine:
                     # COMMIT landed outside firmware 160..340us window (e.g. RESTART/dead-band)
                     # Force C5 back to UplinkSpi before polling ACK / retrying with same dl_seq
                     self.stats.preempt_recoveries += 1
-                    self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=20)
+                    self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=100)
             elif not left_dl:
                 # Exhausted inline restarts -> abort cleanly back to UplinkSpi
-                self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=20)
+                self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=100)
                 self.stats.downlink_retries += 1
                 continue
             else:
@@ -946,7 +999,7 @@ class Sync2wHostEngine:
                 if not self._connected:
                     return False
                 # Ensure C5 is back in UplinkSpi before reading ACK
-                self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=20)
+                self.io.emit_pulse_us(NAK_TARGET_US, low_gap_us=100)
 
             # Read up to 3 uplink slots to confirm rx_ack_seq == dl_seq
             for _ in range(3):
@@ -977,7 +1030,7 @@ class Sync2wHostEngine:
         off = 0
         total = len(data)
         while off < total:
-            chunk = data[off : off + SYNC2W_MAX_DL_PAYLOAD]
+            chunk = data[off : off + DL_TX_CHUNK_BYTES]
             if not self.send_downlink_chunk(chunk, on_uplink=on_uplink):
                 return False
             off += len(chunk)
@@ -1161,7 +1214,7 @@ class ScoutSync2wBridge:
                 return False
 
         # 2. C5 -> Host uplink (burst-drain while FLAG_MORE_TX is set, capped per turn)
-        for _ in range(16):
+        for _ in range(32):
             rx_chunk, more, _ = self.engine.poll_uplink()
             if rx_chunk:
                 active = True
@@ -1189,10 +1242,25 @@ class ScoutSync2wBridge:
 
             last_stats_t = time.monotonic()
             last_rx_bytes = 0
+            idle_streak = 0
             while not self._stop_event.is_set():
                 active = self.step_once()
-                if not active:
-                    self.engine.io.sleep_s(self.idle_sleep_s)
+                if active:
+                    idle_streak = 0
+                else:
+                    idle_streak += 1
+                    wait_s = self.idle_sleep_s
+                    if idle_streak >= 6 and wait_s < 0.020:
+                        wait_s = 0.020
+                    elif idle_streak >= 2 and wait_s < 0.006:
+                        wait_s = 0.006
+                    if self._master_fd is not None and wait_s > 0.0:
+                        try:
+                            select.select([self._master_fd], [], [], wait_s)
+                        except OSError:
+                            self.engine.io.sleep_s(wait_s)
+                    else:
+                        self.engine.io.sleep_s(wait_s)
                 if self.stats_interval_s > 0.0:
                     now = time.monotonic()
                     dt = now - last_stats_t

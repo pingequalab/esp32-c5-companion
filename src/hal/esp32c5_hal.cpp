@@ -1290,7 +1290,6 @@ void IRAM_ATTR Esp32C5Hal::reloadGpspi2FrameIsr(const uint8_t frame[kC5cSync2wFr
   // hal/spi_ll.h:287-330,433-441 (slave_reset + cpu_tx_fifo_reset + data_buf[0..15] + user_start)
   esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ONE_INPUT, FSPICS0_IN_IDX, false);
   spi_ll_slave_reset(&GPSPI2);
-  spi_ll_cpu_tx_fifo_reset(&GPSPI2);
   for (size_t w = 0U; w < 16U; ++w) {
     const size_t base = w * 4U;
     const uint32_t word =
@@ -1300,6 +1299,9 @@ void IRAM_ATTR Esp32C5Hal::reloadGpspi2FrameIsr(const uint8_t frame[kC5cSync2wFr
         (static_cast<uint32_t>(frame[base + 3U]) << 24U);
     GPSPI2.data_buf[w].buf = word;
   }
+  // Reset CPU TX AFIFO AFTER writing W0..W15 so the 16-byte buf_tx_afifo pre-fetches
+  // the newly written frame header rather than stale W0..W3 words from the previous frame.
+  spi_ll_cpu_tx_fifo_reset(&GPSPI2);
   spi_ll_clear_int_stat(&GPSPI2);
   spi_ll_user_start(&GPSPI2);
   esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ZERO_INPUT, FSPICS0_IN_IDX, false);

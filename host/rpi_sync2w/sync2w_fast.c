@@ -56,18 +56,19 @@
 #define SYNC2W_FLAG_DL_ERR         0x04u
 #define SYNC2W_FLAG_DL_DUP         0x08u
 
-#define SYNC2W_ACK_TARGET_US       220u
-#define SYNC2W_ENTER_DL_TARGET_US  560u
+#define SYNC2W_ACK_TARGET_US       210u
+#define SYNC2W_ENTER_DL_TARGET_US  550u
 #define SYNC2W_NAK_TARGET_US       1150u
 #define SYNC2W_EXIT_TARGET_US      4500u
-#define SYNC2W_DL_BIT0_TARGET_US   8u
-#define SYNC2W_DL_BIT1_TARGET_US   38u
-#define SYNC2W_COMMIT_TARGET_US    220u
+#define SYNC2W_DL_BIT0_TARGET_US   6u
+#define SYNC2W_DL_BIT1_TARGET_US   34u
+#define SYNC2W_COMMIT_TARGET_US    210u
 
-#define SYNC2W_DL_BIT0_SAFE_MIN    4u
-#define SYNC2W_DL_BIT0_SAFE_MAX    15u
-#define SYNC2W_DL_BIT1_SAFE_MIN    28u
-#define SYNC2W_DL_BIT1_SAFE_MAX    60u
+#define SYNC2W_DL_BIT0_SAFE_MIN    3u
+#define SYNC2W_DL_BIT0_SAFE_MAX    17u
+#define SYNC2W_DL_BIT1_SAFE_MIN    27u
+#define SYNC2W_DL_BIT1_SAFE_MAX    63u
+#define SYNC2W_DL_TX_CHUNK         12u
 #define SYNC2W_PREEMPT_CLK_WARN    95u
 #define SYNC2W_PREEMPT_EXIT_SUSP   2800u
 
@@ -355,7 +356,8 @@ static int scan_dt_tree_for_rfu(const char* dir_path, int depth, char* hit_buf, 
       if (!disabled) {
         found = 1;
         if (hit_buf && hit_cap > 0) {
-          snprintf(hit_buf, hit_cap, "dt:%s", child);
+          int max_len = (hit_cap > 4u) ? (int)(hit_cap - 4u) : 0;
+          snprintf(hit_buf, hit_cap, "dt:%.*s", max_len, child);
         }
         break;
       }
@@ -919,13 +921,13 @@ static bool engine_poll_uplink(Sync2wEngineC* eng,
   }
   if (dt >= SYNC2W_PREEMPT_CLK_WARN) {
     eng->stats.preempt_recoveries++;
-    (void)gpio_emit_pulse_us(eng->gpio, SYNC2W_NAK_TARGET_US, 20u);
+    (void)gpio_emit_pulse_us(eng->gpio, SYNC2W_NAK_TARGET_US, 100u);
     return false;
   }
 
   if (b0 == SYNC2W_EMPTY_MAGIC) {
     eng->stats.uplink_empty_fast++;
-    (void)gpio_emit_pulse_us(eng->gpio, SYNC2W_ACK_TARGET_US, 20u);
+    (void)gpio_emit_pulse_us(eng->gpio, SYNC2W_ACK_TARGET_US, 100u);
     if (out_meta) {
       out_meta->magic = 0u;
       out_meta->is_empty_fast = 1u;
@@ -936,7 +938,7 @@ static bool engine_poll_uplink(Sync2wEngineC* eng,
 
   if (b0 != SYNC2W_UPLINK_MAGIC) {
     eng->stats.uplink_crc_retries++;
-    (void)gpio_emit_pulse_us(eng->gpio, SYNC2W_NAK_TARGET_US, 20u);
+    (void)gpio_emit_pulse_us(eng->gpio, SYNC2W_NAK_TARGET_US, 100u);
     return false;
   }
 
@@ -950,7 +952,7 @@ static bool engine_poll_uplink(Sync2wEngineC* eng,
     }
     if (dt >= SYNC2W_PREEMPT_CLK_WARN) {
       eng->stats.preempt_recoveries++;
-      (void)gpio_emit_pulse_us(eng->gpio, SYNC2W_NAK_TARGET_US, 20u);
+      (void)gpio_emit_pulse_us(eng->gpio, SYNC2W_NAK_TARGET_US, 100u);
       return false;
     }
     frame[i] = bi;
@@ -959,7 +961,7 @@ static bool engine_poll_uplink(Sync2wEngineC* eng,
   Sync2wUplinkMetaC meta;
   if (!sync2w_decode_uplink(frame, &meta)) {
     eng->stats.uplink_crc_retries++;
-    (void)gpio_emit_pulse_us(eng->gpio, SYNC2W_NAK_TARGET_US, 20u);
+    (void)gpio_emit_pulse_us(eng->gpio, SYNC2W_NAK_TARGET_US, 100u);
     return false;
   }
   if (out_meta) {
@@ -983,7 +985,7 @@ static bool engine_poll_uplink(Sync2wEngineC* eng,
     eng->stats.uplink_ack_frames++;
   }
 
-  uint32_t ack_dt = gpio_emit_pulse_us(eng->gpio, SYNC2W_ACK_TARGET_US, 20u);
+  uint32_t ack_dt = gpio_emit_pulse_us(eng->gpio, SYNC2W_ACK_TARGET_US, 100u);
   if (ack_dt >= SYNC2W_PREEMPT_EXIT_SUSP) {
     eng->stats.preempt_recoveries++;
     eng->connected = false;
@@ -999,7 +1001,7 @@ static int engine_emit_dl_bits(Sync2wEngineC* eng, const uint8_t* wire, size_t f
     for (int shift = 7; shift >= 0; --shift) {
       uint8_t bit = (uint8_t)((wire[i] >> shift) & 1u);
       uint32_t target = bit ? SYNC2W_DL_BIT1_TARGET_US : SYNC2W_DL_BIT0_TARGET_US;
-      uint32_t actual = gpio_emit_pulse_us(eng->gpio, target, 10u);
+      uint32_t actual = gpio_emit_pulse_us(eng->gpio, target, 12u);
       if (actual >= SYNC2W_PREEMPT_EXIT_SUSP) {
         eng->stats.preempt_recoveries++;
         eng->connected = false;
@@ -1046,7 +1048,7 @@ static bool engine_send_dl_chunk(Sync2wEngineC* eng,
 
     bool bits_sent = false;
     bool left_dl = false;
-    for (int r = 0; r < 5; ++r) {
+    for (int r = 0; r < 12; ++r) {
       int rc = engine_emit_dl_bits(eng, wire, flen);
       if (rc == 0) {
         bits_sent = true;
@@ -1070,7 +1072,7 @@ static bool engine_send_dl_chunk(Sync2wEngineC* eng,
     }
 
     if (bits_sent) {
-      uint32_t c_dt = gpio_emit_pulse_us(eng->gpio, SYNC2W_COMMIT_TARGET_US, 25u);
+      uint32_t c_dt = gpio_emit_pulse_us(eng->gpio, SYNC2W_COMMIT_TARGET_US, 100u);
       if (c_dt >= SYNC2W_PREEMPT_EXIT_SUSP) {
         eng->stats.preempt_recoveries++;
         eng->connected = false;
@@ -1079,13 +1081,13 @@ static bool engine_send_dl_chunk(Sync2wEngineC* eng,
       if (c_dt < 160u || c_dt > 340u) {
         /* COMMIT missed firmware 160..340us window -> resync back to UplinkSpi */
         eng->stats.preempt_recoveries++;
-        (void)gpio_emit_pulse_us(eng->gpio, SYNC2W_NAK_TARGET_US, 20u);
+        (void)gpio_emit_pulse_us(eng->gpio, SYNC2W_NAK_TARGET_US, 100u);
       }
     } else {
       if (!eng->connected) {
         return false;
       }
-      (void)gpio_emit_pulse_us(eng->gpio, SYNC2W_NAK_TARGET_US, 20u);
+      (void)gpio_emit_pulse_us(eng->gpio, SYNC2W_NAK_TARGET_US, 100u);
       if (!left_dl) {
         eng->stats.downlink_retries++;
         continue;
@@ -1125,8 +1127,8 @@ static bool engine_send_dl_bytes(Sync2wEngineC* eng,
   size_t off = 0;
   while (off < len) {
     size_t chunk = len - off;
-    if (chunk > SYNC2W_MAX_DL_PAYLOAD) {
-      chunk = SYNC2W_MAX_DL_PAYLOAD;
+    if (chunk > SYNC2W_DL_TX_CHUNK) {
+      chunk = SYNC2W_DL_TX_CHUNK;
     }
     if (!engine_send_dl_chunk(eng, master_fd, data + off, chunk, 8)) {
       return false;
@@ -1140,7 +1142,7 @@ static bool engine_handshake(Sync2wEngineC* eng, bool reset_first) {
   static const uint8_t kEnterCmd[] = "\n#SYNC2W,1*7F\n";
   if (reset_first) {
     engine_send_exit(eng);
-    sleep_ms(15u);
+    sleep_ms(30u);
   }
   for (int attempt = 0; attempt < 8 && !g_stop_requested; ++attempt) {
     eng->next_dl_seq = 0u;
@@ -1151,9 +1153,9 @@ static bool engine_handshake(Sync2wEngineC* eng, bool reset_first) {
       sleep_ms(10u);
       continue;
     }
-    sleep_ms(15u);
+    sleep_ms(25u);
     gpio_set_clk(eng->gpio, false);
-    busy_wait_until_ns(now_ns() + 150000ULL);
+    busy_wait_until_ns(now_ns() + 200000ULL);
 
     if (engine_send_dl_chunk(eng, -1, NULL, 0u, 2)) {
       eng->connected = true;
@@ -1161,7 +1163,7 @@ static bool engine_handshake(Sync2wEngineC* eng, bool reset_first) {
       return true;
     }
     engine_send_exit(eng);
-    sleep_ms(15u);
+    sleep_ms(30u);
   }
   return false;
 }
@@ -1533,6 +1535,7 @@ int main(int argc, char** argv) {
 
   uint64_t last_stats_ns = now_ns();
   uint64_t last_rx_bytes = 0;
+  uint32_t idle_streak = 0u;
 
   while (!g_stop_requested) {
     bool active = false;
@@ -1543,6 +1546,7 @@ int main(int argc, char** argv) {
         sleep_ms(50u);
         continue;
       }
+      idle_streak = 0u;
     }
 
     /* 1. Host -> C5 downlink */
@@ -1555,6 +1559,7 @@ int main(int argc, char** argv) {
       ssize_t rn = read(pty.master_fd, tx_buf, sizeof(tx_buf));
       if (rn > 0) {
         active = true;
+        idle_streak = 0u;
         if (!engine_send_dl_bytes(&eng, pty.master_fd, tx_buf, (size_t)rn)) {
           eng.connected = false;
           continue;
@@ -1563,11 +1568,12 @@ int main(int argc, char** argv) {
     }
 
     /* 2. C5 -> Host uplink burst drain */
-    for (int burst = 0; burst < 16 && eng.connected && !g_stop_requested; ++burst) {
+    for (int burst = 0; burst < 32 && eng.connected && !g_stop_requested; ++burst) {
       bool more = false;
       Sync2wUplinkMetaC meta;
       if (engine_poll_uplink(&eng, pty.master_fd, &more, &meta)) {
         active = true;
+        idle_streak = 0u;
       }
       if (!more) {
         break;
@@ -1575,7 +1581,22 @@ int main(int argc, char** argv) {
     }
 
     if (!active && idle_sleep_us > 0u) {
-      sleep_us(idle_sleep_us);
+      idle_streak++;
+      /* Adaptive idle backoff via poll(): instant wakeup on host PTY TX, <2.5% CPU when idle */
+      int wait_ms = (int)(idle_sleep_us / 1000u);
+      if (idle_streak >= 6u && wait_ms < 20) {
+        wait_ms = 20;
+      } else if (idle_streak >= 2u && wait_ms < 6) {
+        wait_ms = 6;
+      }
+      if (wait_ms > 0) {
+        pfd.fd = pty.master_fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        (void)poll(&pfd, 1, wait_ms);
+      } else {
+        sleep_us(idle_sleep_us);
+      }
     }
 
     if (stats_interval_s > 0u) {
