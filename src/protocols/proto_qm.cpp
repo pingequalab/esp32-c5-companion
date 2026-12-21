@@ -31,6 +31,16 @@ int hexNibble(char c) {
   return -1;
 }
 
+bool timingToken(const char* text) {
+  bool nonzero = false;
+  for (size_t i = 0; i < 16U; ++i) {
+    const char c = text[i];
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    nonzero = nonzero || c != '0';
+  }
+  return nonzero;
+}
+
 // 5 GHz passive slice bitmasks (wifi_5g_channel_bit_t BIT(5)..BIT(20), BIT(26)..BIT(28)):
 // - Low slice : UNII-2A (52..64, BIT(5)..BIT(8)) + UNII-2C-Low (100..112, BIT(9)..BIT(12)) = 8 ch
 // - High slice: UNII-2C-High (116..144, BIT(13)..BIT(20)) + UNII-4 (169..177, BIT(26)..BIT(28))
@@ -55,7 +65,8 @@ ProtoQuartermaster::ProtoQuartermaster(RadioCore& radio,
       settings_(settings),
       pool_(nullptr),
       scratch_(nullptr),
-      hub_(nullptr) {
+      hub_(nullptr),
+      timing_boot_(0U) {
   reset();
 }
 
@@ -81,6 +92,7 @@ bool ProtoQuartermaster::isRecognizedCommand(const char* cmd, size_t clen) {
          fmt::strEq(cmd, clen, "ADMIT") ||
          fmt::strEq(cmd, clen, "FORGET") ||
          fmt::strEq(cmd, clen, "COORD") ||
+         fmt::strEq(cmd, clen, "CLOCK") ||
          fmt::strEq(cmd, clen, "TO");
 }
 
@@ -366,6 +378,7 @@ void ProtoQuartermaster::rebuildScanSlices() {
 }
 
 void ProtoQuartermaster::reset() {
+  invalidateTiming();
   destroyHub();
   teardownBleObserver();
   radio_.abortSweepByOwner(ProtocolId::Quartermaster);
@@ -410,6 +423,7 @@ void ProtoQuartermaster::reset() {
 }
 
 void ProtoQuartermaster::onSessionEnter(PortId port, void* scratch_pool, size_t pool_bytes) {
+  invalidateTiming();
   destroyHub();
   active_port_ = port;
   session_active_ = true;
@@ -435,6 +449,7 @@ void ProtoQuartermaster::onSessionExit() {
 }
 
 void ProtoQuartermaster::stopSession() {
+  invalidateTiming();
   destroyHub();
   teardownBleObserver();
   radio_.abortSweepByOwner(ProtocolId::Quartermaster);
@@ -609,6 +624,7 @@ void ProtoQuartermaster::emitHello(PortId target) {
       strncat(caps_buf, "+coord1", sizeof(caps_buf) - strlen(caps_buf) - 1U);
     }
   }
+  strncat(caps_buf, "+obsclock1", sizeof(caps_buf) - strlen(caps_buf) - 1U);
 
   // @H has 11 fields after type letter:
   // 1,node_id,fw,chip_rev,flash_mb,psram_mb,board,capabilities,country,plan_ver,state
@@ -643,6 +659,7 @@ bool ProtoQuartermaster::emitHubRecord(char kind, const char* fields, bool seque
 
 void ProtoQuartermaster::destroyHub() {
   if (!hub_) return;
+  invalidateTiming();
   hub_->~QmHub();
   hub_ = nullptr;
   pool_ = static_cast<QmScratchPoolLayout*>(scratch_);
@@ -668,6 +685,7 @@ bool ProtoQuartermaster::handleHubCommand(PortId target, const char* cmd,
       return true;
     }
     teardownBleObserver();
+    invalidateTiming();
     radio_.abortSweep();
     sweep_pending_ = false;
     running_ = false;
@@ -697,6 +715,8 @@ bool ProtoQuartermaster::handleHubCommand(PortId target, const char* cmd,
   QmHubResult result{};
   const bool handled = hub_->command(cmd, args, now_ms, result);
   if (handled) {
+    if (result.ok && (fmt::strEqZ(cmd, "START") || fmt::strEqZ(cmd, "STOP") ||
+                      fmt::strEqZ(cmd, "USB") || fmt::strEqZ(cmd, "HUB"))) invalidateTiming();
     if (!fmt::strEqZ(cmd, "COORD") || !result.ok)
       emitAck(target, cmd, result.ok, result.detail);
     if (!hub_->isHub()) {
@@ -858,6 +878,7 @@ void ProtoQuartermaster::drainAndEmitBleObservations(uint32_t emit_ms) {
 
 void ProtoQuartermaster::emitSightingIfDue(PortId target,
                                            const ApRecord& ap,
+                                           const ApObservationInterval& interval,
                                            uint32_t emit_ms) {
   bool should_report = false;
   bool found = false;
@@ -908,7 +929,22 @@ void ProtoQuartermaster::emitSightingIfDue(PortId target,
            static_cast<unsigned>(ap.group_cipher),
            static_cast<unsigned>(ap.flags),
            ssid_hex);
-  if (sendFramed(target, body)) {
+  char timed[kC5cMaxLineBytes];
+  const char* record = body;
+  if (timing_session_[0] && interval.known() && age_delta < 0x80000000UL &&
+      interval.earliest_ms - timing_started_ms_ < 0x80000000UL &&
+      emit_ms - (interval.earliest_ms + interval.span_ms - 1U) < 0x80000000UL) {
+    const int size = snprintf(timed, sizeof(timed), "O,1,%s,%08lx,%08lx,%08lx,%s",
+        timing_session_, static_cast<unsigned long>(timing_boot_),
+        static_cast<unsigned long>(interval.earliest_ms),
+        static_cast<unsigned long>(interval.earliest_ms + interval.span_ms), body);
+    if (size < 0 || static_cast<size_t>(size) > kC5cMaxLineBytes - 5U) {
+      ++lines_dropped_;
+      return;
+    }
+    record = timed;
+  }
+  if (sendFramed(target, record)) {
     networks_reported_++;
     if (pool_) {
       QmWifiDedupEntry& st = pool_->wifi_entries[dedup_idx];
@@ -923,6 +959,38 @@ void ProtoQuartermaster::emitSightingIfDue(PortId target,
       }
       st.last_reported_ms = emit_ms;
     }
+  }
+}
+
+void ProtoQuartermaster::invalidateTiming() {
+  timing_session_[0] = '\0';
+  timing_started_ms_ = 0U;
+}
+
+void ProtoQuartermaster::handleClock(PortId target, const char* args) {
+  if (!args || strlen(args) != 33U || args[16] != ',' ||
+      !timingToken(args) || !timingToken(args + 17U)) {
+    emitAck(target, "CLOCK", false, "args");
+    return;
+  }
+  if (timing_boot_ == 0U) timing_boot_ = radio_.randomU32();
+  if (timing_boot_ == 0U) {
+    emitAck(target, "CLOCK", false, "clock");
+    return;
+  }
+  char session[17];
+  memcpy(session, args, 16U); session[16] = '\0';
+  const bool changed = strcmp(timing_session_, session) != 0;
+  if (changed) invalidateTiming();
+  // This sample is made while processing the correlated request. Queues retain
+  // the frozen value; they cannot make a delayed reply look freshly sampled.
+  const uint32_t sampled_ms = sys_.millisNow();
+  char response[96];
+  snprintf(response, sizeof(response), "T,1,%s,%s,%08lx,%08lx", session, args + 17U,
+           static_cast<unsigned long>(timing_boot_), static_cast<unsigned long>(sampled_ms));
+  if (sendFramed(target, response) && changed) {
+    memcpy(timing_session_, session, sizeof(timing_session_));
+    timing_started_ms_ = sampled_ms;
   }
 }
 
@@ -1006,6 +1074,7 @@ void ProtoQuartermaster::handlePlan(PortId target, const char* args) {
   }
 
   // Stop any in-flight scan (including a preempted background Evil slice) and teardown BLE only after validation
+  invalidateTiming();
   teardownBleObserver();
   if (radio_.isSweepInProgress()) {
     radio_.abortSweep();
@@ -1237,6 +1306,11 @@ void ProtoQuartermaster::handleLine(const LineContext& ctx, DispatchEffect& effe
     return;
   }
 
+  if (fmt::strEqZ(cmd, "CLOCK")) {
+    if (hub_) hub_->noteHost(sys_.millisNow());
+    handleClock(ctx.port, args);
+    return;
+  }
   if (handleHubCommand(ctx.port, cmd, args, now)) return;
 
   if (fmt::strEqZ(cmd, "HELLO")) {
@@ -1256,6 +1330,7 @@ void ProtoQuartermaster::handleLine(const LineContext& ctx, DispatchEffect& effe
       return;
     }
     teardownBleObserver();
+    invalidateTiming();
     radio_.abortSweep();
     sweep_pending_ = false;
     // Always re-apply QM's active country rule even if has_plan_==true (guards against another
@@ -1280,6 +1355,7 @@ void ProtoQuartermaster::handleLine(const LineContext& ctx, DispatchEffect& effe
       tryActivateBleObserver(ctx.port);
     }
   } else if (fmt::strEqZ(cmd, "STOP")) {
+    invalidateTiming();
     teardownBleObserver();
     radio_.abortSweepByOwner(ProtocolId::Quartermaster);
     sweep_pending_ = false;
@@ -1339,7 +1415,7 @@ void ProtoQuartermaster::processSliceCompletion(const SweepStats& st) {
     if (slot_idx >= kC5cApTableCapacity) continue;
     const ApRecord& ap = radio_.slot(slot_idx);
     if (ap.used) {
-      emitSightingIfDue(active_port_, ap, sys_.millisNow());
+      emitSightingIfDue(active_port_, ap, radio_.slotInterval(slot_idx), sys_.millisNow());
     }
   }
   if (active_port_ == kPortUart1 && transport_.isUartTxAttached()) {
@@ -1413,6 +1489,7 @@ void ProtoQuartermaster::onTick(uint32_t now_ms) {
 
   // 30s host silence timeout while running (PROTOCOL.md line 54)
   if (running_ && (now_ms - last_host_line_ms_) >= kC5cQmHostTimeoutMs) {
+    invalidateTiming();
     teardownBleObserver();
     radio_.abortSweepByOwner(ProtocolId::Quartermaster);
     sweep_pending_ = false;
@@ -1427,6 +1504,7 @@ void ProtoQuartermaster::onTick(uint32_t now_ms) {
 
   // Do not emit periodic idle @H onto a detached QUIET_HIZ UART1 port
   if (active_port_ == kPortUart1 && !transport_.isUartTxAttached()) {
+    invalidateTiming();
     teardownBleObserver();
     if (sweep_pending_) {
       radio_.abortSweepByOwner(ProtocolId::Quartermaster);
@@ -1451,6 +1529,7 @@ void ProtoQuartermaster::onTick(uint32_t now_ms) {
   if (!running_) return;
 
   if (arbiter_ && arbiter_->currentOwner() != ProtocolId::Quartermaster) {
+    invalidateTiming();
     teardownBleObserver();
     radio_.abortSweepByOwner(ProtocolId::Quartermaster);
     sweep_pending_ = false;
