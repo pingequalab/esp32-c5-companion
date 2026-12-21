@@ -53,16 +53,31 @@ The Cardputer-ADV top 14-pin `EXT` header shares several GPIOs across Wi-Fi comp
 
 ## 3. Host Wiring: CardputerZero (Pi Zero 2 W / CM0)
 
-CardputerZero's top 14-pin header exposes only **one** hardware UART on `EXT #12/#14` (`Pi GPIO14/15`, `/dev/serial0`), which is typically dedicated to an NMEA GNSS receiver (`115200 8N1`). `EXT #13/#5` (`Pi GPIO7/22`) have no hardware UART mux, and software bit-bang UART is unreliable.
+CardputerZero's top 14-pin header exposes only **one** hardware UART on `EXT #12/#14` (`Pi GPIO14/15`, `/dev/serial0`), which is typically dedicated to an NMEA GNSS receiver (`115200 8N1`). `EXT #13/#5` (`Pi GPIO7/22`) have no hardware UART mux, and firmware software UART (`rpi-fw-uart` `/dev/ttyRFU0`) is capped at `<= 420 B/s` while conflicting with onboard audio.
 
-### Recommended Topology (USB-C Data + Top-Header Power/GNSS)
+### Option A — Cable-Free Top-Header `SYNC-2W v1` (`host/rpi_sync2w`, 8–30 KB/s)
+
+Use the MIT-licensed `SYNC-2W v1` host bridge in `host/rpi_sync2w/` directly over the top 14-pin header with **zero external USB cable** and **no audio/kernel lock**:
+
+1. **Top 14-Pin Header**:
+   - `EXT #6` (`5VOUT`) + `EXT #4` (`GND`): Powers `Scout Cap v1.0` (`ext_5v_out = 1`).
+   - `EXT #12/#14` (`BCM14/15`, `/dev/serial0 @ 115200 8N1`): Independent hardware LNA GNSS UART (100% concurrent).
+   - `EXT #13` (`BCM7` → C5 `GPIO6`) + `EXT #5` (`BCM22` ← C5 `GPIO7`): Upgrades on demand from `115200 8N1 QUIET_HIZ` via `#SYNC2W,1*7F` to `GPSPI2` non-DMA 64-byte synchronous uplink + PWM downlink, exposed as `/run/ttySCOUT0`.
+2. **Pre-Flight Safety Guards (Built In)**:
+   - Keep `ext_usb_gpio_fun = 0` (`/sys/class/leds/ext_usb_gpio_fun/brightness`) and disable `dtoverlay=rpi-fw-uart` so VPU does not contend with ARM on `BCM7`.
+   - `BCM23` (`EXT #3`) is enforced as **`INPUT`** at all times (`C-01`, never driven).
+3. **Dual Backends**:
+   - Zero-compile pure Python `mmap("/dev/gpiomem")`: `host/rpi_sync2w/scout_sync2w.py --backend python` (target `8–12 KB/s`).
+   - Single-file C accelerator: `host/rpi_sync2w/sync2w_fast.c` (target `20–30 KB/s`, `< 3%` single-core CPU).
+
+### Option B — Full-Speed USB-C Data + Top-Header Power/GNSS (~92 KB/s)
 
 1. **Top 14-Pin Header**: Supplies `5VOUT` (`EXT #6`) + `GND` (`EXT #4`) and carries independent hardware GNSS UART on `EXT #12/#14` (`/dev/serial0 @ 115200 8N1`).
-2. **USB-C Link**: Connect a short, flexible **USB 2.0 C-to-C data cable** (10–15 cm, must include `D+/D-/CC` lines — do **not** use 2-wire charge-only cables) from CardputerZero's left-side `USB-C1` port (set hardware switch to **`Host`**) to the ESP32-C5 native USB-C port (`303A:1001`, enumerates as `/dev/ttyACM0`).
+2. **USB-C Link**: Connect a short, flexible **USB 2.0 C-to-C data cable** (10–15 cm, must include `D+/D-/CC` lines — do **not** use 2-wire charge-only cables) from CardputerZero's left-side `USB-C1` port (set hardware switch to **`Host`**) to the ESP32-C5 native USB-C port (`303A:1001`, enumerates as `/dev/ttyACM0` @ `921600`).
 3. **Power & Radio-Off Idle Behavior**:
    - Do **not** rely on ESP32-C5 `esp_light_sleep_start()` over native USB-Serial/JTAG (it gates the USB clock and drops `/dev/ttyACM0`).
    - Instead, `ESP32-C5 Companion` automatically enters **Radio-Off** (`esp_wifi_stop()`) `5 s` after the host closes `/dev/ttyACM0` (or after `5 s` of explicit scan idle), cutting Wi-Fi RF current while keeping `/dev/ttyACM0` 100% online and waking transparently on the next command.
-4. **Host Reset Pin Safety**: Keep `Pi GPIO23` (`EXT #3`) and `Pi GPIO22` (`EXT #5`) configured as `INPUT` at boot so an attached open-drain reset circuit never holds the C5 in reset.
+4. **Host Reset Pin Safety (`C-01`)**: Keep `Pi GPIO23` (`EXT #3`) and `Pi GPIO22` (`EXT #5`) configured as `INPUT` at boot so no open-drain reset circuit or bus contention ever occurs.
 
 ---
 
