@@ -66,9 +66,9 @@ Use the MIT-licensed `SYNC-2W v3` host bridge in `host/rpi_sync2w/` directly ove
 2. **Pre-Flight Safety Guards (Built In)**:
    - Keep `ext_usb_gpio_fun = 0` (`/sys/class/leds/ext_usb_gpio_fun/brightness`) and disable `dtoverlay=rpi-fw-uart` so VPU does not contend with ARM on `BCM7`.
    - `BCM23` (`EXT #3`) is enforced as **`INPUT`** at all times (`C-01`, never driven).
-3. **Dual Backends (`SYNC-2W v3` Gates + Prior CardputerZero `Linux 6.18.39+rpt-rpi-v8` Non-RT Desktop `v2 @ 333 kHz` Baseline)**:
-   - Single-file C accelerator (**recommended**): `host/rpi_sync2w/sync2w_fast.c` at **`1 MHz` (`--half-period-ns 500`, optional `--rt` / `--cpu 3`)** — `SYNC-2W v2 @ 333 kHz` measured **`13.37 KB/s`** half-duplex `#HELLO` (`3.88%` CPU, `0` frame errors, `0` dropped lines, 60 s Wi-Fi+BLE+GNSS `handshakes=1`); `SYNC-2W v3` sets HIL gates at **`>= 26.0 KB/s`** half-duplex and **`>= 50.0 KB/s`** pure unidirectional (`uni_kbps`; live `v3` HIL re-bench pending).
-   - Zero-compile pure Python `mmap("/dev/gpiomem")` fallback: `host/rpi_sync2w/scout_sync2w.py --backend python` — `SYNC-2W v2` measured **`8.26 KB/s`** (`5.86%` CPU, `handshakes=1` across `596` preemptions); `SYNC-2W v3` unrolls `nops=1` register reads and sets HIL gate at **`>= 12.0 KB/s`** (live `v3` HIL re-bench pending).
+3. **Dual Backends (Live CardputerZero `Linux 6.18.39+rpt-rpi-v8` Non-RT Desktop `SYNC-2W v3` Benchmarks)**:
+   - Single-file C accelerator (**recommended**): `host/rpi_sync2w/sync2w_fast.c` at **`1 MHz` (`--half-period-ns 500`, optional `--rt` / `--cpu N`)** — measured **`26.98 KB/s`** half-duplex `#HELLO` (`64.2×` `rpi-fw-uart`, `2.02×` `v2`) and **`54.70 KB/s`** pure unidirectional (`41.13 KB/s` application drain) at **`1.54%` CPU**, with `0` application frame errors, `0` dropped lines, and 60 s concurrent Wi-Fi + BLE + `/dev/serial0` GNSS (`1,328` NMEA, `handshakes=1`, RF-ISR `bad_b0` glitches self-healed via `1000 µs NAK`).
+   - Zero-compile pure Python `mmap("/dev/gpiomem")` fallback: `host/rpi_sync2w/scout_sync2w.py --backend python` — measured **`14.27 KB/s`** half-duplex (`34.0×` `rpi-fw-uart`, `1.73×` `v2`) and **`23.07 KB/s`** pure unidirectional (`19.00 KB/s` application drain) at **`3.35%` CPU**, with `0` application frame errors, `0` dropped lines, and `handshakes=1` across `365` non-RT preemptions + `1,344` concurrent GNSS sentences.
 
 ### Option B — Full-Speed USB-C Data + Top-Header Power/GNSS (~92 KB/s)
 
