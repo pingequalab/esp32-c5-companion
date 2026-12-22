@@ -7,6 +7,7 @@
 #include <Preferences.h>
 #include <atomic>
 #include <esp_event.h>
+#include <esp_intr_alloc.h>
 #include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/portmacro.h>
@@ -143,8 +144,11 @@ class Esp32C5Hal : public IRadioHal,
   static void onBleReset(int reason);
   static void onBleSync(void);
   static void bleHostTask(void* param);
-  static void onSync2wClkEdgeIsr(void* arg);
-  static void reloadGpspi2FrameIsr(const uint8_t* frame, size_t wire_len);
+  static void onSync2wPcntIsr(void* arg);
+  static void armSync2wPcntThresIsr(int thres);
+  static void armSync2wTxIsr(const uint8_t* frame, size_t wire_len, int pcnt_target, bool clear_fspiq_ff = false);
+  static void armSync2wRxIsr(int pcnt_target);
+  static void readSync2wRxBytesIsr(uint8_t out_bytes[kC5cSync2wFrameBytes]);
   static void parkGpspi2VirtualCsIsr();
   static void forceTxPinHiZIsr();
   __attribute__((always_inline)) inline bool loadSync2wActive() const {
@@ -196,13 +200,16 @@ class Esp32C5Hal : public IRadioHal,
   bool     usb_stall_active_;
   uint32_t usb_stall_until_ms_;
 
-  // Protocol-agnostic SYNC-2W v3 GPSPI2 non-DMA variable-length zero-heap transport state.
+  // Protocol-agnostic SYNC-2W v4 hardware half-duplex (GPSPI2 Mode 1 + PCNT) zero-heap transport state.
   // sync2w_active_ uses 4B-aligned volatile uint32_t + inline GCC __atomic_* builtins so
-  // -Os never emits an out-of-line .flash.text std::atomic<bool>::load call inside GPIO ISR.
+  // -Os never emits an out-of-line .flash.text std::atomic<bool>::load call inside PCNT ISR.
   portMUX_TYPE                 sync2w_mux_;
   Sync2WireCodec               sync2w_codec_;
   alignas(4) volatile uint32_t sync2w_active_;
-  bool                         sync2w_isr_attached_;
+  intr_handle_t                sync2w_pcnt_isr_h_;
+  uint64_t                     sync2w_last_progress_us_;
+  int                          sync2w_last_seen_pcnt_;
+  uint8_t                      sync2w_rx_scratch_[kC5cSync2wFrameBytes];
 
   // On-demand minimal passive NimBLE GAP Observer state (0 heap allocation when inactive)
   portMUX_TYPE       ble_mux_;

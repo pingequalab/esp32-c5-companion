@@ -21,12 +21,16 @@
 #include <esp_timer.h>
 #include <esp_wifi.h>
 #include <hal/gpio_ll.h>
+#include <hal/pcnt_ll.h>
+#include <hal/pcnt_types.h>
 #include <hal/spi_ll.h>
 #include <nvs.h>
 #include <soc/gpio_pins.h>
 #include <soc/gpio_sig_map.h>
 #include <soc/gpio_struct.h>
+#include <soc/interrupts.h>
 #include <soc/lp_aon_reg.h>
+#include <soc/pcnt_struct.h>
 #include <soc/soc.h>
 #include <soc/spi_struct.h>
 #include <stdio.h>
@@ -209,7 +213,10 @@ Esp32C5Hal::Esp32C5Hal()
       sync2w_mux_(portMUX_INITIALIZER_UNLOCKED),
       sync2w_codec_(),
       sync2w_active_(0U),
-      sync2w_isr_attached_(false),
+      sync2w_pcnt_isr_h_(nullptr),
+      sync2w_last_progress_us_(0ULL),
+      sync2w_last_seen_pcnt_(0),
+      sync2w_rx_scratch_{},
       ble_mux_(portMUX_INITIALIZER_UNLOCKED),
       ble_ring_(nullptr),
       ble_ring_head_(0U),
@@ -1321,61 +1328,142 @@ void IRAM_ATTR Esp32C5Hal::parkGpspi2VirtualCsIsr() {
 }
 
 void IRAM_ATTR Esp32C5Hal::forceTxPinHiZIsr() {
-  // Immediately release TX/MISO pin to Hi-Z INPUT inside ISR on >=3ms EXIT_TO_UART pulse
+  // Release GPIO7 (SDIO) purely to Hi-Z INPUT (zero active high pre-charge!)
   gpio_ll_matrix_out_default(&GPIO, static_cast<uint32_t>(C5C_UART1_TX_PIN));
   gpio_ll_output_disable(&GPIO, static_cast<uint32_t>(C5C_UART1_TX_PIN));
   gpio_ll_input_enable(&GPIO, static_cast<uint32_t>(C5C_UART1_TX_PIN));
 }
 
-void IRAM_ATTR Esp32C5Hal::reloadGpspi2FrameIsr(const uint8_t* frame, size_t wire_len) {
-  // Verified against esp32c5-libs 3.3.12:
-  // soc/gpio_pins.h:13-14 (CONST_ONE=0x40, CONST_ZERO=0x60),
-  // soc/gpio_sig_map.h:100-110 (FSPICLK=56, FSPIQ=57, FSPICS0=61),
-  // hal/spi_ll.h:287-330,433-441 (slave_reset + cpu_tx_fifo_reset + data_buf[0..15] + user_start)
+void IRAM_ATTR Esp32C5Hal::armSync2wPcntThresIsr(int thres) {
+  // Verified on ESP32-C5 silicon: PCNT.ctrl.clk_en=1 and set_thres_value MUST precede clear_count
+  // so shadow comparator latches the new threshold cleanly before counting starts.
+  PCNT.ctrl.clk_en = 1;
+  pcnt_ll_stop_count(&PCNT, 0);
+  pcnt_ll_set_thres_value(&PCNT, 0, 0, thres);
+  pcnt_ll_clear_count(&PCNT, 0);
+  pcnt_ll_clear_intr_status(&PCNT, PCNT_LL_UNIT_WATCH_EVENT(0));
+  pcnt_ll_start_count(&PCNT, 0);
+}
+
+void IRAM_ATTR Esp32C5Hal::armSync2wTxIsr(const uint8_t* frame, size_t wire_len, int pcnt_target,
+                                          bool clear_fspiq_ff) {
+  const uint32_t sdio_pin = static_cast<uint32_t>(C5C_UART1_TX_PIN);
+  const uint32_t clk_pin = static_cast<uint32_t>(C5C_UART1_RX_PIN);
   esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ONE_INPUT, FSPICS0_IN_IDX, false);
-  spi_ll_slave_reset(&GPSPI2);
-  size_t valid_words = (wire_len + 3U) >> 2U;
-  if (valid_words == 0U) {
-    valid_words = 1U;
-  } else if (valid_words > 16U) {
-    valid_words = 16U;
+  if (clear_fspiq_ff) {
+    // Disconnected internal 1-bit zero clock clears Mode 1 FSPIQ output flip-flop to 0
+    // without disturbing GPIO7 (which remains GPIO_OUT=0 during self-healing resync).
+    gpio_ll_set_level(&GPIO, sdio_pin, 0U);
+    gpio_ll_matrix_out_default(&GPIO, sdio_pin);
+    gpio_ll_output_enable(&GPIO, sdio_pin);
+    spi_ll_slave_reset(&GPSPI2);
+    GPSPI2.data_buf[0].buf = 0U;
+    spi_ll_cpu_tx_fifo_reset(&GPSPI2);
+    spi_ll_user_start(&GPSPI2);
+    esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ZERO_INPUT, FSPICLK_IN_IDX, false);
+    esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ZERO_INPUT, FSPICS0_IN_IDX, false);
+    esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ONE_INPUT, FSPICLK_IN_IDX, false);
+    esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ZERO_INPUT, FSPICLK_IN_IDX, false);
+    esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ONE_INPUT, FSPICS0_IN_IDX, false);
+    esp_rom_gpio_connect_in_signal(clk_pin, FSPICLK_IN_IDX, false);
   }
+  spi_ll_slave_reset(&GPSPI2);
+  spi_ll_set_data_pin_idle_level(&GPSPI2, false);
+  size_t valid_words = (wire_len + 3U) >> 2U;
+  if (valid_words == 0U) valid_words = 1U;
+  else if (valid_words > 16U) valid_words = 16U;
   for (size_t w = 0U; w < valid_words; ++w) {
-    const size_t base = w * 4U;
+    const size_t b = w * 4U;
     uint32_t word = 0U;
-    if (base < wire_len) word |= static_cast<uint32_t>(frame[base]);
-    if ((base + 1U) < wire_len) word |= (static_cast<uint32_t>(frame[base + 1U]) << 8U);
-    if ((base + 2U) < wire_len) word |= (static_cast<uint32_t>(frame[base + 2U]) << 16U);
-    if ((base + 3U) < wire_len) word |= (static_cast<uint32_t>(frame[base + 3U]) << 24U);
+    if (b < wire_len) word |= static_cast<uint32_t>(frame[b]);
+    if ((b + 1U) < wire_len) word |= (static_cast<uint32_t>(frame[b + 1U]) << 8U);
+    if ((b + 2U) < wire_len) word |= (static_cast<uint32_t>(frame[b + 2U]) << 16U);
+    if ((b + 3U) < wire_len) word |= (static_cast<uint32_t>(frame[b + 3U]) << 24U);
     GPSPI2.data_buf[w].buf = word;
   }
   for (size_t w = valid_words; w < 4U; ++w) {
     GPSPI2.data_buf[w].buf = 0U;
   }
-  // Reset CPU TX AFIFO AFTER writing data_buf[0..valid_words-1] (padded to >=16B W0..W3) so
-  // buf_tx_afifo pre-fetches the newly written header rather than stale words from the prior frame.
+  spi_ll_cpu_tx_fifo_reset(&GPSPI2);
+  spi_ll_cpu_rx_fifo_reset(&GPSPI2);
+  spi_ll_clear_int_stat(&GPSPI2);
+  spi_ll_user_start(&GPSPI2);
+  armSync2wPcntThresIsr(pcnt_target);
+  esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ZERO_INPUT, FSPICS0_IN_IDX, false);
+  esp_rom_gpio_connect_out_signal(sdio_pin, FSPIQ_OUT_IDX, false, false);
+  gpio_ll_output_enable(&GPIO, sdio_pin);
+}
+
+void IRAM_ATTR Esp32C5Hal::armSync2wRxIsr(int pcnt_target) {
+  // CRITICAL SILICON INVARIANT (Turnaround A):
+  // Latch GPIO7 LOW via GPIO_OUT=0 BEFORE raising virtual FSPICS0_IN_IDX=1 (which immediately
+  // deasserts peripheral FSPIQ_OEN). Only after zero-prefill GPSPI2 RX and PCNT are fully armed
+  // do we switch GPIO7 purely to Hi-Z INPUT so pull-up rises cleanly to 1 (RX_READY).
+  const uint32_t sdio_pin = static_cast<uint32_t>(C5C_UART1_TX_PIN);
+  gpio_ll_set_level(&GPIO, sdio_pin, 0U);
+  gpio_ll_matrix_out_default(&GPIO, sdio_pin);
+  gpio_ll_output_enable(&GPIO, sdio_pin);
+  esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ONE_INPUT, FSPICS0_IN_IDX, false);
+  spi_ll_slave_reset(&GPSPI2);
+  for (size_t w = 0U; w < 16U; ++w) {
+    GPSPI2.data_buf[w].buf = 0U;
+  }
+  spi_ll_cpu_rx_fifo_reset(&GPSPI2);
   spi_ll_cpu_tx_fifo_reset(&GPSPI2);
   spi_ll_clear_int_stat(&GPSPI2);
   spi_ll_user_start(&GPSPI2);
+  armSync2wPcntThresIsr(pcnt_target);
   esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ZERO_INPUT, FSPICS0_IN_IDX, false);
+  forceTxPinHiZIsr();
 }
 
-void IRAM_ATTR Esp32C5Hal::onSync2wClkEdgeIsr(void* arg) {
+void IRAM_ATTR Esp32C5Hal::readSync2wRxBytesIsr(uint8_t out_bytes[kC5cSync2wFrameBytes]) {
+  // Silicon invariant: raise virtual FSPICS0_IN_IDX=1 BEFORE reading non-DMA data_buf[0..15]
+  // so partial tail words (16b token / 504b 63B downlink) flush into SRAM on the same transaction.
+  esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ONE_INPUT, FSPICS0_IN_IDX, false);
+  for (size_t w = 0U; w < 16U; ++w) {
+    const uint32_t word = GPSPI2.data_buf[w].buf;
+    out_bytes[w * 4U + 0U] = static_cast<uint8_t>(word & 0xFFU);
+    out_bytes[w * 4U + 1U] = static_cast<uint8_t>((word >> 8U) & 0xFFU);
+    out_bytes[w * 4U + 2U] = static_cast<uint8_t>((word >> 16U) & 0xFFU);
+    out_bytes[w * 4U + 3U] = static_cast<uint8_t>((word >> 24U) & 0xFFU);
+  }
+}
+
+void IRAM_ATTR Esp32C5Hal::onSync2wPcntIsr(void* arg) {
+  const uint32_t intr_st = pcnt_ll_get_intr_status(&PCNT);
+  if (intr_st == 0U) {
+    return;
+  }
+  pcnt_ll_clear_intr_status(&PCNT, intr_st);
   auto* self = static_cast<Esp32C5Hal*>(arg);
   if (!self || !self->loadSync2wActive()) {
     return;
   }
-  const bool level_high =
-      gpio_ll_get_level(&GPIO, static_cast<uint32_t>(C5C_UART1_RX_PIN)) != 0;
   const uint64_t now_us = static_cast<uint64_t>(esp_timer_get_time());
   portENTER_CRITICAL_ISR(&self->sync2w_mux_);
-  const Sync2wEdgeAction act = self->sync2w_codec_.onClockEdgeIsr(level_high, now_us);
-  if (act == Sync2wEdgeAction::ReloadTxFrame) {
-    reloadGpspi2FrameIsr(self->sync2w_codec_.activeTxFrame(),
-                         self->sync2w_codec_.activeTxWireLen());
-  } else if (act == Sync2wEdgeAction::EnterDownlink) {
-    parkGpspi2VirtualCsIsr();
-  } else if (act == Sync2wEdgeAction::ExitToUart) {
+  self->sync2w_last_progress_us_ = now_us;
+  self->sync2w_last_seen_pcnt_ = 0;
+
+  const Sync2wPhase cur_phase = self->sync2w_codec_.phase();
+  const uint8_t* rx_ptr = nullptr;
+  if (cur_phase == Sync2wPhase::TokenRx || cur_phase == Sync2wPhase::DownlinkRx) {
+    readSync2wRxBytesIsr(self->sync2w_rx_scratch_);
+    rx_ptr = self->sync2w_rx_scratch_;
+  }
+  const Sync2wPcntAction act = self->sync2w_codec_.onPcntThresholdIsr(rx_ptr, now_us);
+  if (act == Sync2wPcntAction::ArmTx505) {
+    armSync2wTxIsr(self->sync2w_codec_.activeTxFrame(), kC5cSync2wFrameBytes,
+                   kC5cSync2wUplinkClocks, false);
+  } else if (act == Sync2wPcntAction::ArmRx16) {
+    armSync2wRxIsr(kC5cSync2wTokenClocks);
+  } else if (act == Sync2wPcntAction::ArmTx17) {
+    armSync2wTxIsr(self->sync2w_codec_.activeGrantFrame(), 16U,
+                   kC5cSync2wGrantClocks, false);
+  } else if (act == Sync2wPcntAction::ArmRx504) {
+    armSync2wRxIsr(kC5cSync2wDownlinkClocks);
+  } else if (act == Sync2wPcntAction::ExitToUart) {
+    pcnt_ll_stop_count(&PCNT, 0);
     parkGpspi2VirtualCsIsr();
     forceTxPinHiZIsr();
   }
@@ -1407,36 +1495,44 @@ bool Esp32C5Hal::enterSync2w() {
   uart_tx_attached_ = false;
   g_uart1_rx_err_count.store(0U, std::memory_order_release);
 
-  const gpio_num_t rx_pin = static_cast<gpio_num_t>(C5C_UART1_RX_PIN);
-  const gpio_num_t tx_pin = static_cast<gpio_num_t>(C5C_UART1_TX_PIN);
+  const gpio_num_t clk_pin = static_cast<gpio_num_t>(C5C_UART1_RX_PIN);
+  const gpio_num_t sdio_pin = static_cast<gpio_num_t>(C5C_UART1_TX_PIN);
 
-  // Configure GPIO6 (CLK/PWM input, weak pulldown idle-LOW) and GPIO7 (FSPIQ_OUT MISO)
-  gpio_reset_pin(rx_pin);
-  gpio_set_direction(rx_pin, GPIO_MODE_INPUT);
-  gpio_set_pull_mode(rx_pin, GPIO_PULLDOWN_ONLY);
+  // GPIO6 (CLK): INPUT + PULLDOWN + Schmitt Hysteresis + NO GPIO edge interrupt + NO IO_MUX RC pin_filter
+  gpio_reset_pin(clk_pin);
+  gpio_set_direction(clk_pin, GPIO_MODE_INPUT);
+  gpio_set_pull_mode(clk_pin, GPIO_PULLDOWN_ONLY);
+  gpio_set_intr_type(clk_pin, GPIO_INTR_DISABLE);
+  gpio_intr_disable(clk_pin);
+  gpio_ll_pin_filter_disable(&GPIO, static_cast<uint32_t>(clk_pin));
+  gpio_ll_pin_input_hysteresis_enable(&GPIO, static_cast<uint32_t>(clk_pin));
 
-  gpio_reset_pin(tx_pin);
-  gpio_set_direction(tx_pin, GPIO_MODE_OUTPUT);
-  gpio_set_drive_capability(tx_pin, GPIO_DRIVE_CAP_2);
-  esp_rom_gpio_connect_out_signal(tx_pin, FSPIQ_OUT_IDX, false, false);
+  // Wait up to 60ms for Host to drop CLK from UART-idle HIGH to SPI-idle LOW BEFORE arming PCNT,
+  // preventing the initial 1->0 transition from being miscounted as falling clock edge #1 of 505.
+  const uint32_t clk_wait_t0 = millis();
+  while (gpio_ll_get_level(&GPIO, static_cast<uint32_t>(clk_pin)) != 0 &&
+         (millis() - clk_wait_t0) < 60U) {
+    delay(1);
+  }
 
-  // Enable and reset GPSPI2 via ESP32-C5 RCC atomic macro (periph_ctrl.h:51-54)
+  // GPIO7 (SDIO): weakest drive CAP_0 (~5 mA) + internal pull-up + input always enabled + hysteresis
+  gpio_reset_pin(sdio_pin);
+  gpio_ll_od_disable(&GPIO, static_cast<uint32_t>(sdio_pin));
+  gpio_ll_set_drive_capability(&GPIO, static_cast<uint32_t>(sdio_pin), GPIO_DRIVE_CAP_0);
+  gpio_ll_pulldown_dis(&GPIO, static_cast<uint32_t>(sdio_pin));
+  gpio_ll_pullup_en(&GPIO, static_cast<uint32_t>(sdio_pin));
+  gpio_ll_input_enable(&GPIO, static_cast<uint32_t>(sdio_pin));
+  gpio_ll_pin_filter_disable(&GPIO, static_cast<uint32_t>(sdio_pin));
+  gpio_ll_pin_input_hysteresis_enable(&GPIO, static_cast<uint32_t>(sdio_pin));
+
+  // Enable and reset GPSPI2 via ESP32-C5 RCC atomic macro
   PERIPH_RCC_ATOMIC() {
     spi_ll_enable_bus_clock(SPI2_HOST, true);
     spi_ll_reset_register(SPI2_HOST);
     spi_ll_enable_clock(SPI2_HOST, true);
   }
-
-  // Non-DMA 64B (W0..W15) GPSPI2 slave mode 1 (CPOL=0, CPHA=1), MSB-first, 0 heap allocation.
-  // Mode 1 (tsck_i_edge=1, clk_mode_13=1) clocks bit 7 onto FSPIQ_OUT_IDX synchronously on the
-  // first SCLK rising edge (matching both C and Python host sampling at end-of-HIGH half-period),
-  // eliminating the Mode 0 pre-clock async FIFO stale-MSB glitch (0xA5 -> 0x25) on ESP32-C5 silicon.
-  // Verified against esp32c5-libs 3.3.12 spi_struct.h:183-196 & spi_ll.h:594-618,1068-1087:
-  // In full-duplex slave mode (doutdin=1), BOTH usr_mosi (DOUT/TX data phase) and usr_miso
-  // (DIN/RX data phase) MUST be enabled so hardware shifts data_buf[0..15] onto FSPIQ_OUT_IDX.
-  // FSPID_IN_IDX is tied internally to GPIO_MATRIX_CONST_ZERO_INPUT (occupies 0 external pins).
   spi_ll_slave_init(&GPSPI2);
-  spi_ll_slave_set_mode(&GPSPI2, 1, false);
+  spi_ll_slave_set_mode(&GPSPI2, 1, false);  // Mode 1 (CPOL=0, CPHA=1)
   spi_ll_set_tx_lsbfirst(&GPSPI2, false);
   spi_ll_set_rx_lsbfirst(&GPSPI2, false);
   spi_ll_set_half_duplex(&GPSPI2, false);
@@ -1444,42 +1540,59 @@ bool Esp32C5Hal::enterSync2w() {
   spi_ll_dma_rx_enable(&GPSPI2, false);
   spi_ll_enable_miso(&GPSPI2, 1);
   spi_ll_enable_mosi(&GPSPI2, 1);
+  spi_ll_set_data_pin_idle_level(&GPSPI2, false);
   spi_ll_disable_int(&GPSPI2);
   GPSPI2.clk_gate.clk_en = 1;
 
-  // Bind GPIO matrix signals: GPIO6 -> FSPICLK_IN, CONST_ZERO -> FSPID_IN, virtual CS -> FSPICS0_IN
-  esp_rom_gpio_connect_in_signal(rx_pin, FSPICLK_IN_IDX, false);
-  esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ZERO_INPUT, FSPID_IN_IDX, false);
+  // Enable and reset PCNT Unit 0 Ch 0 (count falling SCLK edges with 3-cycle 75ns APB digital filter)
+  PERIPH_RCC_ATOMIC() {
+    pcnt_ll_enable_bus_clock(0, true);
+    pcnt_ll_reset_register(0);
+  }
+  PCNT.ctrl.clk_en = 1;
+  pcnt_ll_stop_count(&PCNT, 0);
+  pcnt_ll_disable_all_events(&PCNT, 0);
+  pcnt_ll_set_edge_action(&PCNT, 0, 0,
+                          PCNT_CHANNEL_EDGE_ACTION_HOLD,
+                          PCNT_CHANNEL_EDGE_ACTION_INCREASE);
+  pcnt_ll_set_level_action(&PCNT, 0, 0,
+                           PCNT_CHANNEL_LEVEL_ACTION_KEEP,
+                           PCNT_CHANNEL_LEVEL_ACTION_KEEP);
+  pcnt_ll_set_glitch_filter_thres(&PCNT, 0, kC5cSync2wPcntFilterCycles);
+  pcnt_ll_enable_glitch_filter(&PCNT, 0, true);
+  pcnt_ll_set_high_limit_value(&PCNT, 0, 4096);
+  pcnt_ll_set_low_limit_value(&PCNT, 0, -4096);
+  pcnt_ll_enable_thres_event(&PCNT, 0, 0, true);
+  pcnt_ll_clear_count(&PCNT, 0);
+  pcnt_ll_clear_intr_status(&PCNT, PCNT_LL_UNIT_WATCH_EVENT(0));
+
+  // Route GPIO6 -> FSPICLK_IN_IDX & PCNT_SIG_CH0_IN0_IDX; GPIO7 -> FSPID_IN_IDX
+  esp_rom_gpio_connect_in_signal(static_cast<uint32_t>(clk_pin), FSPICLK_IN_IDX, false);
+  esp_rom_gpio_connect_in_signal(static_cast<uint32_t>(clk_pin), PCNT_SIG_CH0_IN0_IDX, false);
+  esp_rom_gpio_connect_in_signal(static_cast<uint32_t>(sdio_pin), FSPID_IN_IDX, false);
   esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ONE_INPUT, FSPICS0_IN_IDX, false);
 
-  const uint64_t now_us = static_cast<uint64_t>(esp_timer_get_time());
-  portENTER_CRITICAL(&sync2w_mux_);
-  sync2w_codec_.reset(now_us);
-  reloadGpspi2FrameIsr(sync2w_codec_.activeTxFrame(), sync2w_codec_.activeTxWireLen());
-  portEXIT_CRITICAL(&sync2w_mux_);
-
-  sync2w_isr_attached_ = false;
-  // Verified against esp32c5-libs 3.3.12 (esp_intr_alloc.h:45, rv_utils.h:71,
-  // interrupt_clic.h:25,114, soc_caps.h:162-166): ESP32-C5 CLIC supports 32 flexible
-  // vectors with HW nesting; LEVEL3 is the highest C-handler LOWMED level and is
-  // strictly masked by portENTER_CRITICAL(&sync2w_mux_) (RVHAL_EXCM_LEVEL=4 ->
-  // MINTTHRESH=CLIC_INT_THRESH(3)=0x7F), allowing SYNC-2W CLK edges to preempt
-  // Level 1/2 BLE/WiFi/Coex/SysTimer ISRs safely while remaining in IRAM.
-  esp_err_t isr_err = gpio_install_isr_service(ESP_INTR_FLAG_IRAM | ESP_INTR_FLAG_LEVEL3);
-  if (isr_err != ESP_OK && isr_err != ESP_ERR_INVALID_STATE) {
+  sync2w_pcnt_isr_h_ = nullptr;
+  esp_err_t isr_err = esp_intr_alloc(ETS_PCNT_INTR_SOURCE,
+                                     ESP_INTR_FLAG_IRAM | ESP_INTR_FLAG_LEVEL3,
+                                     &Esp32C5Hal::onSync2wPcntIsr, this, &sync2w_pcnt_isr_h_);
+  if (isr_err != ESP_OK) {
     storeSync2wActive(true);
     exitSync2w();
     return false;
   }
+  pcnt_ll_enable_intr(&PCNT, PCNT_LL_UNIT_WATCH_EVENT(0), true);
 
+  const uint64_t now_us = static_cast<uint64_t>(esp_timer_get_time());
+  portENTER_CRITICAL(&sync2w_mux_);
+  sync2w_codec_.reset(now_us);
+  sync2w_last_progress_us_ = now_us;
+  sync2w_last_seen_pcnt_ = 0;
   storeSync2wActive(true);
-  gpio_set_intr_type(rx_pin, GPIO_INTR_ANYEDGE);
-  if (gpio_isr_handler_add(rx_pin, &Esp32C5Hal::onSync2wClkEdgeIsr, this) != ESP_OK) {
-    exitSync2w();
-    return false;
-  }
-  sync2w_isr_attached_ = true;
-  gpio_intr_enable(rx_pin);
+  // Pre-clear Mode 1 FSPIQ flip-flop to 0 once on entry, then arm Phase 1 UPLINK_TX (505 clocks)
+  armSync2wTxIsr(sync2w_codec_.activeTxFrame(), kC5cSync2wFrameBytes,
+                 kC5cSync2wUplinkClocks, true);
+  portEXIT_CRITICAL(&sync2w_mux_);
   return true;
 }
 
@@ -1488,22 +1601,24 @@ void Esp32C5Hal::exitSync2w() {
     return;
   }
 
-  const gpio_num_t rx_pin = static_cast<gpio_num_t>(C5C_UART1_RX_PIN);
-
-  gpio_intr_disable(rx_pin);
-  gpio_set_intr_type(rx_pin, GPIO_INTR_DISABLE);
-  if (sync2w_isr_attached_) {
-    (void)gpio_isr_handler_remove(rx_pin);
-    sync2w_isr_attached_ = false;
+  pcnt_ll_enable_intr(&PCNT, PCNT_LL_UNIT_WATCH_EVENT(0), false);
+  pcnt_ll_stop_count(&PCNT, 0);
+  if (sync2w_pcnt_isr_h_ != nullptr) {
+    (void)esp_intr_free(sync2w_pcnt_isr_h_);
+    sync2w_pcnt_isr_h_ = nullptr;
   }
 
   portENTER_CRITICAL(&sync2w_mux_);
   parkGpspi2VirtualCsIsr();
   esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ZERO_INPUT, FSPICLK_IN_IDX, false);
+  esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ZERO_INPUT, FSPID_IN_IDX, false);
+  esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ZERO_INPUT, PCNT_SIG_CH0_IN0_IDX, false);
   forceTxPinHiZIsr();
   portEXIT_CRITICAL(&sync2w_mux_);
 
   PERIPH_RCC_ATOMIC() {
+    pcnt_ll_reset_register(0);
+    pcnt_ll_enable_bus_clock(0, false);
     spi_ll_reset_register(SPI2_HOST);
     spi_ll_enable_clock(SPI2_HOST, false);
     spi_ll_enable_bus_clock(SPI2_HOST, false);
@@ -1521,11 +1636,30 @@ bool Esp32C5Hal::pollSync2w(uint32_t now_ms) {
   if (!loadSync2wActive()) {
     return false;
   }
-  const uint64_t now_us = static_cast<uint64_t>(esp_timer_get_time());
   bool need_exit = false;
   portENTER_CRITICAL(&sync2w_mux_);
+  const uint64_t now_us = static_cast<uint64_t>(esp_timer_get_time());
   if (sync2w_codec_.isExitRequested() || sync2w_codec_.checkWatchdogExpired(now_us)) {
     need_exit = true;
+  } else {
+    const Sync2wPhase ph = sync2w_codec_.phase();
+    const int cur_cnt = pcnt_ll_get_count(&PCNT, 0);
+    if (ph == Sync2wPhase::UplinkTx && cur_cnt == 0) {
+      sync2w_last_seen_pcnt_ = 0;
+      sync2w_last_progress_us_ = now_us;
+    } else if (cur_cnt != sync2w_last_seen_pcnt_) {
+      sync2w_last_seen_pcnt_ = cur_cnt;
+      sync2w_last_progress_us_ = now_us;
+    } else if (now_us > sync2w_last_progress_us_ &&
+               (now_us - sync2w_last_progress_us_) >=
+                   (static_cast<uint64_t>(kC5cSync2wIntraFrameResyncMs) * 1000ULL)) {
+      if (sync2w_codec_.onIntraFrameResyncIsr(now_us) == Sync2wPcntAction::ArmTx505) {
+        armSync2wTxIsr(sync2w_codec_.activeTxFrame(), kC5cSync2wFrameBytes,
+                       kC5cSync2wUplinkClocks, true);
+      }
+      sync2w_last_seen_pcnt_ = 0;
+      sync2w_last_progress_us_ = now_us;
+    }
   }
   portEXIT_CRITICAL(&sync2w_mux_);
 

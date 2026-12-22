@@ -70,35 +70,24 @@ static constexpr uint8_t  kC5pV2MaxFrmErrs          = 8U;
 static constexpr uint32_t kC5pV2TxMaxLeaseMs        = 3000U;
 static constexpr uint8_t  kC5pV2TxMaxFps            = 20U;
 
-// SYNC-2W v3 protocol-agnostic two-wire synchronous transport timings & static bounds
-static constexpr uint8_t  kC5cSync2wProtoVer        = 3U;
-static constexpr uint8_t  kC5cSync2wUplinkMagic     = 0xA5U;
-static constexpr uint8_t  kC5cSync2wEmptyMagic      = 0x00U;
-static constexpr uint8_t  kC5cSync2wDownlinkMagic   = 0x5AU;
-static constexpr size_t   kC5cSync2wFrameBytes      = 64U;   // Max uplink physical buffer W0..W15
-static constexpr size_t   kC5cSync2wMinUplinkBytes  = 7U;    // 5B header + 0B payload + 2B trailing CRC16
-static constexpr size_t   kC5cSync2wMaxTxPayload    = 57U;
-static constexpr size_t   kC5cSync2wMaxDlPayload    = 64U;
-static constexpr size_t   kC5cSync2wMaxDlFrameBytes = 69U;   // 1(magic)+1(seq)+1(len)+64+2(crc16)
-static constexpr size_t   kC5cSync2wTxRingCap       = 2048U; // Power-of-two static TX ring (0 heap)
-static constexpr size_t   kC5cSync2wRxRingCap       = 512U;  // Power-of-two static RX ring (0 heap)
-static constexpr uint32_t kC5cSync2wWatchdogMs      = 30000U;
-static constexpr uint32_t kC5cSync2wClkMaxUs        = 55U;
-static constexpr uint32_t kC5cSync2wAckMinUs        = 75U;
-static constexpr uint32_t kC5cSync2wAckMaxUs        = 240U;
-static constexpr uint32_t kC5cSync2wAckDataGapMinUs = 12U;
-static constexpr uint32_t kC5cSync2wAckDataGapMaxUs = 250U;
-static constexpr uint32_t kC5cSync2wCommitMinUs     = 160U;
-static constexpr uint32_t kC5cSync2wCommitMaxUs     = 340U;
-static constexpr uint32_t kC5cSync2wEnterDlMinUs    = 380U;
-static constexpr uint32_t kC5cSync2wEnterDlMaxUs    = 650U;
-static constexpr uint32_t kC5cSync2wNakMinUs        = 800U;
-static constexpr uint32_t kC5cSync2wNakMaxUs        = 1500U;
-static constexpr uint32_t kC5cSync2wExitMinUs       = 3000U;
-static constexpr uint8_t  kC5cSync2wExitPulseCount  = 3U;
-static constexpr uint32_t kC5cSync2wExitGapMinUs    = 40U;
-static constexpr uint32_t kC5cSync2wExitGapMaxUs    = 2000U;
-static constexpr uint32_t kC5cSync2wDlBit0MinUs     = 2U;
-static constexpr uint32_t kC5cSync2wDlBit0MaxUs     = 22U;
-static constexpr uint32_t kC5cSync2wDlBit1MinUs     = 26U;
-static constexpr uint32_t kC5cSync2wDlBit1MaxUs     = 115U;
+// SYNC-2W v4 hardware half-duplex (GPSPI2 Mode 1 + PCNT boundary + zero-contention static handshake)
+static constexpr uint8_t  kC5cSync2wProtoVer           = 4U;
+static constexpr uint8_t  kC5cSync2wUplinkMagic        = 0xA5U;
+static constexpr uint8_t  kC5cSync2wDownlinkMagic      = 0x5AU;
+static constexpr uint8_t  kC5cSync2wExitTokenMagicSeq  = 0x15U;
+static constexpr size_t   kC5cSync2wFrameBytes         = 64U;   // Physical GPSPI2 W0..W15 buffer (B63=0x00)
+static constexpr size_t   kC5cSync2wUplinkWireBytes    = 63U;   // 5B hdr + 56B payload + 2B CRC16 (504b + 1b BUSY=0 = 505 clk)
+static constexpr size_t   kC5cSync2wMaxTxPayload       = 56U;
+static constexpr size_t   kC5cSync2wTokenBytes         = 2U;    // 16 clocks: B0=(op<<5)|(seq&0x1F), B1=(crc7<<1)|1
+static constexpr size_t   kC5cSync2wGrantBytes         = 2U;    // 17 clocks: B0=0x40|(rdy<<5)|(seq&0x1F), B1=~B0, B2.7=0
+static constexpr size_t   kC5cSync2wDownlinkWireBytes  = 63U;   // 3B hdr + 57B payload + 2B CRC16 + 1B tail (W15.B63 untouched)
+static constexpr size_t   kC5cSync2wMaxDlPayload       = 57U;
+static constexpr int      kC5cSync2wUplinkClocks       = 505;
+static constexpr int      kC5cSync2wTokenClocks        = 16;
+static constexpr int      kC5cSync2wGrantClocks        = 17;
+static constexpr int      kC5cSync2wDownlinkClocks     = 504;
+static constexpr size_t   kC5cSync2wTxRingCap          = 2048U; // Power-of-two static TX ring (0 heap)
+static constexpr size_t   kC5cSync2wRxRingCap          = 512U;  // Power-of-two static RX ring (0 heap)
+static constexpr uint32_t kC5cSync2wWatchdogMs         = 30000U;
+static constexpr uint32_t kC5cSync2wIntraFrameResyncMs = 250U;
+static constexpr uint32_t kC5cSync2wPcntFilterCycles   = 3U;    // 3 APB cycles @ 40 MHz = 75 ns digital glitch filter

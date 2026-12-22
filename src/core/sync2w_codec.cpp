@@ -24,22 +24,19 @@ void Sync2WireCodec::reset(uint64_t now_us) {
   rx_head_ = rx_tail_ = rx_count_ = 0U;
   tx_seq_ = 0U;
   rx_ack_seq_ = 0xFFU;
-  has_rx_ack_seq_ = ack_dirty_ = dl_err_flag_ = dl_dup_flag_ = data_ack_armed_ = false;
-  exit_pulse_streak_ = 0U;
-
-  state_ = Sync2wState::UplinkSpi;
-  exit_requested_ = in_high_ = dirty_pulse_ = has_last_fall_ = has_cur_low_gap_ = false;
-  rise_us_ = last_fall_us_ = last_frame_activity_us_ = now_us;
-  cur_low_gap_us_ = 0ULL;
+  active_frame_has_data_ = false;
+  has_rx_ack_seq_ = ack_dirty_ = dl_err_flag_ = dl_dup_flag_ = false;
+  grant_rx_ready_ = false;
+  phase_ = Sync2wPhase::UplinkTx;
+  exit_requested_ = false;
+  last_frame_activity_us_ = now_us;
 
   for (size_t i = 0U; i < kC5cSync2wFrameBytes; ++i) active_tx_frame_[i] = 0U;
-  for (size_t i = 0U; i < kC5cSync2wMaxDlFrameBytes; ++i) dl_buf_[i] = 0U;
-  resetDownlinkBufferIsr();
+  for (size_t i = 0U; i < sizeof(active_grant_frame_); ++i) active_grant_frame_[i] = 0U;
 
-  tx_frames_acked_ = tx_frames_retried_ = 0U;
-  dl_frames_ok_ = dl_frames_dup_ = dl_frames_err_ = dl_restarts_ = 0U;
-  coalesced_glitches_ = resync_count_ = 0U;
-  loadEmptyFrameIsr();
+  tx_frames_acked_ = tx_frames_retried_ = token_errors_ = 0U;
+  dl_frames_ok_ = dl_frames_dup_ = dl_frames_err_ = resync_count_ = 0U;
+  prepareNextTxFrameIsr();
 }
 
 C5C_SYNC2W_IRAM uint16_t Sync2WireCodec::crc16Ccitt(const uint8_t* data, size_t len) {
@@ -52,6 +49,18 @@ C5C_SYNC2W_IRAM uint16_t Sync2WireCodec::crc16Ccitt(const uint8_t* data, size_t 
                                 (static_cast<uint16_t>(x) << 5U) ^ static_cast<uint16_t>(x));
   }
   return crc;
+}
+
+C5C_SYNC2W_IRAM uint8_t Sync2WireCodec::crc7Byte(uint8_t b) {
+  uint8_t crc = 0U;
+  for (int i = 0; i < 8; ++i) {
+    crc <<= 1U;
+    if (((b & 0x80U) ^ (crc & 0x80U)) != 0U) {
+      crc ^= 0x09U;
+    }
+    b <<= 1U;
+  }
+  return static_cast<uint8_t>(crc & 0x7FU);
 }
 
 uint8_t Sync2WireCodec::computeNmeaXor(const char* data, size_t len) {
@@ -104,36 +113,52 @@ size_t Sync2WireCodec::formatAckLine(char* out, size_t out_cap,
   return 1U + blen + 4U;
 }
 
+C5C_SYNC2W_IRAM void Sync2WireCodec::encodeToken(Sync2wTokenOp op, uint8_t seq_lo5, uint8_t out_tok[2]) {
+  const uint8_t b0 = static_cast<uint8_t>((static_cast<uint8_t>(op) << 5U) | (seq_lo5 & 0x1FU));
+  out_tok[0] = b0;
+  out_tok[1] = static_cast<uint8_t>((crc7Byte(b0) << 1U) | 0x01U);
+}
+
+C5C_SYNC2W_IRAM bool Sync2WireCodec::decodeToken(const uint8_t tok[2], Sync2wTokenOp* out_op,
+                                                 uint8_t* out_seq_lo5) {
+  if (!tok) return false;
+  const uint8_t b0 = tok[0];
+  const uint8_t b1 = tok[1];
+  const uint8_t exp_b1 = static_cast<uint8_t>((crc7Byte(b0) << 1U) | 0x01U);
+  if (b1 != exp_b1) return false;
+  const uint8_t raw_op = static_cast<uint8_t>(b0 >> 5U);
+  if (raw_op > static_cast<uint8_t>(Sync2wTokenOp::ExitToUart)) return false;
+  if (out_op) *out_op = static_cast<Sync2wTokenOp>(raw_op);
+  if (out_seq_lo5) *out_seq_lo5 = static_cast<uint8_t>(b0 & 0x1FU);
+  return true;
+}
+
 size_t Sync2WireCodec::encodeDownlinkFrame(uint8_t dl_seq, const uint8_t* payload, size_t len,
                                            uint8_t* out_frame, size_t out_cap) {
   if (!out_frame || len > kC5cSync2wMaxDlPayload || (len > 0U && !payload)) return 0U;
-  const size_t total = 3U + len + 2U;
-  if (out_cap < total) return 0U;
+  if (out_cap < kC5cSync2wDownlinkWireBytes) return 0U;
   out_frame[0] = kC5cSync2wDownlinkMagic;
   out_frame[1] = dl_seq;
   out_frame[2] = static_cast<uint8_t>(len);
   for (size_t i = 0U; i < len; ++i) out_frame[3U + i] = payload[i];
-  const uint16_t crc = crc16Ccitt(out_frame, 3U + len);
-  out_frame[3U + len] = static_cast<uint8_t>((crc >> 8U) & 0xFFU);
-  out_frame[4U + len] = static_cast<uint8_t>(crc & 0xFFU);
-  return total;
+  for (size_t i = len; i < kC5cSync2wMaxDlPayload; ++i) out_frame[3U + i] = 0U;
+  const uint16_t crc = crc16Ccitt(out_frame, 60U);
+  out_frame[60] = static_cast<uint8_t>((crc >> 8U) & 0xFFU);
+  out_frame[61] = static_cast<uint8_t>(crc & 0xFFU);
+  out_frame[62] = static_cast<uint8_t>((static_cast<uint8_t>(~dl_seq) << 1U) | 0x01U);
+  return kC5cSync2wDownlinkWireBytes;
 }
 
 bool Sync2WireCodec::decodeUplinkFrame(const uint8_t* frame, size_t buf_len,
                                        Sync2wUplinkMeta* out_meta) {
   if (!out_meta) return false;
   Sync2wUplinkMeta m{};
-  if (!frame || buf_len == 0U) {
+  if (!frame || buf_len < kC5cSync2wUplinkWireBytes) {
     *out_meta = m;
     return false;
   }
   m.magic = frame[0];
-  if (m.magic == kC5cSync2wEmptyMagic) {
-    m.is_empty_fast = m.crc_ok = true;
-    *out_meta = m;
-    return true;
-  }
-  if (m.magic != kC5cSync2wUplinkMagic || buf_len < kC5cSync2wMinUplinkBytes) {
+  if (m.magic != kC5cSync2wUplinkMagic) {
     *out_meta = m;
     return false;
   }
@@ -142,15 +167,13 @@ bool Sync2WireCodec::decodeUplinkFrame(const uint8_t* frame, size_t buf_len,
   m.tx_seq = frame[2];
   m.rx_ack_seq = frame[3];
   m.payload_len = frame[4];
-  if (m.version != kC5cSync2wProtoVer || m.payload_len > kC5cSync2wMaxTxPayload ||
-      buf_len < (kC5cSync2wMinUplinkBytes + static_cast<size_t>(m.payload_len))) {
+  if (m.version != kC5cSync2wProtoVer || m.payload_len > kC5cSync2wMaxTxPayload) {
     *out_meta = m;
     return false;
   }
-  const size_t crc_off = 5U + static_cast<size_t>(m.payload_len);
   const uint16_t got_crc = static_cast<uint16_t>(
-      (static_cast<uint16_t>(frame[crc_off]) << 8U) | static_cast<uint16_t>(frame[crc_off + 1U]));
-  m.crc_ok = (got_crc == crc16Ccitt(frame, crc_off));
+      (static_cast<uint16_t>(frame[61]) << 8U) | static_cast<uint16_t>(frame[62]));
+  m.crc_ok = (got_crc == crc16Ccitt(frame, 61U));
   *out_meta = m;
   return m.crc_ok;
 }
@@ -184,45 +207,33 @@ C5C_SYNC2W_IRAM uint8_t Sync2WireCodec::buildVerFlagsIsr() const {
   return vf;
 }
 
-C5C_SYNC2W_ALWAYS_INLINE void Sync2WireCodec::writeUplinkCrcIsr(size_t n) {
-  const uint16_t crc = crc16Ccitt(active_tx_frame_, 5U + n);
-  active_tx_frame_[5U + n] = static_cast<uint8_t>((crc >> 8U) & 0xFFU);
-  active_tx_frame_[6U + n] = static_cast<uint8_t>(crc & 0xFFU);
-  active_wire_len_ = static_cast<uint8_t>(7U + n);
-}
-
-C5C_SYNC2W_IRAM void Sync2WireCodec::loadEmptyFrameIsr() {
-  // Volatile 4B clear avoids 64B loop and prevents -O2/-Os lowering into Flash-resident memset().
-  volatile uint8_t* dst = active_tx_frame_;
-  dst[0] = kC5cSync2wEmptyMagic;
-  dst[1] = 0U;
-  dst[2] = 0U;
-  dst[3] = 0U;
-  active_wire_len_ = 1U;
-  active_frame_has_data_ = active_frame_clocked_ = false;
-  active_frame_is_empty_ = true;
+C5C_SYNC2W_IRAM void Sync2WireCodec::writeUplinkCrcAndBusyIsr() {
+  const uint16_t crc = crc16Ccitt(active_tx_frame_, 61U);
+  active_tx_frame_[61] = static_cast<uint8_t>((crc >> 8U) & 0xFFU);
+  active_tx_frame_[62] = static_cast<uint8_t>(crc & 0xFFU);
+  // Bit 504 (Byte 63 MSB) = 0 locks GPIO7 LOW (BUSY=0) on clock 505!
+  active_tx_frame_[63] = 0x00U;
 }
 
 C5C_SYNC2W_IRAM void Sync2WireCodec::prepareNextTxFrameIsr() {
-  if (tx_count_ == 0U && !ack_dirty_ && !dl_err_flag_ && !dl_dup_flag_) {
-    loadEmptyFrameIsr();
-    return;
-  }
   const size_t n = (tx_count_ > kC5cSync2wMaxTxPayload) ? kC5cSync2wMaxTxPayload : tx_count_;
   const size_t mask = kC5cSync2wTxRingCap - 1U;
+  volatile uint8_t* dst = active_tx_frame_;
+  dst[0] = kC5cSync2wUplinkMagic;
   for (size_t i = 0U; i < n; ++i) {
-    active_tx_frame_[5U + i] = tx_ring_[tx_tail_];
+    dst[5U + i] = tx_ring_[tx_tail_];
     tx_tail_ = (tx_tail_ + 1U) & mask;
   }
   tx_count_ -= n;
-  active_tx_frame_[0] = kC5cSync2wUplinkMagic;
-  active_tx_frame_[1] = buildVerFlagsIsr();
-  active_tx_frame_[2] = tx_seq_;
-  active_tx_frame_[3] = rx_ack_seq_;
-  active_tx_frame_[4] = static_cast<uint8_t>(n);
-  writeUplinkCrcIsr(n);
+  for (size_t i = n; i < kC5cSync2wMaxTxPayload; ++i) {
+    dst[5U + i] = 0U;
+  }
+  dst[1] = buildVerFlagsIsr();
+  dst[2] = tx_seq_;
+  dst[3] = rx_ack_seq_;
+  dst[4] = static_cast<uint8_t>(n);
+  writeUplinkCrcAndBusyIsr();
   active_frame_has_data_ = (n > 0U);
-  active_frame_is_empty_ = active_frame_clocked_ = false;
 }
 
 C5C_SYNC2W_IRAM void Sync2WireCodec::refreshActiveHeaderFlagsIsr() {
@@ -232,64 +243,52 @@ C5C_SYNC2W_IRAM void Sync2WireCodec::refreshActiveHeaderFlagsIsr() {
   }
   active_tx_frame_[1] = buildVerFlagsIsr();
   active_tx_frame_[3] = rx_ack_seq_;
-  writeUplinkCrcIsr(active_tx_frame_[4]);
-  active_frame_clocked_ = false;
+  writeUplinkCrcAndBusyIsr();
 }
 
-C5C_SYNC2W_ALWAYS_INLINE void Sync2WireCodec::resetDownlinkBufferIsr() {
-  dl_bit_count_ = 0U;
-  dl_byte_count_ = dl_cur_byte_ = 0U;
-  dl_malformed_ = false;
-}
-
-C5C_SYNC2W_ALWAYS_INLINE void Sync2WireCodec::pushDlBitIsr(uint8_t bit) {
-  if (dl_malformed_) return;
-  if (dl_byte_count_ >= kC5cSync2wMaxDlFrameBytes) {
-    dl_malformed_ = true;
+C5C_SYNC2W_IRAM void Sync2WireCodec::ackCurrentUplinkIsr(uint8_t seq_lo5) {
+  if (active_frame_has_data_) {
+    if (seq_lo5 == static_cast<uint8_t>(tx_seq_ & 0x1FU)) {
+      tx_seq_ = static_cast<uint8_t>(tx_seq_ + 1U);
+      tx_frames_acked_++;
+      ack_dirty_ = dl_err_flag_ = dl_dup_flag_ = false;
+      prepareNextTxFrameIsr();
+    } else {
+      tx_frames_retried_++;
+      refreshActiveHeaderFlagsIsr();
+    }
     return;
   }
-  dl_cur_byte_ = static_cast<uint8_t>((dl_cur_byte_ << 1U) | bit);
-  if ((++dl_bit_count_ & 7U) == 0U) {
-    dl_buf_[dl_byte_count_++] = dl_cur_byte_;
-    dl_cur_byte_ = 0U;
+  ack_dirty_ = dl_err_flag_ = dl_dup_flag_ = false;
+  prepareNextTxFrameIsr();
+}
+
+C5C_SYNC2W_IRAM void Sync2WireCodec::buildGrantFrameIsr() {
+  grant_rx_ready_ = ((kC5cSync2wRxRingCap - rx_count_) >= kC5cSync2wMaxDlPayload);
+  const uint8_t b0 = static_cast<uint8_t>(
+      0x40U | (grant_rx_ready_ ? 0x20U : 0x00U) | (tx_seq_ & 0x1FU));
+  volatile uint8_t* g = active_grant_frame_;
+  g[0] = b0;
+  g[1] = static_cast<uint8_t>(~b0);
+  // Byte 2 MSB = 0 locks GPIO7 LOW (BUSY=0) on clock 17! Pad W0..W3 to 16B AFIFO width.
+  for (size_t i = 2U; i < sizeof(active_grant_frame_); ++i) {
+    g[i] = 0U;
   }
 }
 
-C5C_SYNC2W_ALWAYS_INLINE void Sync2WireCodec::markDlErrorIsr() {
-  dl_err_flag_ = ack_dirty_ = true;
-  dl_dup_flag_ = false;
-  dl_frames_err_++;
-}
-
-C5C_SYNC2W_ALWAYS_INLINE Sync2wEdgeAction Sync2WireCodec::finishToUplinkIsr() {
-  resetDownlinkBufferIsr();
-  state_ = Sync2wState::UplinkSpi;
-  refreshActiveHeaderFlagsIsr();
-  return Sync2wEdgeAction::ReloadTxFrame;
-}
-
-C5C_SYNC2W_IRAM Sync2wEdgeAction Sync2WireCodec::resyncToUplinkIsr() {
-  resync_count_++;
-  return finishToUplinkIsr();
-}
-
-C5C_SYNC2W_IRAM void Sync2WireCodec::commitDownlinkIsr() {
-  if (dl_malformed_ || dl_bit_count_ < 40U || (dl_bit_count_ & 7U) != 0U) {
-    markDlErrorIsr();
-    return;
-  }
-  const uint8_t dl_seq = dl_buf_[1];
-  const uint8_t payload_len = dl_buf_[2];
-  if (dl_buf_[0] != kC5cSync2wDownlinkMagic || payload_len > kC5cSync2wMaxDlPayload ||
-      static_cast<uint16_t>(dl_byte_count_) != static_cast<uint16_t>(5U + payload_len)) {
-    markDlErrorIsr();
-    return;
-  }
-  const size_t crc_off = static_cast<size_t>(3U + payload_len);
+C5C_SYNC2W_IRAM void Sync2WireCodec::commitDownlinkIsr(
+    const uint8_t rx_bytes[kC5cSync2wDownlinkWireBytes]) {
+  const uint8_t magic = rx_bytes[0];
+  const uint8_t dl_seq = rx_bytes[1];
+  const uint8_t payload_len = rx_bytes[2];
+  const uint8_t exp_tail = static_cast<uint8_t>((static_cast<uint8_t>(~dl_seq) << 1U) | 0x01U);
   const uint16_t got_crc = static_cast<uint16_t>(
-      (static_cast<uint16_t>(dl_buf_[crc_off]) << 8U) | static_cast<uint16_t>(dl_buf_[crc_off + 1U]));
-  if (got_crc != crc16Ccitt(dl_buf_, crc_off)) {
-    markDlErrorIsr();
+      (static_cast<uint16_t>(rx_bytes[60]) << 8U) | static_cast<uint16_t>(rx_bytes[61]));
+  if (magic != kC5cSync2wDownlinkMagic || payload_len > kC5cSync2wMaxDlPayload ||
+      rx_bytes[62] != exp_tail || got_crc != crc16Ccitt(rx_bytes, 60U)) {
+    dl_err_flag_ = ack_dirty_ = true;
+    dl_dup_flag_ = false;
+    dl_frames_err_++;
     return;
   }
   if (has_rx_ack_seq_ && dl_seq == rx_ack_seq_) {
@@ -305,7 +304,7 @@ C5C_SYNC2W_IRAM void Sync2WireCodec::commitDownlinkIsr() {
   }
   const size_t mask = kC5cSync2wRxRingCap - 1U;
   for (uint8_t i = 0U; i < payload_len; ++i) {
-    rx_ring_[rx_head_] = dl_buf_[3U + i];
+    rx_ring_[rx_head_] = rx_bytes[3U + i];
     rx_head_ = (rx_head_ + 1U) & mask;
   }
   rx_count_ += static_cast<size_t>(payload_len);
@@ -315,155 +314,93 @@ C5C_SYNC2W_IRAM void Sync2WireCodec::commitDownlinkIsr() {
   dl_frames_ok_++;
 }
 
-C5C_SYNC2W_IRAM Sync2wEdgeAction Sync2WireCodec::handleUplinkPulseIsr(uint64_t pulse_us,
-                                                                      uint64_t now_us,
-                                                                      bool ack_gap_ok) {
-  if (pulse_us < kC5cSync2wClkMaxUs) {
-    active_frame_clocked_ = true;
-    return Sync2wEdgeAction::None;
+C5C_SYNC2W_IRAM Sync2wPcntAction Sync2WireCodec::onPcntThresholdIsr(const uint8_t* rx_bytes,
+                                                                    uint64_t now_us) {
+  if (phase_ == Sync2wPhase::Exiting) {
+    return Sync2wPcntAction::None;
   }
-  if (pulse_us >= kC5cSync2wAckMinUs && pulse_us <= kC5cSync2wAckMaxUs) {
-    last_frame_activity_us_ = now_us;
-    if (active_frame_has_data_) {
-      if (ack_gap_ok) {
-        tx_seq_ = static_cast<uint8_t>(tx_seq_ + 1U);
-        tx_frames_acked_++;
-        ack_dirty_ = dl_err_flag_ = dl_dup_flag_ = false;
-        prepareNextTxFrameIsr();
-        return Sync2wEdgeAction::ReloadTxFrame;
-      }
-      if (active_frame_clocked_) data_ack_armed_ = true;
+  last_frame_activity_us_ = now_us;
+
+  if (phase_ == Sync2wPhase::UplinkTx) {
+    phase_ = Sync2wPhase::TokenRx;
+    return Sync2wPcntAction::ArmRx16;
+  }
+
+  if (phase_ == Sync2wPhase::TokenRx) {
+    Sync2wTokenOp op = Sync2wTokenOp::NackRetry;
+    uint8_t seq_lo5 = 0U;
+    if (!rx_bytes || !decodeToken(rx_bytes, &op, &seq_lo5)) {
+      token_errors_++;
+      tx_frames_retried_++;
       refreshActiveHeaderFlagsIsr();
-      return Sync2wEdgeAction::ReloadTxFrame;
+      phase_ = Sync2wPhase::UplinkTx;
+      return Sync2wPcntAction::ArmTx505;
     }
-    if (!active_frame_is_empty_) {
-      if (!active_frame_clocked_) {
+    if (op == Sync2wTokenOp::ExitToUart && seq_lo5 == kC5cSync2wExitTokenMagicSeq) {
+      exit_requested_ = true;
+      phase_ = Sync2wPhase::Exiting;
+      return Sync2wPcntAction::ExitToUart;
+    }
+    if (op == Sync2wTokenOp::AckNext) {
+      ackCurrentUplinkIsr(seq_lo5);
+      phase_ = Sync2wPhase::UplinkTx;
+      return Sync2wPcntAction::ArmTx505;
+    }
+    if (op == Sync2wTokenOp::ReqDlAck || op == Sync2wTokenOp::ReqDlNack) {
+      if (op == Sync2wTokenOp::ReqDlAck) {
+        ackCurrentUplinkIsr(seq_lo5);
+      } else {
+        tx_frames_retried_++;
         refreshActiveHeaderFlagsIsr();
-        return Sync2wEdgeAction::ReloadTxFrame;
       }
-      ack_dirty_ = dl_err_flag_ = dl_dup_flag_ = false;
+      buildGrantFrameIsr();
+      phase_ = Sync2wPhase::DlGrantTx;
+      return Sync2wPcntAction::ArmTx17;
     }
-    prepareNextTxFrameIsr();
-    return Sync2wEdgeAction::ReloadTxFrame;
-  }
-  if (pulse_us >= kC5cSync2wEnterDlMinUs && pulse_us <= kC5cSync2wEnterDlMaxUs) {
-    last_frame_activity_us_ = now_us;
-    state_ = Sync2wState::DownlinkPwm;
-    resetDownlinkBufferIsr();
-    return Sync2wEdgeAction::EnterDownlink;
-  }
-  if (pulse_us >= kC5cSync2wNakMinUs && pulse_us <= kC5cSync2wNakMaxUs) {
-    last_frame_activity_us_ = now_us;
+    // NackRetry (or malformed ExitToUart magic)
     tx_frames_retried_++;
     refreshActiveHeaderFlagsIsr();
-    return Sync2wEdgeAction::ReloadTxFrame;
+    phase_ = Sync2wPhase::UplinkTx;
+    return Sync2wPcntAction::ArmTx505;
   }
-  return Sync2wEdgeAction::None;
+
+  if (phase_ == Sync2wPhase::DlGrantTx) {
+    if (grant_rx_ready_) {
+      phase_ = Sync2wPhase::DownlinkRx;
+      return Sync2wPcntAction::ArmRx504;
+    }
+    refreshActiveHeaderFlagsIsr();
+    phase_ = Sync2wPhase::UplinkTx;
+    return Sync2wPcntAction::ArmTx505;
+  }
+
+  // phase_ == Sync2wPhase::DownlinkRx
+  if (rx_bytes) {
+    commitDownlinkIsr(rx_bytes);
+  } else {
+    dl_err_flag_ = ack_dirty_ = true;
+    dl_dup_flag_ = false;
+    dl_frames_err_++;
+  }
+  refreshActiveHeaderFlagsIsr();
+  phase_ = Sync2wPhase::UplinkTx;
+  return Sync2wPcntAction::ArmTx505;
 }
 
-C5C_SYNC2W_IRAM Sync2wEdgeAction Sync2WireCodec::handleDownlinkPulseIsr(uint64_t pulse_us,
-                                                                        uint64_t now_us) {
-  if (pulse_us >= kC5cSync2wDlBit0MinUs && pulse_us <= kC5cSync2wDlBit0MaxUs) {
-    pushDlBitIsr(0U);
-    return Sync2wEdgeAction::None;
+C5C_SYNC2W_IRAM Sync2wPcntAction Sync2WireCodec::onIntraFrameResyncIsr(uint64_t now_us) {
+  if (phase_ == Sync2wPhase::Exiting) {
+    return Sync2wPcntAction::None;
   }
-  if (pulse_us >= kC5cSync2wDlBit1MinUs && pulse_us <= kC5cSync2wDlBit1MaxUs) {
-    pushDlBitIsr(1U);
-    return Sync2wEdgeAction::None;
-  }
-  if (pulse_us >= kC5cSync2wCommitMinUs && pulse_us <= kC5cSync2wCommitMaxUs) {
-    last_frame_activity_us_ = now_us;
-    commitDownlinkIsr();
-    return finishToUplinkIsr();
-  }
-  if (pulse_us >= kC5cSync2wEnterDlMinUs && pulse_us <= kC5cSync2wEnterDlMaxUs) {
-    last_frame_activity_us_ = now_us;
-    resetDownlinkBufferIsr();
-    dl_restarts_++;
-    return Sync2wEdgeAction::None;
-  }
-  if (pulse_us >= kC5cSync2wNakMinUs && pulse_us <= kC5cSync2wNakMaxUs) {
-    last_frame_activity_us_ = now_us;
-    return finishToUplinkIsr();
-  }
-  dl_malformed_ = true;
-  return Sync2wEdgeAction::None;
-}
-
-C5C_SYNC2W_IRAM Sync2wEdgeAction Sync2WireCodec::onClockEdgeIsr(bool level_high, uint64_t now_us) {
-  if (state_ == Sync2wState::Exiting) return Sync2wEdgeAction::None;
-
-  if (level_high) {
-    if (in_high_) {
-      dirty_pulse_ = true;
-      has_cur_low_gap_ = data_ack_armed_ = false;
-      cur_low_gap_us_ = 0ULL;
-      exit_pulse_streak_ = 0U;
-      coalesced_glitches_++;
-    } else if (has_last_fall_ && now_us >= last_fall_us_) {
-      has_cur_low_gap_ = true;
-      cur_low_gap_us_ = now_us - last_fall_us_;
-    } else {
-      has_cur_low_gap_ = false;
-      cur_low_gap_us_ = 0ULL;
-    }
-    in_high_ = true;
-    rise_us_ = now_us;
-    return Sync2wEdgeAction::None;
-  }
-
-  if (!in_high_) {
-    data_ack_armed_ = false;
-    exit_pulse_streak_ = 0U;
-    has_last_fall_ = true;
-    last_fall_us_ = now_us;
-    return Sync2wEdgeAction::None;
-  }
-
-  const uint64_t pulse_us = (now_us >= rise_us_) ? (now_us - rise_us_) : 0ULL;
-  const bool was_dirty = dirty_pulse_;
-  const bool has_gap = has_cur_low_gap_;
-  const uint64_t low_gap_us = cur_low_gap_us_;
-  const bool prev_ack_armed = data_ack_armed_;
-
-  in_high_ = dirty_pulse_ = has_cur_low_gap_ = data_ack_armed_ = false;
-  cur_low_gap_us_ = 0ULL;
-  has_last_fall_ = true;
-  last_fall_us_ = now_us;
-
-  if (pulse_us >= kC5cSync2wExitMinUs) {
-    if (!was_dirty && exit_pulse_streak_ > 0U && has_gap &&
-        low_gap_us >= kC5cSync2wExitGapMinUs && low_gap_us <= kC5cSync2wExitGapMaxUs) {
-      exit_pulse_streak_ = static_cast<uint8_t>(exit_pulse_streak_ + 1U);
-    } else {
-      exit_pulse_streak_ = was_dirty ? 0U : 1U;
-    }
-    if (exit_pulse_streak_ >= kC5cSync2wExitPulseCount) {
-      exit_requested_ = true;
-      state_ = Sync2wState::Exiting;
-      return Sync2wEdgeAction::ExitToUart;
-    }
-    return resyncToUplinkIsr();
-  }
-
-  exit_pulse_streak_ = 0U;
-  if (was_dirty) {
-    if (state_ == Sync2wState::DownlinkPwm) dl_malformed_ = true;
-    else if (state_ == Sync2wState::UplinkSpi) active_frame_clocked_ = true;
-    return Sync2wEdgeAction::None;
-  }
-
-  if (state_ == Sync2wState::UplinkSpi) {
-    const bool ack_gap_ok = prev_ack_armed && has_gap &&
-                            (low_gap_us >= kC5cSync2wAckDataGapMinUs) &&
-                            (low_gap_us <= kC5cSync2wAckDataGapMaxUs);
-    return handleUplinkPulseIsr(pulse_us, now_us, ack_gap_ok);
-  }
-  return handleDownlinkPulseIsr(pulse_us, now_us);
+  (void)now_us;
+  resync_count_++;
+  grant_rx_ready_ = false;
+  refreshActiveHeaderFlagsIsr();
+  phase_ = Sync2wPhase::UplinkTx;
+  return Sync2wPcntAction::ArmTx505;
 }
 
 bool Sync2WireCodec::checkWatchdogExpired(uint64_t now_us) const {
-  if (state_ == Sync2wState::Exiting || now_us < last_frame_activity_us_) return false;
+  if (phase_ == Sync2wPhase::Exiting || now_us < last_frame_activity_us_) return false;
   return (now_us - last_frame_activity_us_) >= (static_cast<uint64_t>(kC5cSync2wWatchdogMs) * 1000ULL);
 }
 

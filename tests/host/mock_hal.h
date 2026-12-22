@@ -164,8 +164,7 @@ class MockHal : public IRadioHal, public ITransportHal, public ISystemHal {
   int                           uart_attach_calls_ = 0;
   int                           uart_detach_calls_ = 0;
 
-  // SYNC-2W v2 mock transport controls & simulated 64B GPSPI2 shift FIFO
-  // (defaults disabled so legacy non-SYNC2W tests stay unaffected)
+  // SYNC-2W v4 mock transport controls & simulated 64B GPSPI2 + PCNT hardware state
   bool                         sync2w_supported_ = false;
   bool                         sync2w_enter_runtime_fail_ = false;
   bool                         sync2w_active_ = false;
@@ -179,9 +178,10 @@ class MockHal : public IRadioHal, public ITransportHal, public ISystemHal {
   int                          sync2w_reload_calls_ = 0;
   int                          sync2w_park_cs_calls_ = 0;
   int                          sync2w_isr_hiz_calls_ = 0;
+  int                          sync2w_pcnt_target_ = kC5cSync2wUplinkClocks;
   uint8_t                      sync2w_hw_fifo_[kC5cSync2wFrameBytes]{};
-  uint16_t                     sync2w_hw_bit_pos_ = 0U;
   bool                         sync2w_cs_parked_ = true;
+  bool                         sync2w_sdio_is_input_ = true;
   Sync2WireCodec               sync2w_codec_;
 
   __attribute__((always_inline)) inline bool loadSync2wActiveSim() const {
@@ -198,53 +198,54 @@ class MockHal : public IRadioHal, public ITransportHal, public ISystemHal {
 
   void latchHwGpspi2FrameLocked() {
     memcpy(sync2w_hw_fifo_, sync2w_codec_.activeTxFrame(), kC5cSync2wFrameBytes);
-    sync2w_hw_bit_pos_ = 0U;
+    sync2w_pcnt_target_ = kC5cSync2wUplinkClocks;
     sync2w_cs_parked_ = false;
+    sync2w_sdio_is_input_ = false;
     sync2w_reload_calls_++;
   }
 
-  uint8_t currentHwMisoBitLocked() const {
-    if (sync2w_cs_parked_ || sync2w_hw_bit_pos_ >= (kC5cSync2wFrameBytes * 8U)) {
-      return 0U;
-    }
-    const size_t byte_idx = static_cast<size_t>(sync2w_hw_bit_pos_ >> 3U);
-    const uint8_t bit_idx = static_cast<uint8_t>(7U - (sync2w_hw_bit_pos_ & 7U));
-    return static_cast<uint8_t>((sync2w_hw_fifo_[byte_idx] >> bit_idx) & 1U);
-  }
-
-  Sync2wEdgeAction sync2wClockEdge(bool level_high, uint64_t now_us, uint8_t* out_sampled_bit = nullptr) {
+  Sync2wPcntAction sync2wPcntFire(const uint8_t* rx_bytes, uint64_t now_us) {
     if (!loadSync2wActiveSim()) {
-      if (out_sampled_bit) *out_sampled_bit = 0U;
-      return Sync2wEdgeAction::None;
+      return Sync2wPcntAction::None;
     }
     if (sync2w_cache_disabled_.load(std::memory_order_acquire)) {
       sync2w_cache_off_edges_.fetch_add(1U, std::memory_order_relaxed);
     }
     std::lock_guard<std::mutex> lock(sync2w_mux_);
-    if (now_us > sync2w_now_us_) {
-      sync2w_now_us_ = now_us;
-    }
-    if (level_high && !sync2w_cs_parked_) {
-      // Mode 0 (CPOL=0, CPHA=0): master samples MISO on rising edge; slave shifts next bit on falling
-      if (out_sampled_bit) {
-        *out_sampled_bit = currentHwMisoBitLocked();
-      }
-    } else if (!level_high && !sync2w_cs_parked_) {
-      if (sync2w_hw_bit_pos_ < (kC5cSync2wFrameBytes * 8U)) {
-        sync2w_hw_bit_pos_++;
-      }
-    }
-    const Sync2wEdgeAction act = sync2w_codec_.onClockEdgeIsr(level_high, now_us);
-    if (act == Sync2wEdgeAction::ReloadTxFrame) {
+    if (now_us > sync2w_now_us_) sync2w_now_us_ = now_us;
+    const Sync2wPcntAction act = sync2w_codec_.onPcntThresholdIsr(rx_bytes, now_us);
+    if (act == Sync2wPcntAction::ArmTx505) {
       latchHwGpspi2FrameLocked();
-    } else if (act == Sync2wEdgeAction::EnterDownlink) {
+    } else if (act == Sync2wPcntAction::ArmRx16) {
+      sync2w_pcnt_target_ = kC5cSync2wTokenClocks;
+      sync2w_cs_parked_ = false;
+      sync2w_sdio_is_input_ = true;
+    } else if (act == Sync2wPcntAction::ArmTx17) {
+      memset(sync2w_hw_fifo_, 0, sizeof(sync2w_hw_fifo_));
+      memcpy(sync2w_hw_fifo_, sync2w_codec_.activeGrantFrame(), 16U);
+      sync2w_pcnt_target_ = kC5cSync2wGrantClocks;
+      sync2w_cs_parked_ = false;
+      sync2w_sdio_is_input_ = false;
+      sync2w_reload_calls_++;
+    } else if (act == Sync2wPcntAction::ArmRx504) {
+      sync2w_pcnt_target_ = kC5cSync2wDownlinkClocks;
+      sync2w_cs_parked_ = false;
+      sync2w_sdio_is_input_ = true;
+    } else if (act == Sync2wPcntAction::ExitToUart) {
       sync2w_cs_parked_ = true;
-      sync2w_park_cs_calls_++;
-    } else if (act == Sync2wEdgeAction::ExitToUart) {
-      sync2w_cs_parked_ = true;
+      sync2w_sdio_is_input_ = true;
       sync2w_park_cs_calls_++;
       sync2w_isr_hiz_calls_++;
     }
+    return act;
+  }
+
+  Sync2wPcntAction sync2wIntraFrameResync(uint64_t now_us) {
+    if (!loadSync2wActiveSim()) return Sync2wPcntAction::None;
+    std::lock_guard<std::mutex> lock(sync2w_mux_);
+    if (now_us > sync2w_now_us_) sync2w_now_us_ = now_us;
+    const Sync2wPcntAction act = sync2w_codec_.onIntraFrameResyncIsr(now_us);
+    if (act == Sync2wPcntAction::ArmTx505) latchHwGpspi2FrameLocked();
     return act;
   }
 

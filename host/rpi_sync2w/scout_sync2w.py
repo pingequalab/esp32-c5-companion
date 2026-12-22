@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""SYNC-2W v3 POSIX PTY bridge (/run/ttySCOUT0) for Raspberry Pi / CardputerZero."""
+"""SYNC-2W v4 POSIX PTY bridge (/run/ttySCOUT0) for Raspberry Pi / CardputerZero."""
 from __future__ import annotations
 
 import argparse, dataclasses, errno, fcntl, logging, math, mmap, os, pty
@@ -8,33 +8,32 @@ import select, signal, struct, subprocess, sys, termios, threading, time
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple
 
-SYNC2W_PROTO_VER = 3
+SYNC2W_PROTO_VER = 4
 SYNC2W_UPLINK_MAGIC = 0xA5
-SYNC2W_EMPTY_MAGIC = 0x00
 SYNC2W_DOWNLINK_MAGIC = 0x5A
-SYNC2W_MIN_UPLINK_BYTES = 7
+SYNC2W_EXIT_MAGIC_SEQ = 0x15
 SYNC2W_FRAME_BYTES = 64
-SYNC2W_MAX_TX_PAYLOAD = 57
-SYNC2W_MAX_DL_PAYLOAD = 64
-SYNC2W_MAX_DL_FRAME_BYTES = 69
+SYNC2W_UPLINK_WIRE_BYTES = 63
+SYNC2W_MAX_TX_PAYLOAD = 56
+SYNC2W_DOWNLINK_WIRE_BYTES = 63
+SYNC2W_MAX_DL_PAYLOAD = 57
+DL_TX_CHUNK_BYTES = 57
+SYNC2W_UPLINK_CLOCKS = 505
+SYNC2W_TOKEN_CLOCKS = 16
+SYNC2W_GRANT_CLOCKS = 17
+SYNC2W_DOWNLINK_CLOCKS = 504
 
 FLAG_MORE_TX, FLAG_RX_FULL, FLAG_DL_ERR, FLAG_DL_DUP = 0x01, 0x02, 0x04, 0x08
 
-PRE_CTRL_LOW_US = 12
-CLK_MAX_US = 55
-PREEMPT_CLK_WARN_US = 48
-ACK_TARGET_US, ACK_SAFE_MIN_US, ACK_SAFE_MAX_US, ACK_POST_LOW_US = 95, 80, 230, 30
-ACK_DATA_GAP_TARGET_US, ACK_DATA_GAP_SAFE_MIN_US, ACK_DATA_GAP_SAFE_MAX_US = 20, 14, 235
-COMMIT_TARGET_US, COMMIT_SAFE_MIN_US, COMMIT_SAFE_MAX_US, COMMIT_POST_LOW_US = 180, 165, 330, 50
-ENTER_DL_TARGET_US, ENTER_DL_SAFE_MIN_US, ENTER_DL_SAFE_MAX_US, ENTER_DL_POST_LOW_US = 460, 390, 640, 16
-NAK_TARGET_US, NAK_POST_LOW_US = 1000, 28
-DL_BIT0_TARGET_US, DL_BIT0_SAFE_MIN_US, DL_BIT0_SAFE_MAX_US = 10, 3, 20
-DL_BIT1_TARGET_US, DL_BIT1_SAFE_MIN_US, DL_BIT1_SAFE_MAX_US = 34, 28, 110
-DL_BIT_LOW_GAP_US, DL_EXITED_SUSPECT_US, DL_TX_CHUNK_BYTES = 10, 145, 28
-EXIT_PULSE_COUNT, EXIT_TARGET_US, EXIT_GAP_TARGET_US = 3, 4500, 200
-PREEMPT_RESYNC_US = 2800
-PREEMPT_EXIT_SUSPECT_US = PREEMPT_RESYNC_US
-RESYNC_GUARD_LOW_US = 2500
+TOK_ACK_NEXT = 0
+TOK_NACK_RETRY = 1
+TOK_REQ_DL_ACK = 2
+TOK_REQ_DL_NACK = 3
+TOK_EXIT_TO_UART = 4
+
+WAIT_READY_US = 150_000
+HIGH_RECHECK_NS = 2_000
+RESYNC_WAIT_S = 0.280
 MAX_CONSECUTIVE_BAD_FRAMES = 24
 MAX_RX_FULL_WAITS = 250
 BURST_MAX_FRAMES = 64
@@ -42,6 +41,7 @@ BURST_MAX_FRAMES = 64
 ENTER_SYNC2W_CMD, EXIT_SYNC2W_CMD = b"#SYNC2W,1*7F\n", b"#SYNC2W,0*7E\n"
 GPIOMEM_MAP_BYTES = 4096
 REG_GPFSEL0, REG_GPSET0, REG_GPCLR0, REG_GPLEV0 = 0, 0x1C // 4, 0x28 // 4, 0x34 // 4
+REG_GPPUD, REG_GPPUDCLK0 = 0x94 // 4, 0x98 // 4
 DEFAULT_CLK_PIN, DEFAULT_MISO_PIN, PROTECTED_RST_PIN = 7, 22, 23  # C-01: BCM23 ALWAYS INPUT
 GNSS_UART_PINS = (14, 15)
 
@@ -66,6 +66,23 @@ def crc16_ccitt(data: bytes | bytearray | memoryview) -> int:
     return crc
 
 
+def crc7_byte(b: int) -> int:
+    crc = 0
+    val = b & 0xFF
+    for _ in range(8):
+        crc = (crc << 1) & 0xFF
+        if (val & 0x80) ^ (crc & 0x80):
+            crc ^= 0x09
+        val = (val << 1) & 0xFF
+    return crc & 0x7F
+
+
+def encode_token(op: int, seq_lo5: int) -> bytes:
+    b0 = ((op & 0x07) << 5) | (seq_lo5 & 0x1F)
+    b1 = ((crc7_byte(b0) << 1) | 0x01) & 0xFF
+    return bytes((b0, b1))
+
+
 def nmea_xor(body: bytes | str) -> int:
     x = 0
     for b in (body.encode("ascii") if isinstance(body, str) else body):
@@ -76,8 +93,11 @@ def nmea_xor(body: bytes | str) -> int:
 def encode_downlink_frame(dl_seq: int, payload: bytes) -> bytes:
     if len(payload) > SYNC2W_MAX_DL_PAYLOAD:
         raise ValueError(f"downlink payload too large: {len(payload)} > {SYNC2W_MAX_DL_PAYLOAD}")
-    head = bytes((SYNC2W_DOWNLINK_MAGIC, dl_seq & 0xFF, len(payload))) + payload
-    return head + struct.pack(">H", crc16_ccitt(head))
+    seq = dl_seq & 0xFF
+    pad_len = SYNC2W_MAX_DL_PAYLOAD - len(payload)
+    body = bytes((SYNC2W_DOWNLINK_MAGIC, seq, len(payload))) + payload + (b"\x00" * pad_len)
+    tail = (((~seq) & 0xFF) << 1 | 0x01) & 0xFF
+    return body + struct.pack(">HB", crc16_ccitt(body), tail)
 
 
 @dataclasses.dataclass
@@ -93,22 +113,17 @@ class UplinkFrame:
 
 
 def decode_uplink_frame(frame: bytes | bytearray | memoryview) -> UplinkFrame:
-    if not frame:
-        return UplinkFrame(magic=0, crc_ok=False)
+    if not frame or len(frame) < SYNC2W_UPLINK_WIRE_BYTES:
+        return UplinkFrame(magic=(frame[0] if frame else 0), crc_ok=False)
     magic = frame[0]
-    if magic == SYNC2W_EMPTY_MAGIC:
-        return UplinkFrame(magic=0, is_empty_fast=True, crc_ok=True)
-    if magic != SYNC2W_UPLINK_MAGIC or len(frame) < SYNC2W_MIN_UPLINK_BYTES:
+    if magic != SYNC2W_UPLINK_MAGIC:
         return UplinkFrame(magic=magic, crc_ok=False)
     ver, flags = (frame[1] >> 4) & 0x0F, frame[1] & 0x0F
     tx_seq, rx_ack_seq, plen = frame[2], frame[3], frame[4]
     if ver != SYNC2W_PROTO_VER or plen > SYNC2W_MAX_TX_PAYLOAD:
         return UplinkFrame(magic, ver, flags, tx_seq, rx_ack_seq, crc_ok=False)
-    if len(frame) < SYNC2W_MIN_UPLINK_BYTES + plen:
-        return UplinkFrame(magic, ver, flags, tx_seq, rx_ack_seq, crc_ok=False)
-    crc_off = 5 + plen
-    ok = ((frame[crc_off] << 8) | frame[crc_off + 1]) == crc16_ccitt(memoryview(frame)[:crc_off])
-    return UplinkFrame(magic, ver, flags, tx_seq, rx_ack_seq, bytes(frame[5:crc_off]) if ok else b"", False, ok)
+    ok = ((frame[61] << 8) | frame[62]) == crc16_ccitt(memoryview(frame)[:61])
+    return UplinkFrame(magic, ver, flags, tx_seq, rx_ack_seq, bytes(frame[5 : 5 + plen]) if ok else b"", False, ok)
 
 
 class GuardError(RuntimeError):
@@ -275,13 +290,11 @@ def enforce_hardware_guards(
 
 
 class GpioTransport:
-    _clk_low: bool = False
-    _last_fall_ns: int = 0
-
     def setup_pins(self) -> None: raise NotImplementedError
     def release_pins(self) -> None: raise NotImplementedError
     def set_clk(self, high: bool) -> None: raise NotImplementedError
     def read_miso(self) -> int: raise NotImplementedError
+    def set_sdio_mode(self, output: bool, val: int = 0) -> None: raise NotImplementedError
     def read_pin_fsel(self, pin: int) -> int: raise NotImplementedError
     def now_ns(self) -> int: return time.monotonic_ns()
     def sleep_s(self, seconds: float) -> None: time.sleep(seconds)
@@ -292,65 +305,66 @@ class GpioTransport:
             now = self.now_ns()
         return now
 
-    def _note_clk_level(self, high: bool, ts_ns: Optional[int] = None) -> None:
-        if not high:
-            self._last_fall_ns = self.now_ns() if ts_ns is None else ts_ns
-            self._clk_low = True
-        else:
-            self._clk_low = False
-
-    def ensure_pre_ctrl_low(self) -> None:
-        if not self._clk_low:
-            self.set_clk(False)
-            self._note_clk_level(False)
-        if self._last_fall_ns > 0:
-            self.busy_wait_until_ns(self._last_fall_ns + PRE_CTRL_LOW_US * 1000)
-
-    def emit_pulse_us(self, high_us: int, low_gap_us: int = 15, pre_ctrl_guard: bool = False) -> int:
-        if pre_ctrl_guard:
-            self.ensure_pre_ctrl_low()
+    def wait_sdio_level(self, target: int, timeout_us: int = WAIT_READY_US) -> bool:
+        self.set_sdio_mode(False)
         t0 = self.now_ns()
-        self.set_clk(True)
-        self._note_clk_level(True, t0)
-        self.busy_wait_until_ns(self.now_ns() + high_us * 1000)
-        self.set_clk(False)
-        t_fall = self.now_ns()
-        self._note_clk_level(False, t_fall)
-        if low_gap_us > 0:
-            self.busy_wait_until_ns(t_fall + low_gap_us * 1000)
-        return (t_fall - t0) // 1000
+        spin_lim = t0 + 1_500_000
+        deadline = t0 + timeout_us * 1000
+        while True:
+            if self.read_miso() == target:
+                if target == 1:
+                    self.busy_wait_until_ns(self.now_ns() + HIGH_RECHECK_NS)
+                    if self.read_miso() != 1:
+                        continue
+                return True
+            now = self.now_ns()
+            if now >= deadline:
+                return False
+            if now >= spin_lim:
+                self.sleep_s(0.00015)
 
-    def clock_read_byte(self) -> Tuple[int, int]:
-        t0, val = self.now_ns(), 0
-        for _ in range(8):
+    def clock_rx_bits(self, nbits: int) -> bytearray:
+        self.set_sdio_mode(False)
+        full_bytes = nbits // 8
+        out = bytearray(full_bytes)
+        for b in range(nbits):
             self.set_clk(True)
             bit = self.read_miso()
             self.set_clk(False)
-            val = (val << 1) | (1 if bit else 0)
-        t_end = self.now_ns()
-        self._note_clk_level(False, t_end)
-        return val, (t_end - t0) // 1000
+            if b < full_bytes * 8 and bit:
+                out[b >> 3] |= 0x80 >> (b & 7)
+        return out
+
+    def clock_tx_bits_pretristate(self, data: bytes | bytearray, nbits: int) -> None:
+        first_b = 1 if (data[0] & 0x80) else 0
+        self.set_sdio_mode(True, first_b)
+        for b in range(nbits):
+            bit_val = 1 if (data[b >> 3] & (0x80 >> (b & 7))) else 0
+            self.set_sdio_mode(True, bit_val)
+            self.set_clk(True)
+            if b == nbits - 1:
+                self.set_sdio_mode(False)
+            self.set_clk(False)
 
     def bitbang_uart_tx(self, data: bytes, baud: int = 115200) -> bool:
+        self.set_sdio_mode(False)
         bit_ns = round(1_000_000_000 / baud)
         max_jit = bit_ns // 2
         self.set_clk(True)
-        self._note_clk_level(True)
         self.busy_wait_until_ns(self.now_ns() + 2_000_000)
         for byte in data:
             t_next = self.now_ns() + bit_ns
             self.set_clk(False)
             if (self.busy_wait_until_ns(t_next) - t_next) > max_jit:
-                self.set_clk(True); self._note_clk_level(True); return False
+                self.set_clk(True); return False
             for b in range(8):
                 self.set_clk(bool((byte >> b) & 1))
                 t_next += bit_ns
                 if (self.busy_wait_until_ns(t_next) - t_next) > max_jit:
-                    self.set_clk(True); self._note_clk_level(True); return False
+                    self.set_clk(True); return False
             self.set_clk(True)
             t_next += bit_ns
             self.busy_wait_until_ns(t_next)
-        self._note_clk_level(True)
         return True
 
 
@@ -366,7 +380,7 @@ class GpioMemTransport(GpioTransport):
             raise GuardError(f"GpioMemTransport pin out of range 0..27 (clk={clk_pin}, miso={miso_pin})")
         validate_pin_selection(clk_pin, miso_pin, allow_gnss_pins=True)
         self.clk_pin, self.miso_pin, self.gpiomem_path = clk_pin, miso_pin, gpiomem_path
-        self.clk_half_nops = max(0, int(clk_half_nops))
+        self.clk_half_nops = max(1, int(clk_half_nops))
         self.clk_mask, self.miso_mask = 1 << clk_pin, 1 << miso_pin
         self._fd: Optional[int] = None
         self._mm: Optional[mmap.mmap] = None
@@ -398,6 +412,15 @@ class GpioMemTransport(GpioTransport):
         assert self._regs is not None
         return (self._regs[REG_GPFSEL0 + (pin // 10)] >> ((pin % 10) * 3)) & 0b111
 
+    def _bcm2837_set_pull(self, pin: int, pud_mode: int) -> None:
+        assert self._regs is not None
+        regs = self._regs
+        regs[REG_GPPUD] = pud_mode; _ = regs[REG_GPLEV0]
+        self.busy_wait_until_ns(self.now_ns() + 5_000)
+        regs[REG_GPPUDCLK0] = 1 << pin; _ = regs[REG_GPLEV0]
+        self.busy_wait_until_ns(self.now_ns() + 5_000)
+        regs[REG_GPPUD] = 0; regs[REG_GPPUDCLK0] = 0; _ = regs[REG_GPLEV0]
+
     def setup_pins(self) -> None:
         self.open()
         assert self._regs is not None
@@ -406,90 +429,47 @@ class GpioMemTransport(GpioTransport):
             self._set_fsel(PROTECTED_RST_PIN, 0)
             self.bcm23_was_corrected = True
         self._set_fsel(self.miso_pin, 0)
+        self._bcm2837_set_pull(self.miso_pin, 2)  # Enable internal pull-up on BCM22 (SDIO)
         self._regs[REG_GPSET0] = self.clk_mask
         self._set_fsel(self.clk_pin, 1)
-        self._clk_low = False
+        _ = self._regs[REG_GPLEV0]
 
     def release_pins(self) -> None:
         if self._regs is not None:
-            self._set_fsel(self.clk_pin, 0)
             self._set_fsel(self.miso_pin, 0)
+            self._set_fsel(self.clk_pin, 0)
             if self.read_pin_fsel(PROTECTED_RST_PIN) != 0:
                 self._set_fsel(PROTECTED_RST_PIN, 0)
+            _ = self._regs[REG_GPLEV0]
         self.close()
 
     def set_clk(self, high: bool) -> None:
         assert self._regs is not None
         self._regs[REG_GPSET0 if high else REG_GPCLR0] = self.clk_mask
-        self._note_clk_level(high)
+        _ = self._regs[REG_GPLEV0]
 
-    def emit_pulse_us(self, high_us: int, low_gap_us: int = 15, pre_ctrl_guard: bool = False) -> int:
-        regs, clk, ns = self._regs, self.clk_mask, time.monotonic_ns
-        assert regs is not None
-        if pre_ctrl_guard:
-            if not self._clk_low:
-                regs[REG_GPCLR0] = clk; self._last_fall_ns, self._clk_low = ns(), True
-            t_pre = self._last_fall_ns + PRE_CTRL_LOW_US * 1000
-            while ns() < t_pre: pass
-        t0 = ns(); regs[REG_GPSET0] = clk; t_hi = t0 + high_us * 1000
-        while ns() < t_hi: pass
-        regs[REG_GPCLR0] = clk; t_fall = ns(); self._last_fall_ns, self._clk_low = t_fall, True
-        if low_gap_us > 0:
-            t_lo = t_fall + low_gap_us * 1000
-            while ns() < t_lo: pass
-        return (t_fall - t0) // 1000
+    def set_sdio_mode(self, output: bool, val: int = 0) -> None:
+        assert self._regs is not None
+        if output:
+            self._regs[REG_GPSET0 if val else REG_GPCLR0] = self.miso_mask
+            self._set_fsel(self.miso_pin, 1)
+        else:
+            self._set_fsel(self.miso_pin, 0)
+        _ = self._regs[REG_GPLEV0]
 
     def read_miso(self) -> int:
         assert self._regs is not None
         return 1 if (self._regs[REG_GPLEV0] & self.miso_mask) else 0
 
-    def bitbang_uart_tx(self, data: bytes, baud: int = 115200) -> bool:
+    def clock_rx_bits(self, nbits: int) -> bytearray:
         regs = self._regs
         assert regs is not None
-        clk, now_ns, bit_ns = self.clk_mask, time.monotonic_ns, round(1_000_000_000 / baud)
-        regs[REG_GPSET0] = clk
-        t_idle = now_ns() + 2_000_000
-        while now_ns() < t_idle:
-            pass
-        for byte in data:
-            t_next = now_ns() + bit_ns
-            regs[REG_GPCLR0] = clk
-            now = now_ns()
-            while now < t_next:
-                now = now_ns()
-            if (now - t_next) > bit_ns:
-                regs[REG_GPSET0] = clk; self._clk_low = False; return False
-            for b in (0, 1, 2, 3, 4, 5, 6, 7):
-                regs[REG_GPSET0 if ((byte >> b) & 1) else REG_GPCLR0] = clk
-                t_next += bit_ns
-                now = now_ns()
-                while now < t_next:
-                    now = now_ns()
-                if (now - t_next) > bit_ns:
-                    regs[REG_GPSET0] = clk; self._clk_low = False; return False
-            regs[REG_GPSET0] = clk
-            t_next += bit_ns
-            while now_ns() < t_next:
-                pass
-        self._clk_low = False
-        return True
-
-    def clock_read_byte(self) -> Tuple[int, int]:
-        regs = self._regs
-        assert regs is not None
+        self._set_fsel(self.miso_pin, 0); _ = regs[REG_GPLEV0]
         clk, miso, nops = self.clk_mask, self.miso_mask, self.clk_half_nops
         s_idx, c_idx, l_idx = REG_GPSET0, REG_GPCLR0, REG_GPLEV0
-        t0 = time.monotonic_ns()
-        if nops == 1:
-            regs[s_idx] = clk; _ = regs[l_idx]; v = 128 if (regs[l_idx] & miso) else 0; regs[c_idx] = clk; _ = regs[l_idx]
-            regs[s_idx] = clk; _ = regs[l_idx]; v |= 64 if (regs[l_idx] & miso) else 0; regs[c_idx] = clk; _ = regs[l_idx]
-            regs[s_idx] = clk; _ = regs[l_idx]; v |= 32 if (regs[l_idx] & miso) else 0; regs[c_idx] = clk; _ = regs[l_idx]
-            regs[s_idx] = clk; _ = regs[l_idx]; v |= 16 if (regs[l_idx] & miso) else 0; regs[c_idx] = clk; _ = regs[l_idx]
-            regs[s_idx] = clk; _ = regs[l_idx]; v |= 8 if (regs[l_idx] & miso) else 0; regs[c_idx] = clk; _ = regs[l_idx]
-            regs[s_idx] = clk; _ = regs[l_idx]; v |= 4 if (regs[l_idx] & miso) else 0; regs[c_idx] = clk; _ = regs[l_idx]
-            regs[s_idx] = clk; _ = regs[l_idx]; v |= 2 if (regs[l_idx] & miso) else 0; regs[c_idx] = clk; _ = regs[l_idx]
-            regs[s_idx] = clk; _ = regs[l_idx]; v |= 1 if (regs[l_idx] & miso) else 0; regs[c_idx] = clk
-        else:
+        full_bytes = nbits // 8
+        out = bytearray(full_bytes)
+        for bi in range(full_bytes):
             v = 0
             for weight in (128, 64, 32, 16, 8, 4, 2, 1):
                 regs[s_idx] = clk
@@ -498,13 +478,70 @@ class GpioMemTransport(GpioTransport):
                 if regs[l_idx] & miso:
                     v |= weight
                 regs[c_idx] = clk
-                if weight != 1:
-                    for _ in range(nops):
-                        _ = regs[l_idx]
-        t_end = time.monotonic_ns()
-        self._last_fall_ns, self._clk_low = t_end, True
-        dt_us = (t_end - t0) // 1000
-        return v, (0 if dt_us < 80 else dt_us)
+                for _ in range(nops):
+                    _ = regs[l_idx]
+            out[bi] = v
+        rem = nbits - full_bytes * 8
+        for _ in range(rem):
+            regs[s_idx] = clk
+            for _ in range(nops):
+                _ = regs[l_idx]
+            _ = regs[l_idx]
+            regs[c_idx] = clk
+            for _ in range(nops):
+                _ = regs[l_idx]
+        return out
+
+    def clock_tx_bits_pretristate(self, data: bytes | bytearray, nbits: int) -> None:
+        regs = self._regs
+        assert regs is not None
+        clk, miso, nops = self.clk_mask, self.miso_mask, self.clk_half_nops
+        s_idx, c_idx, l_idx = REG_GPSET0, REG_GPCLR0, REG_GPLEV0
+        regs[s_idx if (data[0] & 0x80) else c_idx] = miso
+        self._set_fsel(self.miso_pin, 1); _ = regs[l_idx]
+        last_b = nbits - 1
+        for b in range(nbits):
+            regs[s_idx if (data[b >> 3] & (0x80 >> (b & 7))) else c_idx] = miso
+            regs[s_idx] = clk
+            for _ in range(nops):
+                _ = regs[l_idx]
+            if b == last_b:
+                self._set_fsel(self.miso_pin, 0); _ = regs[l_idx]
+            regs[c_idx] = clk
+            for _ in range(nops):
+                _ = regs[l_idx]
+
+    def bitbang_uart_tx(self, data: bytes, baud: int = 115200) -> bool:
+        regs = self._regs
+        assert regs is not None
+        self._set_fsel(self.miso_pin, 0); _ = regs[REG_GPLEV0]
+        clk, now_ns, bit_ns = self.clk_mask, time.monotonic_ns, round(1_000_000_000 / baud)
+        regs[REG_GPSET0] = clk; _ = regs[REG_GPLEV0]
+        t_idle = now_ns() + 2_000_000
+        while now_ns() < t_idle:
+            pass
+        for byte in data:
+            t_next = now_ns() + bit_ns
+            regs[REG_GPCLR0] = clk; _ = regs[REG_GPLEV0]
+            now = now_ns()
+            while now < t_next:
+                now = now_ns()
+            if (now - t_next) > bit_ns:
+                regs[REG_GPSET0] = clk; _ = regs[REG_GPLEV0]; return False
+            for b in (0, 1, 2, 3, 4, 5, 6, 7):
+                regs[REG_GPSET0 if ((byte >> b) & 1) else REG_GPCLR0] = clk
+                _ = regs[REG_GPLEV0]
+                t_next += bit_ns
+                now = now_ns()
+                while now < t_next:
+                    now = now_ns()
+                if (now - t_next) > bit_ns:
+                    regs[REG_GPSET0] = clk; _ = regs[REG_GPLEV0]; return False
+            regs[REG_GPSET0] = clk; _ = regs[REG_GPLEV0]
+            t_next += bit_ns
+            while now_ns() < t_next:
+                pass
+        return True
 
 
 @dataclasses.dataclass
@@ -555,85 +592,94 @@ class Sync2wHostEngine:
             self._connected = False
             self._consecutive_bad_frames = 0
 
-    def _ctrl_pulse(self, high_us: int, low_gap_us: int) -> int:
-        self.io.ensure_pre_ctrl_low()
-        return self.io.emit_pulse_us(high_us, low_gap_us=low_gap_us)
-
-    def _emit_nak(self, low_gap_us: int = NAK_POST_LOW_US) -> None:
-        if self._ctrl_pulse(NAK_TARGET_US, low_gap_us) >= PREEMPT_RESYNC_US:
-            self._recover_after_long_preempt()
-
-    def _emit_checked_ctrl(self, target_us: int, post_low_us: int, safe_min: int, safe_max: int) -> bool:
-        dt = self._ctrl_pulse(target_us, post_low_us)
-        if dt >= PREEMPT_RESYNC_US:
-            self._recover_after_long_preempt()
-            return False
-        if not (safe_min <= dt <= safe_max):
-            self.stats.preempt_recoveries += 1
-            self._emit_nak(NAK_POST_LOW_US)
-            return False
-        return True
-
-    def _recover_after_long_preempt(self) -> None:
-        self.stats.preempt_recoveries += 1
+    def _wait_resync_idle(self) -> None:
+        self.io.set_sdio_mode(False)
         self.io.set_clk(False)
-        self.io._note_clk_level(False)
-        self.io.busy_wait_until_ns(self.io.now_ns() + RESYNC_GUARD_LOW_US * 1000)
-        if self._ctrl_pulse(NAK_TARGET_US, NAK_POST_LOW_US) >= PREEMPT_RESYNC_US:
-            self.stats.preempt_recoveries += 1
-            self.io.set_clk(False)
-            self.io._note_clk_level(False)
-            self.io.busy_wait_until_ns(self.io.now_ns() + RESYNC_GUARD_LOW_US * 1000)
+        self.stats.preempt_recoveries += 1
+        self.io.sleep_s(RESYNC_WAIT_S)
 
-    def _emit_uplink_ack(self, has_data: bool) -> None:
-        """Advance C5 uplink frame pointer (single pulse for empty/ACK-only, dual pulse for data)."""
-        if not has_data:
-            self._emit_checked_ctrl(ACK_TARGET_US, ACK_POST_LOW_US, ACK_SAFE_MIN_US, ACK_SAFE_MAX_US)
-            return
-        self.io.ensure_pre_ctrl_low()
-        t0 = self.io.now_ns()
-        dt1 = self.io.emit_pulse_us(ACK_TARGET_US, low_gap_us=ACK_DATA_GAP_TARGET_US)
-        if dt1 >= PREEMPT_RESYNC_US:
-            self._recover_after_long_preempt(); return
-        if not (ACK_SAFE_MIN_US <= dt1 <= ACK_SAFE_MAX_US):
-            self.stats.preempt_recoveries += 1; self._emit_nak(NAK_POST_LOW_US); return
-        t_now, t_fall1 = self.io.now_ns(), self.io._last_fall_ns
-        gap_us = (max(0, t_now - t_fall1) // 1000) if t_fall1 > 0 else max(0, (t_now - t0) // 1000 - dt1)
-        if not (ACK_DATA_GAP_SAFE_MIN_US <= gap_us <= ACK_DATA_GAP_SAFE_MAX_US):
-            self.stats.preempt_recoveries += 1; return
-        self._emit_checked_ctrl(ACK_TARGET_US, ACK_POST_LOW_US, ACK_SAFE_MIN_US, ACK_SAFE_MAX_US)
+    def _run_cycle(
+        self,
+        *,
+        has_dl: bool = False,
+        dl_seq: int = 0,
+        dl_payload: bytes = b"",
+        is_exit: bool = False,
+    ) -> Tuple[bytes, bool, Optional[UplinkFrame], bool, bool]:
+        if not self.io.wait_sdio_level(0, WAIT_READY_US):
+            self._note_bad_uplink_frame()
+            return b"", False, None, False, False
+
+        raw = self.io.clock_rx_bits(SYNC2W_UPLINK_CLOCKS)
+        frame = decode_uplink_frame(raw)
+        out_bytes = b""
+        more_tx = False
+        if frame.crc_ok:
+            self._consecutive_bad_frames = 0
+            self._last_rx_ack_seq, self._last_flags, self._last_frame_ok = frame.rx_ack_seq, frame.flags, True
+            more_tx = bool(frame.flags & FLAG_MORE_TX)
+            if frame.payload:
+                if self._has_last_tx_seq and frame.tx_seq == self._last_tx_seq:
+                    self.stats.uplink_dup_frames += 1
+                else:
+                    self._has_last_tx_seq, self._last_tx_seq = True, frame.tx_seq
+                    out_bytes = frame.payload
+                    self.stats.uplink_data_frames += 1
+                    self.stats.rx_bytes += len(out_bytes)
+            else:
+                self.stats.uplink_empty_fast += 1
+                self.stats.uplink_ack_frames += 1
+        else:
+            if self._connected:
+                self.stats.uplink_crc_retries += 1
+            self._note_bad_uplink_frame()
+
+        if not self.io.wait_sdio_level(1, WAIT_READY_US):
+            self._wait_resync_idle()
+            return out_bytes, more_tx, frame, False, False
+
+        if is_exit:
+            tok = encode_token(TOK_EXIT_TO_UART, SYNC2W_EXIT_MAGIC_SEQ)
+        elif has_dl:
+            tok = encode_token(TOK_REQ_DL_ACK if frame.crc_ok else TOK_REQ_DL_NACK, frame.tx_seq & 0x1F if frame.crc_ok else 0)
+        else:
+            tok = encode_token(TOK_ACK_NEXT if frame.crc_ok else TOK_NACK_RETRY, frame.tx_seq & 0x1F if frame.crc_ok else 0)
+        self.io.clock_tx_bits_pretristate(tok, SYNC2W_TOKEN_CLOCKS)
+
+        if is_exit or not has_dl:
+            return out_bytes, more_tx, frame, False, False
+
+        if not self.io.wait_sdio_level(0, WAIT_READY_US):
+            self._wait_resync_idle()
+            return out_bytes, more_tx, frame, False, False
+        grant = self.io.clock_rx_bits(SYNC2W_GRANT_CLOCKS)
+        if (grant[0] & 0xC0) != 0x40 or grant[1] != ((~grant[0]) & 0xFF):
+            self.stats.downlink_retries += 1
+            self._wait_resync_idle()
+            return out_bytes, more_tx, frame, False, False
+        if (grant[0] & 0x20) == 0:
+            return out_bytes, more_tx, frame, False, True
+
+        if not self.io.wait_sdio_level(1, WAIT_READY_US):
+            self._wait_resync_idle()
+            return out_bytes, more_tx, frame, False, False
+        dl_wire = encode_downlink_frame(dl_seq, dl_payload)
+        self.io.clock_tx_bits_pretristate(dl_wire, SYNC2W_DOWNLINK_CLOCKS)
+        return out_bytes, more_tx, frame, True, False
 
     def send_exit_to_uart(self) -> None:
+        self.io.set_sdio_mode(False)
         self.io.set_clk(False)
-        self.io._note_clk_level(False)
-        self.io.busy_wait_until_ns(self.io.now_ns() + RESYNC_GUARD_LOW_US * 1000)
-        streak = 0
-        prev_pre_fall: Optional[int] = None
-        prev_post_fall: Optional[int] = None
-        for _ in range(EXIT_PULSE_COUNT + 6):
-            t_pre_rise = self.io.now_ns()
-            self.io.set_clk(True)
-            t_post_rise = self.io.now_ns()
-            self.io._note_clk_level(True, t_post_rise)
-            if streak > 0 and prev_pre_fall is not None and prev_post_fall is not None:
-                if ((t_pre_rise - prev_post_fall) // 1000) < 45 or ((t_post_rise - prev_pre_fall) // 1000) > 1900:
-                    streak = 0
-            self.io.busy_wait_until_ns(t_post_rise + EXIT_TARGET_US * 1000)
-            t_pre_fall = self.io.now_ns()
-            self.io.set_clk(False)
-            t_post_fall = self.io.now_ns()
-            self.io._note_clk_level(False, t_post_fall)
-            prev_pre_fall, prev_post_fall = t_pre_fall, t_post_fall
-            streak = (streak + 1) if (((t_pre_fall - t_post_rise) // 1000) >= 3100) else 0
-            self.io.busy_wait_until_ns(t_post_fall + EXIT_GAP_TARGET_US * 1000)
-            if streak >= EXIT_PULSE_COUNT:
-                break
+        if self.io.wait_sdio_level(0, 5_000):
+            self._run_cycle(is_exit=True)
         self.io.set_clk(True)
-        self.io._note_clk_level(True)
         self._connected = False
 
     def handshake(self, reset_first: bool = True) -> bool:
         if reset_first:
+            if self.io.read_miso() != 0:
+                self.io.set_clk(False)
+                self.io.sleep_s(RESYNC_WAIT_S)
             self.send_exit_to_uart()
             self.io.sleep_s(self.handshake_settle_s)
         for _ in range(self.max_handshake_attempts):
@@ -644,10 +690,9 @@ class Sync2wHostEngine:
             )
             if not tx_ok:
                 self.io.sleep_s(0.01); continue
-            self.io.sleep_s(self.handshake_settle_s)
+            self.io.sleep_s(0.010)
             self.io.set_clk(False)
-            self.io._note_clk_level(False)
-            self.io.busy_wait_until_ns(self.io.now_ns() + 150_000)
+            self.io.sleep_s(0.005)
             if self.send_downlink_chunk(b"", max_retries=2):
                 self._connected = True
                 self._consecutive_bad_frames = 0
@@ -657,82 +702,9 @@ class Sync2wHostEngine:
             self.io.sleep_s(self.handshake_settle_s)
         return False
 
-    def _emit_downlink_bits(self, wire: bytes) -> Tuple[bool, bool]:
-        for byte in wire:
-            for shift in (7, 6, 5, 4, 3, 2, 1, 0):
-                bit = (byte >> shift) & 1
-                actual = self.io.emit_pulse_us(
-                    DL_BIT1_TARGET_US if bit else DL_BIT0_TARGET_US, low_gap_us=DL_BIT_LOW_GAP_US
-                )
-                if actual >= PREEMPT_RESYNC_US:
-                    self._recover_after_long_preempt(); return False, True
-                lo, hi = (DL_BIT1_SAFE_MIN_US, DL_BIT1_SAFE_MAX_US) if bit else (DL_BIT0_SAFE_MIN_US, DL_BIT0_SAFE_MAX_US)
-                if not (lo <= actual <= hi):
-                    return False, actual >= DL_EXITED_SUSPECT_US
-        return True, False
-
-    def _clock_byte_checked(self) -> Optional[int]:
-        b, dt = self.io.clock_read_byte()
-        if dt >= PREEMPT_RESYNC_US:
-            self._recover_after_long_preempt(); return None
-        if dt >= PREEMPT_CLK_WARN_US:
-            self.stats.preempt_recoveries += 1; self._emit_nak(NAK_POST_LOW_US); return None
-        return b
-
-    def _reject_uplink(self, frame_obj: Optional[UplinkFrame] = None) -> Tuple[bytes, bool, Optional[UplinkFrame]]:
-        if self._connected: self.stats.uplink_crc_retries += 1
-        self._note_bad_uplink_frame(); self._emit_nak(NAK_POST_LOW_US)
-        return b"", False, frame_obj
-
     def poll_uplink(self) -> Tuple[bytes, bool, Optional[UplinkFrame]]:
-        b0 = self._clock_byte_checked()
-        if b0 is None:
-            return b"", False, None
-        if b0 == SYNC2W_EMPTY_MAGIC:
-            self._consecutive_bad_frames = 0
-            self.stats.uplink_empty_fast += 1
-            self._emit_uplink_ack(has_data=False)
-            return b"", False, UplinkFrame(magic=0, is_empty_fast=True, crc_ok=True)
-        if b0 != SYNC2W_UPLINK_MAGIC:
-            return self._reject_uplink()
-
-        buf = bytearray(SYNC2W_FRAME_BYTES)
-        buf[0] = b0
-        for idx in range(1, 5):
-            bi = self._clock_byte_checked()
-            if bi is None:
-                return b"", False, None
-            buf[idx] = bi
-        ver, plen = (buf[1] >> 4) & 0x0F, buf[4]
-        if ver != SYNC2W_PROTO_VER or plen > SYNC2W_MAX_TX_PAYLOAD:
-            return self._reject_uplink(UplinkFrame(b0, ver, buf[1] & 0x0F, buf[2], buf[3], crc_ok=False))
-
-        wire_len = SYNC2W_MIN_UPLINK_BYTES + plen
-        for idx in range(5, wire_len):
-            bi = self._clock_byte_checked()
-            if bi is None:
-                return b"", False, None
-            buf[idx] = bi
-
-        frame = decode_uplink_frame(memoryview(buf)[:wire_len])
-        if not frame.crc_ok:
-            return self._reject_uplink(frame)
-
-        self._consecutive_bad_frames = 0
-        self._last_rx_ack_seq, self._last_flags, self._last_frame_ok = frame.rx_ack_seq, frame.flags, True
-        out_bytes, has_data = b"", len(frame.payload) > 0
-        if has_data:
-            if self._has_last_tx_seq and frame.tx_seq == self._last_tx_seq:
-                self.stats.uplink_dup_frames += 1
-            else:
-                self._has_last_tx_seq, self._last_tx_seq = True, frame.tx_seq
-                out_bytes = frame.payload
-                self.stats.uplink_data_frames += 1
-                self.stats.rx_bytes += len(out_bytes)
-        else:
-            self.stats.uplink_ack_frames += 1
-        self._emit_uplink_ack(has_data=has_data)
-        return out_bytes, bool(frame.flags & FLAG_MORE_TX), frame
+        out_b, more_tx, frame, _, _ = self._run_cycle(has_dl=False)
+        return out_b, more_tx, frame
 
     def send_downlink_chunk(
         self,
@@ -741,73 +713,44 @@ class Sync2wHostEngine:
         max_retries: int = 8,
     ) -> bool:
         if len(payload) > SYNC2W_MAX_DL_PAYLOAD:
-            raise ValueError("chunk exceeds 64 bytes")
-        dl_seq, wire = self._next_dl_seq, encode_downlink_frame(self._next_dl_seq, payload)
+            raise ValueError(f"chunk exceeds {SYNC2W_MAX_DL_PAYLOAD} bytes")
+        dl_seq = self._next_dl_seq
         self.last_chunk_saw_peer = False
         err_attempt, rx_full_waits = 0, 0
 
         while err_attempt < max_retries:
-            enter_dt = self._ctrl_pulse(ENTER_DL_TARGET_US, ENTER_DL_POST_LOW_US)
-            if enter_dt >= PREEMPT_RESYNC_US:
-                self._recover_after_long_preempt(); self.stats.downlink_retries += 1; err_attempt += 1; continue
-            if not (ENTER_DL_SAFE_MIN_US <= enter_dt <= ENTER_DL_SAFE_MAX_US):
-                self._emit_nak(NAK_POST_LOW_US); self.stats.downlink_retries += 1; err_attempt += 1; continue
-
-            bits_sent, left_dl, resynced_long = False, False, False
-            for _ in range(12):
-                pre_rec = self.stats.preempt_recoveries
-                ok, exited_dl = self._emit_downlink_bits(wire)
-                if ok:
-                    bits_sent = True; break
-                if exited_dl:
-                    left_dl, resynced_long = True, (self.stats.preempt_recoveries > pre_rec); break
-                self.stats.downlink_restarts += 1
-                rst_dt = self._ctrl_pulse(ENTER_DL_TARGET_US, ENTER_DL_POST_LOW_US)
-                if rst_dt >= PREEMPT_RESYNC_US:
-                    self._recover_after_long_preempt(); left_dl = resynced_long = True; break
-                if not (ENTER_DL_SAFE_MIN_US <= rst_dt <= ENTER_DL_SAFE_MAX_US):
-                    left_dl = True; break
-
-            if bits_sent:
-                self._emit_checked_ctrl(COMMIT_TARGET_US, COMMIT_POST_LOW_US, COMMIT_SAFE_MIN_US, COMMIT_SAFE_MAX_US)
-            elif not left_dl:
-                self._emit_nak(NAK_POST_LOW_US); self.stats.downlink_retries += 1; err_attempt += 1; continue
-            elif not resynced_long:
-                self._emit_nak(NAK_POST_LOW_US)
-
-            backed_off_rx_full = False
-            for _ in range(3):
-                rx_chunk, _, frame = self.poll_uplink()
-                if rx_chunk and on_uplink is not None:
-                    on_uplink(rx_chunk)
-                if frame is not None and frame.crc_ok:
-                    self.last_chunk_saw_peer = True
-                    if not frame.is_empty_fast:
-                        if frame.rx_ack_seq == dl_seq and not (frame.flags & FLAG_DL_ERR):
-                            self._next_dl_seq = (dl_seq + 1) & 0xFF
-                            self.stats.downlink_frames_ok += 1
-                            self.stats.tx_bytes += len(payload)
-                            return True
-                        if (
-                            (frame.flags & FLAG_RX_FULL)
-                            and not (frame.flags & FLAG_DL_ERR)
-                            and rx_full_waits < MAX_RX_FULL_WAITS
-                        ):
-                            rx_full_waits += 1
-                            backed_off_rx_full = True
-                            self.io.sleep_s(0.004)
-                            rx_c2, _, f2 = self.poll_uplink()
-                            if rx_c2 and on_uplink is not None:
-                                on_uplink(rx_c2)
-                            if f2 is not None and f2.crc_ok:
-                                self.last_chunk_saw_peer = True
-                        break
-            if backed_off_rx_full:
+            rx1, _, f1, dl_sent, dl_rx_full = self._run_cycle(has_dl=True, dl_seq=dl_seq, dl_payload=payload)
+            if rx1 and on_uplink is not None:
+                on_uplink(rx1)
+            if f1 is not None and f1.crc_ok:
+                self.last_chunk_saw_peer = True
+            if dl_rx_full:
+                if rx_full_waits < MAX_RX_FULL_WAITS:
+                    rx_full_waits += 1
+                    self.io.sleep_s(0.004)
+                    continue
+                return False
+            if not dl_sent:
+                err_attempt += 1
+                self.stats.downlink_retries += 1
                 continue
+
+            rx2, _, f2 = self.poll_uplink()
+            if rx2 and on_uplink is not None:
+                on_uplink(rx2)
+            if f2 is not None and f2.crc_ok:
+                self.last_chunk_saw_peer = True
+                if f2.rx_ack_seq == dl_seq and not (f2.flags & FLAG_DL_ERR):
+                    self._next_dl_seq = (dl_seq + 1) & 0xFF
+                    self.stats.downlink_frames_ok += 1
+                    self.stats.tx_bytes += len(payload)
+                    return True
+                if (f2.flags & FLAG_RX_FULL) and not (f2.flags & FLAG_DL_ERR) and rx_full_waits < MAX_RX_FULL_WAITS:
+                    rx_full_waits += 1
+                    self.io.sleep_s(0.004)
+                    continue
             err_attempt += 1
             self.stats.downlink_retries += 1
-            if err_attempt >= 3:
-                self.io.sleep_s(0.001)
         return False
 
     def send_downlink_progress(
@@ -1079,13 +1022,13 @@ def _apply_linux_tuning_py(cpu: Optional[int], rt_prio: int, log: logging.Logger
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="SYNC-2W v3 /run/ttySCOUT0 POSIX PTY bridge for CardputerZero")
+    p = argparse.ArgumentParser(description="SYNC-2W v4 /run/ttySCOUT0 POSIX PTY bridge for CardputerZero")
     p.add_argument("--backend", choices=("auto", "python", "c"), default="auto")
     p.add_argument("--pty", default="/run/ttySCOUT0")
     p.add_argument("--clk-pin", type=int, default=DEFAULT_CLK_PIN)
     p.add_argument("--miso-pin", type=int, default=DEFAULT_MISO_PIN)
     p.add_argument("--gpiomem", default="/dev/gpiomem")
-    p.add_argument("--half-period-ns", type=int, default=500)
+    p.add_argument("--half-period-ns", type=int, default=400)
     p.add_argument("--clk-half-nops", type=int, default=1)
     p.add_argument("--idle-sleep-ms", type=float, default=2.0)
     p.add_argument("--cpu", type=int, default=None)

@@ -156,7 +156,7 @@ def audit_rv32imc_elf_iram_callgraph(elf_path: pathlib.Path) -> tuple[bool, str]
                     func_syms.append((st_value & ~1, st_size, sname, sec_name))
                     if sname == "gpio_intr_service":
                         root_gpio_service = st_value & ~1
-                    elif "Esp32C5Hal" in sname and "onSync2wClkEdgeIsr" in sname:
+                    elif "Esp32C5Hal" in sname and "onSync2wPcntIsr" in sname:
                         root_sync2w_isr = st_value & ~1
                     elif sname == "systimer_ticks_to_us":
                         root_systimer_us = st_value & ~1
@@ -164,8 +164,7 @@ def audit_rv32imc_elf_iram_callgraph(elf_path: pathlib.Path) -> tuple[bool, str]
     missing_roots = [
         rname
         for rname, rval in (
-            ("gpio_intr_service", root_gpio_service),
-            ("Esp32C5Hal::onSync2wClkEdgeIsr", root_sync2w_isr),
+            ("Esp32C5Hal::onSync2wPcntIsr", root_sync2w_isr),
             ("systimer_ticks_to_us", root_systimer_us),
         )
         if rval is None
@@ -195,16 +194,15 @@ def audit_rv32imc_elf_iram_callgraph(elf_path: pathlib.Path) -> tuple[bool, str]
                     return (faddr, naddr - faddr, fname, fsec)
         return None
 
-    assert root_gpio_service is not None
     assert root_sync2w_isr is not None
     assert root_systimer_us is not None
-    queue: collections.deque[tuple[int, str]] = collections.deque(
-        [
-            (root_gpio_service, "root:gpio_intr_service"),
-            (root_sync2w_isr, "root:onSync2wClkEdgeIsr"),
-            (root_systimer_us, "root:systimer_ticks_to_us"),
-        ]
-    )
+    root_entries: list[tuple[int, str]] = [
+        (root_sync2w_isr, "root:onSync2wPcntIsr"),
+        (root_systimer_us, "root:systimer_ticks_to_us"),
+    ]
+    if root_gpio_service is not None:
+        root_entries.append((root_gpio_service, "root:gpio_intr_service"))
+    queue: collections.deque[tuple[int, str]] = collections.deque(root_entries)
     visited_funcs: set[int] = set()
     visited_rom: set[int] = set()
     violations: list[str] = []
