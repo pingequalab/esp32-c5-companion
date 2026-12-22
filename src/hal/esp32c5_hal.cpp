@@ -1459,7 +1459,13 @@ bool Esp32C5Hal::enterSync2w() {
   portEXIT_CRITICAL(&sync2w_mux_);
 
   sync2w_isr_attached_ = false;
-  esp_err_t isr_err = gpio_install_isr_service(ESP_INTR_FLAG_IRAM);
+  // Verified against esp32c5-libs 3.3.12 (esp_intr_alloc.h:45, rv_utils.h:71,
+  // interrupt_clic.h:25,114, soc_caps.h:162-166): ESP32-C5 CLIC supports 32 flexible
+  // vectors with HW nesting; LEVEL3 is the highest C-handler LOWMED level and is
+  // strictly masked by portENTER_CRITICAL(&sync2w_mux_) (RVHAL_EXCM_LEVEL=4 ->
+  // MINTTHRESH=CLIC_INT_THRESH(3)=0x7F), allowing SYNC-2W CLK edges to preempt
+  // Level 1/2 BLE/WiFi/Coex/SysTimer ISRs safely while remaining in IRAM.
+  esp_err_t isr_err = gpio_install_isr_service(ESP_INTR_FLAG_IRAM | ESP_INTR_FLAG_LEVEL3);
   if (isr_err != ESP_OK && isr_err != ESP_ERR_INVALID_STATE) {
     storeSync2wActive(true);
     exitSync2w();
