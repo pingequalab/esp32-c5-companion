@@ -1327,24 +1327,33 @@ void IRAM_ATTR Esp32C5Hal::forceTxPinHiZIsr() {
   gpio_ll_input_enable(&GPIO, static_cast<uint32_t>(C5C_UART1_TX_PIN));
 }
 
-void IRAM_ATTR Esp32C5Hal::reloadGpspi2FrameIsr(const uint8_t frame[kC5cSync2wFrameBytes]) {
+void IRAM_ATTR Esp32C5Hal::reloadGpspi2FrameIsr(const uint8_t* frame, size_t wire_len) {
   // Verified against esp32c5-libs 3.3.12:
   // soc/gpio_pins.h:13-14 (CONST_ONE=0x40, CONST_ZERO=0x60),
   // soc/gpio_sig_map.h:100-110 (FSPICLK=56, FSPIQ=57, FSPICS0=61),
   // hal/spi_ll.h:287-330,433-441 (slave_reset + cpu_tx_fifo_reset + data_buf[0..15] + user_start)
   esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ONE_INPUT, FSPICS0_IN_IDX, false);
   spi_ll_slave_reset(&GPSPI2);
-  for (size_t w = 0U; w < 16U; ++w) {
+  size_t valid_words = (wire_len + 3U) >> 2U;
+  if (valid_words == 0U) {
+    valid_words = 1U;
+  } else if (valid_words > 16U) {
+    valid_words = 16U;
+  }
+  for (size_t w = 0U; w < valid_words; ++w) {
     const size_t base = w * 4U;
-    const uint32_t word =
-        static_cast<uint32_t>(frame[base + 0U]) |
-        (static_cast<uint32_t>(frame[base + 1U]) << 8U) |
-        (static_cast<uint32_t>(frame[base + 2U]) << 16U) |
-        (static_cast<uint32_t>(frame[base + 3U]) << 24U);
+    uint32_t word = 0U;
+    if (base < wire_len) word |= static_cast<uint32_t>(frame[base]);
+    if ((base + 1U) < wire_len) word |= (static_cast<uint32_t>(frame[base + 1U]) << 8U);
+    if ((base + 2U) < wire_len) word |= (static_cast<uint32_t>(frame[base + 2U]) << 16U);
+    if ((base + 3U) < wire_len) word |= (static_cast<uint32_t>(frame[base + 3U]) << 24U);
     GPSPI2.data_buf[w].buf = word;
   }
-  // Reset CPU TX AFIFO AFTER writing W0..W15 so the 16-byte buf_tx_afifo pre-fetches
-  // the newly written frame header rather than stale W0..W3 words from the previous frame.
+  for (size_t w = valid_words; w < 4U; ++w) {
+    GPSPI2.data_buf[w].buf = 0U;
+  }
+  // Reset CPU TX AFIFO AFTER writing data_buf[0..valid_words-1] (padded to >=16B W0..W3) so
+  // buf_tx_afifo pre-fetches the newly written header rather than stale words from the prior frame.
   spi_ll_cpu_tx_fifo_reset(&GPSPI2);
   spi_ll_clear_int_stat(&GPSPI2);
   spi_ll_user_start(&GPSPI2);
@@ -1362,7 +1371,8 @@ void IRAM_ATTR Esp32C5Hal::onSync2wClkEdgeIsr(void* arg) {
   portENTER_CRITICAL_ISR(&self->sync2w_mux_);
   const Sync2wEdgeAction act = self->sync2w_codec_.onClockEdgeIsr(level_high, now_us);
   if (act == Sync2wEdgeAction::ReloadTxFrame) {
-    reloadGpspi2FrameIsr(self->sync2w_codec_.activeTxFrame());
+    reloadGpspi2FrameIsr(self->sync2w_codec_.activeTxFrame(),
+                         self->sync2w_codec_.activeTxWireLen());
   } else if (act == Sync2wEdgeAction::EnterDownlink) {
     parkGpspi2VirtualCsIsr();
   } else if (act == Sync2wEdgeAction::ExitToUart) {
@@ -1445,7 +1455,7 @@ bool Esp32C5Hal::enterSync2w() {
   const uint64_t now_us = static_cast<uint64_t>(esp_timer_get_time());
   portENTER_CRITICAL(&sync2w_mux_);
   sync2w_codec_.reset(now_us);
-  reloadGpspi2FrameIsr(sync2w_codec_.activeTxFrame());
+  reloadGpspi2FrameIsr(sync2w_codec_.activeTxFrame(), sync2w_codec_.activeTxWireLen());
   portEXIT_CRITICAL(&sync2w_mux_);
 
   sync2w_isr_attached_ = false;

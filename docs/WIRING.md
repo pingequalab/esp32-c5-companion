@@ -55,20 +55,20 @@ The Cardputer-ADV top 14-pin `EXT` header shares several GPIOs across Wi-Fi comp
 
 CardputerZero's top 14-pin header exposes only **one** hardware UART on `EXT #12/#14` (`Pi GPIO14/15`, `/dev/serial0`), which is typically dedicated to an NMEA GNSS receiver (`115200 8N1`). `EXT #13/#5` (`Pi GPIO7/22`) have no hardware UART mux, and firmware software UART (`rpi-fw-uart` `/dev/ttyRFU0`) is capped at `<= 420 B/s` while conflicting with onboard audio.
 
-### Option A — Cable-Free Top-Header `SYNC-2W v2` (`host/rpi_sync2w`)
+### Option A — Cable-Free Top-Header `SYNC-2W v3` (`host/rpi_sync2w`)
 
-Use the MIT-licensed `SYNC-2W v2` host bridge in `host/rpi_sync2w/` directly over the top 14-pin header with **zero external USB cable** and **no audio/kernel lock**:
+Use the MIT-licensed `SYNC-2W v3` host bridge in `host/rpi_sync2w/` directly over the top 14-pin header with **zero external USB cable** and **no audio/kernel lock**:
 
 1. **Top 14-Pin Header**:
    - `EXT #6` (`5VOUT`) + `EXT #4` (`GND`): Powers `Scout Cap v1.0` (`ext_5v_out = 1`).
    - `EXT #12/#14` (`BCM14/15`, `/dev/serial0 @ 115200 8N1`): Independent hardware LNA GNSS UART (100% concurrent).
-   - `EXT #13` (`BCM7` → C5 `GPIO6`) + `EXT #5` (`BCM22` ← C5 `GPIO7`): Upgrades on demand from `115200 8N1 QUIET_HIZ` via `#SYNC2W,1*7F` to `GPSPI2` non-DMA 64-byte synchronous uplink (`ver=2`, ISR-only FIFO reload, dual-pulse `ACK_DATA`, 3-pulse `EXIT_TO_UART`, single `>= 3 ms` preemption lossless `RESYNC`) + relaxed PWM downlink (`2..22 / 26..115 µs`), exposed as `/run/ttySCOUT0`.
+   - `EXT #13` (`BCM7` → C5 `GPIO6`) + `EXT #5` (`BCM22` ← C5 `GPIO7`): Upgrades on demand from `115200 8N1 QUIET_HIZ` via `#SYNC2W,1*7F` to `GPSPI2` non-DMA synchronous uplink (`ver=3`, `7..64 B` variable-length early-stop framing with trailing CRC16, `12 µs` pre-control low guard, dual-pulse `ACK_DATA`, 3-pulse `EXIT_TO_UART`, single `>= 3 ms` preemption lossless `RESYNC`) + orthogonal PWM downlink (`2..22 / 26..115 µs`, `32 B` chunks), exposed as `/run/ttySCOUT0`.
 2. **Pre-Flight Safety Guards (Built In)**:
    - Keep `ext_usb_gpio_fun = 0` (`/sys/class/leds/ext_usb_gpio_fun/brightness`) and disable `dtoverlay=rpi-fw-uart` so VPU does not contend with ARM on `BCM7`.
    - `BCM23` (`EXT #3`) is enforced as **`INPUT`** at all times (`C-01`, never driven).
-3. **Dual Backends (Baseline CardputerZero `Linux 6.18.39+rpt-rpi-v8` Non-RT Desktop HIL @ `SYNC-2W v1 d963774`; `v2` HIL Re-Bench Pending)**:
-   - Single-file C accelerator (**recommended**): `host/rpi_sync2w/sync2w_fast.c` at `333 kHz` (`--half-period-ns 1500`) — `SYNC-2W v1 @ d963774` baseline measured **`12.90 KB/s`** half-duplex `#HELLO` burst (**`30.7×`** `rpi-fw-uart`'s `<= 420 B/s` cap; pure unidirectional uplink `@W/@B` streams run higher), **`0` frame errors**, **`0` dropped lines**, **60 s concurrent 2.4G/5G Wi-Fi + passive BLE + `/dev/serial0` GNSS zero errors**, and **`3.30%` single-core CPU** (`SYNC-2W v2` adds dual-pulse `ACK_DATA` and lossless `RESYNC`; live `v2` HIL re-bench pending).
-   - Zero-compile pure Python `mmap("/dev/gpiomem")` fallback: `host/rpi_sync2w/scout_sync2w.py --backend python` — `SYNC-2W v1 @ d963774` baseline measured `5.99–7.54 KB/s` (`>= 14×` `rpi-fw-uart`); `SYNC-2W v2` adds lossless in-session `RESYNC` across `>= 3 ms` non-RT Linux scheduling preemptions (live `v2` HIL re-bench pending).
+3. **Dual Backends (`SYNC-2W v3` Gates + Prior CardputerZero `Linux 6.18.39+rpt-rpi-v8` Non-RT Desktop `v2 @ 333 kHz` Baseline)**:
+   - Single-file C accelerator (**recommended**): `host/rpi_sync2w/sync2w_fast.c` at **`1 MHz` (`--half-period-ns 500`, optional `--rt` / `--cpu 3`)** — `SYNC-2W v2 @ 333 kHz` measured **`13.37 KB/s`** half-duplex `#HELLO` (`3.88%` CPU, `0` frame errors, `0` dropped lines, 60 s Wi-Fi+BLE+GNSS `handshakes=1`); `SYNC-2W v3` sets HIL gates at **`>= 26.0 KB/s`** half-duplex and **`>= 50.0 KB/s`** pure unidirectional (`uni_kbps`; live `v3` HIL re-bench pending).
+   - Zero-compile pure Python `mmap("/dev/gpiomem")` fallback: `host/rpi_sync2w/scout_sync2w.py --backend python` — `SYNC-2W v2` measured **`8.26 KB/s`** (`5.86%` CPU, `handshakes=1` across `596` preemptions); `SYNC-2W v3` unrolls `nops=1` register reads and sets HIL gate at **`>= 12.0 KB/s`** (live `v3` HIL re-bench pending).
 
 ### Option B — Full-Speed USB-C Data + Top-Header Power/GNSS (~92 KB/s)
 

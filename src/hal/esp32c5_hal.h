@@ -144,7 +144,7 @@ class Esp32C5Hal : public IRadioHal,
   static void onBleSync(void);
   static void bleHostTask(void* param);
   static void onSync2wClkEdgeIsr(void* arg);
-  static void reloadGpspi2FrameIsr(const uint8_t frame[kC5cSync2wFrameBytes]);
+  static void reloadGpspi2FrameIsr(const uint8_t* frame, size_t wire_len);
   static void parkGpspi2VirtualCsIsr();
   static void forceTxPinHiZIsr();
   __attribute__((always_inline)) inline bool loadSync2wActive() const {
@@ -196,7 +196,7 @@ class Esp32C5Hal : public IRadioHal,
   bool     usb_stall_active_;
   uint32_t usb_stall_until_ms_;
 
-  // Protocol-agnostic SYNC-2W v2 GPSPI2 non-DMA 64B zero-heap transport state.
+  // Protocol-agnostic SYNC-2W v3 GPSPI2 non-DMA variable-length zero-heap transport state.
   // sync2w_active_ uses 4B-aligned volatile uint32_t + inline GCC __atomic_* builtins so
   // -Os never emits an out-of-line .flash.text std::atomic<bool>::load call inside GPIO ISR.
   portMUX_TYPE                 sync2w_mux_;

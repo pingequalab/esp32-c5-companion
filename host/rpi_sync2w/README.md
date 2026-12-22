@@ -1,22 +1,24 @@
-# SYNC-2W v2 Raspberry Pi / CardputerZero Host Bridge (`host/rpi_sync2w`)
+# SYNC-2W v3 Raspberry Pi / CardputerZero Host Bridge (`host/rpi_sync2w`)
 
 MIT-licensed, zero-dependency host bridge that turns the two bare top-header GPIOs on **CardputerZero** (`BCM7` / `BCM22`) into a transparent, high-throughput POSIX virtual serial port (`/run/ttySCOUT0`) for **`Scout Cap v1.0`** running `esp32-c5-companion` — with **no external USB cable**, **no kernel-version lock**, and **no need to disable Raspberry Pi audio (`dtparam=audio=off`)**.
 
-## Why SYNC-2W v2?
+## Why SYNC-2W v3?
 
 On CardputerZero's 14-pin top header:
 - `EXT #12/#14` (`BCM14/15`, `/dev/serial0`) is the only hardware UART and is dedicated to the onboard LNA GNSS receiver (`115200 8N1`).
 - `EXT #13/#5` (`BCM7/22`) connects to ESP32-C5 `GPIO6/GPIO7` and has no hardware UART mux.
 - Using `rpi-fw-uart` (`/dev/ttyRFU0`) caps payload throughput at `<= 420 B/s` (32-slot VPU RX ring polled every 50 ms) and conflicts with onboard audio.
 
-`SYNC-2W v2` keeps `Scout Cap v1.0` in standard `115200 8N1 UART1 + QUIET_HIZ` at boot (100% compatible with Cardputer-ADV), then upgrades the link on demand via `#SYNC2W,1*7F` to a synchronous half-duplex transport backed by ESP32-C5's hardware `GPSPI2` non-DMA 64-byte slave engine and a pure-IRAM edge state machine (`ver=2` version-mismatch guard, ISR-only synchronous FIFO loading for zero shift tearing, dual-pulse `ACK_DATA` with `15..250 µs` gap, 3-pulse `EXIT_TO_UART` so single `>= 3 ms` Linux scheduling preemptions trigger lossless `RESYNC` instead of disconnecting, and relaxed `2..22 / 26..115 µs` downlink PWM windows):
+`SYNC-2W v3` keeps `Scout Cap v1.0` in standard `115200 8N1 UART1 + QUIET_HIZ` at boot (100% compatible with Cardputer-ADV), then upgrades the link on demand via `#SYNC2W,1*7F` to a synchronous half-duplex transport backed by ESP32-C5's hardware `GPSPI2` non-DMA 64-byte slave engine and a pure-IRAM edge state machine:
+- **Variable-Length Early-Stop Framing (`ver=3`)**: 1-byte `0x00` empty fast-path, 5-byte header early-stop on bad `ver`/`plen`, and compact `7 + plen` (`7..64 B`) reads with trailing `CRC16(frame, 5 + plen)` (ACK-only frames clock 7 B instead of 64 B).
+- **12 µs Pre-Control Low Guard (`PRE_CTRL_LOW_US = 12`)**: Guarantees `CLK` stays `LOW >= 12 µs` after the final SPI bit before raising any control pulse, preventing `< 3.5 µs` ISR `dirty_pulse_` coalescing at `1 MHz` (`--half-period-ns 500`).
+- **Orthogonal Tight Pulse Windows & `32 B` Downlink Chunks**: `CLK < 55 µs` (`warn=48`), `ACK 95 µs` (`75..240 µs`, dual-pulse `ACK_DATA` `20 µs` gap inside `12..250 µs`), `COMMIT 180 µs` (`160..340 µs`), `ENTER_DL 460 µs` (`380..650 µs`), `NAK 1000 µs` (`800..1500 µs`), relaxed downlink PWM `6 / 34 µs` (`2..22 / 26..115 µs`, `8 µs` gap), `32 B` downlink chunking, 3-pulse `EXIT_TO_UART`, and single `>= 3 ms` lossless `RESYNC`.
+- **Optional Linux Scheduling & Unidirectional Telemetry**: Optional CPU core affinity (`--cpu N`, defaults to highest online core; `-1` disables) and best-effort `SCHED_FIFO` (`--rt` / `--rt-prio N`, non-fatal `SCHED_OTHER` fallback on `EPERM`), plus pure unidirectional burst telemetry (`uni_kbps` across `>= 6` frames / `>= 300 B`).
 
-| Backend | Build Step | Measured Payload (`SYNC-2W v2`, Non-RT Desktop CardputerZero HIL) | Host CPU | Dependencies |
-| :--- | :--- | :---: | :---: | :--- |
-| **Single-File C (`333 kHz`, recommended)** (`sync2w_fast.c` / `--backend c`) | 1 `cc` command | **`13.37 KB/s`** half-duplex `#HELLO` burst (**`31.8×`** `rpi-fw-uart`, `2,616` frames `0` bad frames, `0` timeouts, `0` `crc_retry` across 2,773 burst frames; pure unidirectional uplink `@W/@B` runs higher) | **`3.88%`** | Pure POSIX `libc` only |
-| **Pure Python `mmap`** (`scout_sync2w.py --backend python`) | Zero build | **`8.26 KB/s`** half-duplex `#HELLO` burst (**`19.7×`** `rpi-fw-uart`, `1,620` frames `0` bad frames, `0` timeouts; 60s Wi-Fi+BLE+GNSS+Hub soak `0` drops, `handshakes=1` across `596` OS preemptions) | **`5.86%`** | Python 3.9+ stdlib only |
-
-> **Honest Hardware Notes**: Numbers above were captured with **`SYNC-2W v2` (`SPI Mode 1`, `ver=2`, dual-pulse `ACK_DATA`, 3-pulse `EXIT_TO_UART`, lossless `RESYNC`, online `RX_FULL` backpressure pacing)** on a real **CardputerZero** (`Linux 6.18.39+rpt-rpi-v8 aarch64`, standard **non-RT desktop** kernel) with `Scout Cap v1.0` seated on the top 14-pin header and `/dev/serial0` GNSS active concurrently (C `333 kHz` 60s soak: `126` `@W` / `22` 2.4G + `24` 5G BSSIDs, `146` `@B` / `36` uniq, `1,312` valid NMEA sentences, `min_free_heap=42,188 B`, 2nd `#START` BLE re-entry `@W=59 / @B=72`, `0` bad frames / `0` dropped lines / `0` checksum errors / `handshakes=1` across `23` preemptions, with only `7` CRC-recovered retries during active RF concurrency; Python `mmap` 60s soak: `84` `@W`, `115` `@B`, `1,328` NMEA, `0` errors / `0` drops, `handshakes=1` across `596` preemptions). Both backends passed 3-pulse `EXIT_TO_UART` clean reconnect with zero power-cycle (`crc_retry=0`). `#HELLO` interleaves downlink PWM commands on every round-trip, so pure unidirectional uplink (`@W/@B`) delivers higher throughput. **`333 kHz` (`--half-period-ns 1500`)** remains the optimal sweet spot.
+| Backend | Build Step | Default Clock /HIL Gate (`SYNC-2W v3`) | Prior `SYNC-2W v2 @ 333 kHz` CardputerZero HIL Baseline | Dependencies |
+| :--- | :--- | :--- | :--- | :--- |
+| **Single-File C** (`sync2w_fast.c` / `--backend c`) | 1 `cc` command | **`1 MHz`** (`--half-period-ns 500`); HIL gate **`>= 26.0 KB/s`** half-duplex / **`>= 50.0 KB/s`** pure unidirectional (`v3` live HIL re-bench pending) | `13.37 KB/s` half-duplex `#HELLO` (`3.88%` CPU, `0` bad frames, `handshakes=1`) | Pure POSIX `libc` only |
+| **Pure Python `mmap`** (`scout_sync2w.py --backend python`) | Zero build | Unrolled `mmap("/dev/gpiomem")` (`nops=1`); HIL gate **`>= 12.0 KB/s`** (`v3` live HIL re-bench pending) | `8.26 KB/s` half-duplex `#HELLO` (`5.86%` CPU, `0` bad frames, `handshakes=1`) | Python 3.9+ stdlib only |
 
 All 5 coexisting protocols (`Quartermaster v1`, `C5+`, `Evil`, `M5PORKCHOP`, `Marauder-Lite`) pass through `/run/ttySCOUT0` transparently.
 
@@ -34,52 +36,35 @@ All 5 coexisting protocols (`Quartermaster v1`, `C5+`, `Evil`, `M5PORKCHOP`, `Ma
 ### Built-in Pre-Flight Safety Guards
 
 Both Python and C backends refuse to touch GPIO unless all guards pass:
-1. **`rpi-fw-uart` / `/dev/ttyRFU0` VPU Conflict Guard**: Scans `/dev/ttyRFU*`, `/proc/device-tree` (`rpi-fw-uart` / `fw-uart` nodes without `status="disabled"`), `/proc/modules`, and `/sys/bus/platform/drivers/rpi-fw-uart`. If active and `--unload-rfu` is not passed, startup aborts immediately to prevent ARM vs. VPU dual-core contention on `BCM7`. Passing `--unload-rfu` attempts `unbind` + `rmmod` and **re-scans**; if VPU still owns the pins, startup still aborts and instructs removing `dtoverlay=rpi-fw-uart` from `/boot/firmware/config.txt` and rebooting.
-2. **`ext_usb_gpio_fun == 0` Guard**: Reads `/sys/class/leds/ext_usb_gpio_fun/brightness`. If non-zero (top-header `USB4` mux active), startup aborts unless `--enforce-ext-usb-zero` is passed to write and verify `0`.
-3. **`BCM23 = INPUT` (`C-01`) Enforcement**: Rejects `BCM23` as `--clk-pin` or `--miso-pin`, verifies `GPFSEL2[11:9] == 0b000` upon `mmap("/dev/gpiomem")` (correcting it to `INPUT` if dirty), and restricts `GPSET0`/`GPCLR0` writes to `1 << clk_pin`.
+1. **`rpi-fw-uart` / `/dev/ttyRFU0` VPU Conflict Guard**: Scans `/dev/ttyRFU*`, `/proc/device-tree`, `/proc/modules`, and `/sys/bus/platform/drivers/rpi-fw-uart`. Passing `--unload-rfu` attempts `unbind` + `rmmod` and re-scans (fail-closed).
+2. **`ext_usb_gpio_fun == 0` Guard**: Reads `/sys/class/leds/ext_usb_gpio_fun/brightness` (fail-closed if non-zero or unreadable unless `--enforce-ext-usb-zero` writes and verifies `0`).
+3. **`BCM23 = INPUT` (`C-01`) Enforcement**: Rejects `BCM23` as `--clk-pin` or `--miso-pin`, enforces `GPFSEL2[11:9] == 0b000` upon `mmap("/dev/gpiomem")`, and restricts `GPSET0`/`GPCLR0` writes to `1 << clk_pin`.
 
 ---
 
 ## Quick Start on CardputerZero
 
-Ensure your user is in the `gpio` group (or run with `sudo`) and enable top-header 5V if not already on:
-
 ```bash
 echo 0 | sudo tee /sys/class/leds/ext_usb_gpio_fun/brightness
 echo 1 | sudo tee /sys/class/leds/ext_5v_out/brightness
-```
 
-### 1. Pre-flight Check (Read-Only)
-
-```bash
+# 1. Pre-flight check (read-only)
 python3 /path/to/esp32-c5-companion/host/rpi_sync2w/scout_sync2w.py --check-only
-```
 
-### 2. Zero-Compile Pure Python `mmap` Backend
-
-```bash
-sudo python3 /path/to/esp32-c5-companion/host/rpi_sync2w/scout_sync2w.py \
-  --backend python --pty /run/ttySCOUT0
-```
-
-### 3. Single-File C Accelerator Backend (Recommended: `333 kHz`, `13.37 KB/s` / `3.88%` CPU on `SYNC-2W v2`)
-
-```bash
+# 2. Build & self-test single-file C accelerator (recommended: 1 MHz default)
 cc -O2 -Wall -Wextra -Werror \
   /path/to/esp32-c5-companion/host/rpi_sync2w/sync2w_fast.c \
   -o /path/to/esp32-c5-companion/host/rpi_sync2w/sync2w_fast
-
-# Verify offline codec & C-01 guards
 /path/to/esp32-c5-companion/host/rpi_sync2w/sync2w_fast --self-test
 
-# Launch C daemon directly (or via scout_sync2w.py --backend c)
-sudo /path/to/esp32-c5-companion/host/rpi_sync2w/sync2w_fast \
-  --pty /run/ttySCOUT0 --half-period-ns 1500
-```
+# 3. Launch C daemon (default --half-period-ns 500; optional --rt / --cpu 3)
+sudo /path/to/esp32-c5-companion/host/rpi_sync2w/sync2w_fast --pty /run/ttySCOUT0 --rt
 
-### 4. Host Unit & Cross-Language Parity Tests (macOS / Linux)
+# 4. Or launch pure-Python mmap fallback (zero build)
+sudo python3 /path/to/esp32-c5-companion/host/rpi_sync2w/scout_sync2w.py \
+  --backend python --pty /run/ttySCOUT0
 
-```bash
+# 5. Host unit & cross-language parity tests (macOS / Linux)
 python3 -m unittest discover -s /path/to/esp32-c5-companion/host/rpi_sync2w -v
 ```
 
@@ -87,7 +72,4 @@ python3 -m unittest discover -s /path/to/esp32-c5-companion/host/rpi_sync2w -v
 
 ## Clean Exit & Recovery
 
-Sending `SIGINT` or `SIGTERM` to either backend:
-1. Emits 3 consecutive `4500 µs` (`>= 3000 µs`, separated by `200 µs` LOW gaps inside `40..2000 µs`) `EXIT_TO_UART` pulses on `BCM7`, causing ESP32-C5's pure-IRAM ISR to release `GPIO7` to Hi-Z within `~2 µs` and restore `115200 8N1 UART1 + QUIET_HIZ` (while single `>= 3000 µs` OS preemption stretches execute lossless in-session `RESYNC` without disconnecting).
-2. Removes `/run/ttySCOUT0` and switches `BCM7` back to `INPUT`.
-3. Even on sudden host crash, ESP32-C5's `30 s` frame heartbeat watchdog automatically restores `115200 UART1 + QUIET_HIZ`.
+Sending `SIGINT` or `SIGTERM` emits 3 consecutive `4500 µs` (`200 µs` LOW gaps) `EXIT_TO_UART` pulses on `BCM7`, restoring `115200 8N1 UART1 + QUIET_HIZ`, removing `/run/ttySCOUT0`, and releasing `BCM7` to `INPUT` (with ESP32-C5's `30 s` watchdog as crash fallback).
