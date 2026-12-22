@@ -469,6 +469,21 @@ class GpioMemTransport(GpioTransport):
         s_idx, c_idx, l_idx = REG_GPSET0, REG_GPCLR0, REG_GPLEV0
         full_bytes = nbits // 8
         out = bytearray(full_bytes)
+        if nops == 1:
+            for bi in range(full_bytes):
+                v = 0
+                for weight in (128, 64, 32, 16, 8, 4, 2, 1):
+                    regs[s_idx] = clk
+                    _ = regs[l_idx]
+                    if regs[l_idx] & miso:
+                        v |= weight
+                    regs[c_idx] = clk
+                    _ = regs[l_idx]
+                out[bi] = v
+            for _ in range(nbits - full_bytes * 8):
+                regs[s_idx] = clk; _ = regs[l_idx]
+                regs[c_idx] = clk; _ = regs[l_idx]
+            return out
         for bi in range(full_bytes):
             v = 0
             for weight in (128, 64, 32, 16, 8, 4, 2, 1):
@@ -970,7 +985,7 @@ class ScoutSync2wBridge:
                 self.log.error("SYNC-2W handshake with ESP32-C5 failed")
                 return 2
             slave_name = self.open_pty()
-            self.log.info("SYNC-2W bridge ready: %s -> %s (backend=python-mmap v3)", self.pty_symlink, slave_name)
+            self.log.info("SYNC-2W bridge ready: %s -> %s (backend=python-mmap v4)", self.pty_symlink, slave_name)
             if ready_event is not None:
                 ready_event.set()
             last_stats_t, last_rx_bytes, idle_streak = time.monotonic(), 0, 0

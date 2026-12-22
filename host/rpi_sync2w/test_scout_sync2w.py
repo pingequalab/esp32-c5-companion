@@ -46,6 +46,8 @@ class VirtualEsp32C5V4Transport(sw.GpioTransport):
         self.bcm23_fsel = 0
         self.exit_count = 0
         self.inject_bad_ul_once = False
+        self.inject_bad_grant_once = False
+        self.force_all_bad_ul = False
         self.inject_rx_full_countdown = 0
 
     def enqueue_c5_tx(self, data: bytes) -> None:
@@ -159,7 +161,9 @@ class VirtualEsp32C5V4Transport(sw.GpioTransport):
             if self._phase == 0:
                 if self._bit_idx < 504:
                     b = (self._tx_buf[self._bit_idx >> 3] >> (7 - (self._bit_idx & 7))) & 1
-                    if self.inject_bad_ul_once and self._bit_idx == 80:
+                    if self.force_all_bad_ul:
+                        b = 1
+                    elif self.inject_bad_ul_once and self._bit_idx == 80:
                         b ^= 1
                         self.inject_bad_ul_once = False
                     self._c5_sdio_val = b
@@ -205,7 +209,8 @@ class VirtualEsp32C5V4Transport(sw.GpioTransport):
                 self._grant_rx_ready = rdy
                 g0 = 0x40 | (0x20 if rdy else 0) | (self._tx_seq & 0x1F)
                 self._grant_buf[0] = g0
-                self._grant_buf[1] = (~g0) & 0xFF
+                self._grant_buf[1] = 0x00 if self.inject_bad_grant_once else ((~g0) & 0xFF)
+                self.inject_bad_grant_once = False
                 self._phase = 2
                 self._bit_idx = 0
                 self._c5_sdio_val = 0
@@ -307,6 +312,37 @@ class TestSync2wV4CodecAndGuards(unittest.TestCase):
             with self.assertRaises(sw.GuardError):
                 sw.enforce_hardware_guards(7, 22, paths=paths)
 
+            (root / "dev" / "ttyRFU0").unlink()
+            for bad_val in ("invalid\n", "1\n", "-1\n", ""):
+                (root / "ext_usb").write_text(bad_val, encoding="ascii")
+                with self.assertRaises(sw.GuardError):
+                    sw.enforce_hardware_guards(7, 22, paths=paths)
+            (root / "ext_usb").write_text("0\n", encoding="ascii")
+            rep = sw.enforce_hardware_guards(7, 22, paths=paths)
+            self.assertEqual(rep.ext_usb_gpio_fun_val, 0)
+
+            gmem = root / "fake_gpiomem"
+            init_regs = bytearray(sw.GPIOMEM_MAP_BYTES)
+            # Pre-corrupt BCM23 (GPFSEL2 bits 11:9 = 0b001 OUTPUT) to verify C-01 auto-correction
+            struct.pack_into("<I", init_regs, 2 * 4, (1 << 9) | (1 << 6))
+            gmem.write_bytes(init_regs)
+            gmt = sw.GpioMemTransport(7, 22, gpiomem_path=str(gmem))
+            gmt.setup_pins()
+            try:
+                self.assertTrue(gmt.bcm23_was_corrected)
+                self.assertEqual(gmt.read_pin_fsel(23), 0)
+                self.assertEqual(gmt.read_pin_fsel(22), 0)
+                self.assertEqual(gmt.read_pin_fsel(7), 1)
+                tok = sw.encode_token(sw.TOK_ACK_NEXT, 0x05)
+                gmt.clock_tx_bits_pretristate(tok, sw.SYNC2W_TOKEN_CLOCKS)
+                self.assertEqual(gmt.read_pin_fsel(22), 0)
+                # Re-corrupt BCM23 mid-session to verify release_pins() also restores BCM23=INPUT (C-01)
+                gmt._set_fsel(23, 1)
+            finally:
+                gmt.release_pins()
+            after_gpfsel2 = struct.unpack_from("<I", gmem.read_bytes(), 2 * 4)[0]
+            self.assertEqual((after_gpfsel2 >> 9) & 0b111, 0)
+
 
 class TestSync2wV4HostInterop(unittest.TestCase):
     def test_handshake_bidirectional_recovery_and_exit(self) -> None:
@@ -328,11 +364,21 @@ class TestSync2wV4HostInterop(unittest.TestCase):
         self.assertEqual(bytes(got), payload)
         self.assertGreaterEqual(eng.stats.uplink_crc_retries, 1)
 
-        # Downlink with RX_FULL grant backpressure
+        # Downlink with RX_FULL grant backpressure + corrupted grant byte complement recovery
         io.inject_rx_full_countdown = 5
+        io.inject_bad_grant_once = True
         cmd = b"#PLAN,2g,1,6,11,ble=1\n#CLOCK,aabbccdd,11223344\n"
         self.assertTrue(eng.send_downlink_bytes(cmd))
         self.assertEqual(io.drain_c5_rx(), cmd)
+        self.assertGreaterEqual(eng.stats.downlink_retries, 1)
+
+        # 24 consecutive bad uplink frames must drop _connected
+        io.force_all_bad_ul = True
+        for _ in range(sw.MAX_CONSECUTIVE_BAD_FRAMES):
+            eng.poll_uplink()
+        self.assertFalse(eng._connected)
+        io.force_all_bad_ul = False
+        eng._connected = True
 
         eng.send_exit_to_uart()
         self.assertEqual(io.exit_count, 1)
@@ -399,6 +445,40 @@ class TestCAcceleratorV4Parity(unittest.TestCase):
             meta = _UplinkMetaCStruct()
             self.assertEqual(lib.sync2w_decode_uplink_len(bytes(up), 63, ctypes.byref(meta)), 1)
             self.assertEqual((meta.version, meta.tx_seq, meta.rx_ack_seq, meta.payload_len), (4, 0x22, 0x5B, 4))
+
+            class _GuardPathsCStruct(ctypes.Structure):
+                _fields_ = [
+                    ("dev_dir", ctypes.c_char_p),
+                    ("dt_root", ctypes.c_char_p),
+                    ("proc_modules", ctypes.c_char_p),
+                    ("rfu_driver_dir", ctypes.c_char_p),
+                    ("ext_usb_gpio_fun", ctypes.c_char_p),
+                    ("ext_5v_out", ctypes.c_char_p),
+                ]
+
+            lib.sync2w_check_guards.argtypes = [
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.POINTER(_GuardPathsCStruct), ctypes.c_char_p, ctypes.c_size_t,
+            ]
+            lib.sync2w_check_guards.restype = ctypes.c_int
+            gdir = Path(td) / "guards"
+            (gdir / "dev").mkdir(parents=True)
+            bad_ext = gdir / "ext_usb"
+            bad_ext.write_text("corrupt\n", encoding="ascii")
+            cpaths = _GuardPathsCStruct(
+                str(gdir / "dev").encode(),
+                str(gdir / "dt").encode(),
+                str(gdir / "mods").encode(),
+                str(gdir / "drv").encode(),
+                str(bad_ext).encode(),
+                str(gdir / "ext5v").encode(),
+            )
+            ebuf = ctypes.create_string_buffer(256)
+            for bad_c in ("corrupt\n", "1\n", "-1\n", ""):
+                bad_ext.write_text(bad_c, encoding="ascii")
+                self.assertEqual(lib.sync2w_check_guards(7, 22, 0, 0, 0, ctypes.byref(cpaths), ebuf, 256), -12)
+            bad_ext.write_text("0\n", encoding="ascii")
+            self.assertEqual(lib.sync2w_check_guards(7, 22, 0, 0, 0, ctypes.byref(cpaths), ebuf, 256), 0)
 
 
 if __name__ == "__main__":

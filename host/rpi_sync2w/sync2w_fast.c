@@ -440,6 +440,7 @@ int sync2w_gpiomem_setup_buffer(volatile uint32_t* regs, int clk_pin, int miso_p
   set_pin_fsel(regs, miso_pin, 0u);
   regs[REG_GPSET0] = (1u << (uint32_t)clk_pin);
   set_pin_fsel(regs, clk_pin, 1u);
+  (void)regs[REG_GPLEV0];
   return 0;
 }
 
@@ -1179,8 +1180,15 @@ static int run_self_test(void) {
 
   uint8_t up[SYNC2W_FRAME_BYTES] = {0};
   Sync2wUplinkMetaC meta;
-  /* Zero-filled / floating-low frame MUST be rejected in v4 (no unauthenticated 0x00 fast empty) */
+  /* Zero-filled / floating-low frame AND wrong magic with valid v4+CRC MUST be rejected */
   ST_CHECK(sync2w_decode_uplink(up, &meta) == 0, "all-zero frame was not rejected in v4");
+  up[0] = 0x5Au;
+  up[1] = (SYNC2W_PROTO_VER << 4u);
+  uint16_t bmcrc = sync2w_crc16_ccitt(up, 61u);
+  up[61] = (uint8_t)(bmcrc >> 8u);
+  up[62] = (uint8_t)(bmcrc & 0xFFu);
+  ST_CHECK(sync2w_decode_uplink(up, &meta) == 0, "non-0xA5 magic frame was not rejected in v4");
+  memset(up, 0, sizeof(up));
 
   up[0] = 0xA5u;
   up[1] = (SYNC2W_PROTO_VER << 4u) | SYNC2W_FLAG_MORE_TX;
@@ -1255,8 +1263,8 @@ static int run_self_test(void) {
   Sync2wUplinkMetaC poll_meta;
   ST_CHECK(engine_poll_uplink(&veng, -1, &more_out, &poll_meta) &&
            veng.rx_count == 4u && memcmp(veng.rx_ring, "PONG", 4u) == 0 && !more_out &&
-           sim.tx_seq == 0x06u && veng.connected,
-           "closed-loop v4 505+16 uplink cycle failed");
+           sim.tx_seq == 0x06u && veng.connected && get_pin_fsel(fake_regs, 22) == 0u,
+           "closed-loop v4 505+16 uplink cycle or Pre-Tri-State release failed");
 
   /* Downlink with RX_FULL grant backpressure (rx_ready=0 for 10 cycles then succeeds) */
   veng.next_dl_seq = 0x11u;

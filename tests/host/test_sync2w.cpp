@@ -225,11 +225,21 @@ static void test_v4_codec_version_crc7_and_zero_reject() {
   assert(op == Sync2wTokenOp::ReqDlAck && seq5 == 0x19U);
   tok[1] ^= 0x04U;
   assert(!Sync2WireCodec::decodeToken(tok, &op, &seq5));
+  Sync2WireCodec::encodeToken(Sync2wTokenOp::AckNext, 0x05U, tok);
+  tok[1] = static_cast<uint8_t>(tok[1] & 0xFEU);  // Bit 15 Pre-Tri-State cleared -> MUST reject
+  assert(!Sync2WireCodec::decodeToken(tok, &op, &seq5));
 
-  // All-zero uplink MUST be rejected (prevents floating-low false empty)
+  // All-zero uplink AND non-0xA5 magic with valid v4 header + CRC16 MUST be rejected
   uint8_t zeros[kC5cSync2wFrameBytes] = {};
   Sync2wUplinkMeta m{};
   assert(!Sync2WireCodec::decodeUplinkFrame(zeros, sizeof(zeros), &m));
+  uint8_t bad_magic[kC5cSync2wFrameBytes] = {};
+  bad_magic[0] = kC5cSync2wDownlinkMagic;  // 0x5A instead of 0xA5
+  bad_magic[1] = static_cast<uint8_t>(kC5cSync2wProtoVer << 4U);
+  const uint16_t bm_crc = Sync2WireCodec::crc16Ccitt(bad_magic, 61U);
+  bad_magic[61] = static_cast<uint8_t>(bm_crc >> 8U);
+  bad_magic[62] = static_cast<uint8_t>(bm_crc & 0xFFU);
+  assert(!Sync2WireCodec::decodeUplinkFrame(bad_magic, kC5cSync2wUplinkWireBytes, &m));
 
   // Legacy versions 1..3 rejected
   for (uint8_t old_v = 1U; old_v <= 3U; ++old_v) {
@@ -246,6 +256,50 @@ static void test_v4_codec_version_crc7_and_zero_reject() {
   uint8_t dl[kC5cSync2wDownlinkWireBytes];
   const size_t n = Sync2WireCodec::encodeDownlinkFrame(0x3AU, reinterpret_cast<const uint8_t*>("ABC"), 3U, dl, sizeof(dl));
   assert(n == 63U && dl[0] == 0x5AU && dl[1] == 0x3AU && dl[2] == 3U && (dl[62] & 0x01U) == 1U);
+
+  // Direct codec guard checks: Byte 63 BUSY=0 lock, ExitToUart magic seq, wrong AckNext seq, and DL tail check
+  Sync2WireCodec c;
+  c.reset(1000ULL);
+  const uint8_t msg4[4] = {'T', 'E', 'S', 'T'};
+  assert(c.enqueueTxAtomic(msg4, sizeof(msg4)));
+  // Flush initial empty frame with AckNext(0) so active frame becomes seq=0 with 4B payload
+  uint8_t tok0[2];
+  Sync2WireCodec::encodeToken(Sync2wTokenOp::AckNext, 0U, tok0);
+  assert(c.onPcntThresholdIsr(nullptr, 1100ULL) == Sync2wPcntAction::ArmRx16);
+  assert(c.onPcntThresholdIsr(tok0, 1200ULL) == Sync2wPcntAction::ArmTx505);
+  assert(c.activeFrameHasData() && c.currentTxSeq() == 0U && c.activeTxFrame()[63] == 0x00U);
+
+  // Wrong seq_lo5 in AckNext MUST retry instead of advancing tx_seq_
+  uint8_t tok_wrong[2];
+  Sync2WireCodec::encodeToken(Sync2wTokenOp::AckNext, 0x07U, tok_wrong);
+  assert(c.onPcntThresholdIsr(nullptr, 1300ULL) == Sync2wPcntAction::ArmRx16);
+  assert(c.onPcntThresholdIsr(tok_wrong, 1400ULL) == Sync2wPcntAction::ArmTx505);
+  assert(c.currentTxSeq() == 0U && c.txFramesRetried() == 1U);
+
+  // ExitToUart with non-0x15 seq_lo5 AND explicit NackRetry MUST NOT exit or mutate tx_seq_
+  uint8_t tok_bad_exit[2];
+  Sync2WireCodec::encodeToken(Sync2wTokenOp::ExitToUart, 0x01U, tok_bad_exit);
+  assert(c.onPcntThresholdIsr(nullptr, 1500ULL) == Sync2wPcntAction::ArmRx16);
+  assert(c.onPcntThresholdIsr(tok_bad_exit, 1600ULL) == Sync2wPcntAction::ArmTx505);
+  assert(!c.isExitRequested() && c.currentTxSeq() == 0U);
+  uint8_t tok_nack[2];
+  Sync2WireCodec::encodeToken(Sync2wTokenOp::NackRetry, 0U, tok_nack);
+  assert(c.onPcntThresholdIsr(nullptr, 1620ULL) == Sync2wPcntAction::ArmRx16);
+  assert(c.onPcntThresholdIsr(tok_nack, 1640ULL) == Sync2wPcntAction::ArmTx505);
+  assert(c.currentTxSeq() == 0U);
+
+  // Corrupted downlink Byte 62 complement tail (with valid CRC16 over 0..59) MUST be rejected
+  uint8_t tok_req_dl[2];
+  Sync2WireCodec::encodeToken(Sync2wTokenOp::ReqDlAck, 0U, tok_req_dl);
+  assert(c.onPcntThresholdIsr(nullptr, 1700ULL) == Sync2wPcntAction::ArmRx16);
+  assert(c.onPcntThresholdIsr(tok_req_dl, 1800ULL) == Sync2wPcntAction::ArmTx17);
+  assert(c.activeGrantFrame()[2] == 0x00U);
+  assert(c.onPcntThresholdIsr(nullptr, 1900ULL) == Sync2wPcntAction::ArmRx504);
+  uint8_t bad_tail_dl[kC5cSync2wDownlinkWireBytes];
+  assert(Sync2WireCodec::encodeDownlinkFrame(0x11U, msg4, sizeof(msg4), bad_tail_dl, sizeof(bad_tail_dl)) == 63U);
+  bad_tail_dl[62] ^= 0x02U;
+  assert(c.onPcntThresholdIsr(bad_tail_dl, 2000ULL) == Sync2wPcntAction::ArmTx505);
+  assert(c.dlFramesErr() == 1U && !c.hasRxAckSeq() && c.rxAvailable() == 0U);
   printf("  [PASS] test_v4_codec_version_crc7_and_zero_reject\n");
 }
 
@@ -342,12 +396,14 @@ static void test_rx_full_grant_backpressure_and_intra_frame_resync() {
   }
   assert(hal.sync2w_codec_.rxFreeSpace() < kC5cSync2wMaxDlPayload);
 
-  // Next REQ_DL MUST receive rx_ready=0 in DL_GRANT and bounce cleanly to UplinkTx
+  // Next REQ_DL MUST receive rx_ready=0 in DL_GRANT and bounce cleanly to UplinkTx (without advancing rx_ack_seq)
+  const uint8_t prev_ack = hal.sync2w_codec_.lastRxAckSeq();
   Sync2wUplinkMeta m_bp{};
   bool sent_bp = true, rxf_bp = false;
   sim.runCycle(nullptr, true, sim.next_dl_seq, fill, sizeof(fill), false, &m_bp, &sent_bp, &rxf_bp);
   assert(!sent_bp && rxf_bp);
   assert(hal.sync2w_codec_.phase() == Sync2wPhase::UplinkTx);
+  assert(hal.sync2w_codec_.lastRxAckSeq() == prev_ack);
 
   // Drain RX and verify immediate recovery
   int drained = 0;
@@ -377,16 +433,21 @@ static void test_exit_token_watchdog_and_five_protocols_passthrough() {
   assert(hal.isSync2wActive());
   Sync2wV4HostSim sim(hal);
 
-  // Pass QM #HELLO over SYNC-2W v4 and receive @H back
+  // Pass all 5 coexisting protocols over SYNC-2W v4 and verify end-to-end responses
   std::vector<uint8_t> ul_bytes;
-  const char* qm_hello = "#HELLO\n";
-  assert(sim.sendDownlinkBytes(eng, reinterpret_cast<const uint8_t*>(qm_hello), strlen(qm_hello), &ul_bytes));
-  for (int i = 0; i < 6; ++i) {
+  const char* all_cmds = "#HELLO\nC5+HELLO\nPING\npork_caps\nstopscan\n";
+  assert(sim.sendDownlinkBytes(eng, reinterpret_cast<const uint8_t*>(all_cmds), strlen(all_cmds), &ul_bytes));
+  for (int i = 0; i < 16; ++i) {
     Sync2wUplinkMeta m{};
     sim.runCycle(&ul_bytes, false, 0U, nullptr, 0U, false, &m, nullptr, nullptr);
   }
   std::string out(ul_bytes.begin(), ul_bytes.end());
   assert(out.find("@H,") != std::string::npos);
+  assert(out.find("@OK\tC5P\t1.0") != std::string::npos);
+  assert(out.find("PONG") != std::string::npos);
+  assert(out.find("pork_caps|proto=1") != std::string::npos);
+  assert(out.find("Stopping") != std::string::npos || out.find("stop") != std::string::npos ||
+         out.find("Scan") != std::string::npos);
 
   // Clean EXIT_TO_UART token
   Sync2wUplinkMeta m_ex{};

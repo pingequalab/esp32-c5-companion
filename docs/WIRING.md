@@ -55,20 +55,20 @@ The Cardputer-ADV top 14-pin `EXT` header shares several GPIOs across Wi-Fi comp
 
 CardputerZero's top 14-pin header exposes only **one** hardware UART on `EXT #12/#14` (`Pi GPIO14/15`, `/dev/serial0`), which is typically dedicated to an NMEA GNSS receiver (`115200 8N1`). `EXT #13/#5` (`Pi GPIO7/22`) have no hardware UART mux, and firmware software UART (`rpi-fw-uart` `/dev/ttyRFU0`) is capped at `<= 420 B/s` while conflicting with onboard audio.
 
-### Option A — Cable-Free Top-Header `SYNC-2W v3` (`host/rpi_sync2w`)
+### Option A — Cable-Free Top-Header `SYNC-2W v4` (`host/rpi_sync2w`)
 
-Use the MIT-licensed `SYNC-2W v3` host bridge in `host/rpi_sync2w/` directly over the top 14-pin header with **zero external USB cable** and **no audio/kernel lock**:
+Use the MIT-licensed `SYNC-2W v4` hardware half-duplex host bridge in `host/rpi_sync2w/` directly over the top 14-pin header with **zero external USB cable** and **no audio/kernel lock**:
 
 1. **Top 14-Pin Header**:
    - `EXT #6` (`5VOUT`) + `EXT #4` (`GND`): Powers `Scout Cap v1.0` (`ext_5v_out = 1`).
    - `EXT #12/#14` (`BCM14/15`, `/dev/serial0 @ 115200 8N1`): Independent hardware LNA GNSS UART (100% concurrent).
-   - `EXT #13` (`BCM7` → C5 `GPIO6`) + `EXT #5` (`BCM22` ← C5 `GPIO7`): Upgrades on demand from `115200 8N1 QUIET_HIZ` via `#SYNC2W,1*7F` to `GPSPI2` non-DMA synchronous uplink (`ver=3`, `7..64 B` variable-length early-stop framing with trailing CRC16, `12 µs` pre-control low guard, dual-pulse `ACK_DATA`, 3-pulse `EXIT_TO_UART`, single `>= 3 ms` preemption lossless `RESYNC`) + orthogonal PWM downlink (`2..22 / 26..115 µs`, `32 B` chunks), exposed as `/run/ttySCOUT0`.
+   - `EXT #13` (`BCM7` → C5 `GPIO6` `CLK`) + `EXT #5` (`BCM22` ⇄ C5 `GPIO7` `SDIO`): Upgrades on demand from `115200 8N1 QUIET_HIZ` via `#SYNC2W,1*7F` to `GPSPI2` Mode 1 + Level-3 IRAM `PCNT` 4-phase hardware half-duplex (`ver=4`, `505`-clock `63 B` CRC-16 uplink + `BUSY=0`, `16`-clock `2 B` CRC-7 token, `17`-clock `2 B` `DL_GRANT` backpressure, `504`-clock `63 B` zero-prefilled downlink in `57 B` chunks, zero-contention `INPUT` pull-up turnaround with `2 µs` recheck + final-clock Pre-Tri-State, BCM2837 `REG_GPLEV0` APB write-flush barriers, and `250 ms` intra-frame stall self-healing), exposed as `/run/ttySCOUT0`.
 2. **Pre-Flight Safety Guards (Built In)**:
    - Keep `ext_usb_gpio_fun = 0` (`/sys/class/leds/ext_usb_gpio_fun/brightness`) and disable `dtoverlay=rpi-fw-uart` so VPU does not contend with ARM on `BCM7`.
    - `BCM23` (`EXT #3`) is enforced as **`INPUT`** at all times (`C-01`, never driven).
-3. **Dual Backends (Live CardputerZero `Linux 6.18.39+rpt-rpi-v8` Non-RT Desktop `SYNC-2W v3` Benchmarks)**:
-   - Single-file C accelerator (**recommended**): `host/rpi_sync2w/sync2w_fast.c` at **`1 MHz` (`--half-period-ns 500`, optional `--rt` / `--cpu N`)** — measured **`26.98 KB/s`** half-duplex `#HELLO` (`64.2×` `rpi-fw-uart`, `2.02×` `v2`) and **`54.70 KB/s`** pure unidirectional (`41.13 KB/s` application drain) at **`1.54%` CPU**, with `0` application frame errors, `0` dropped lines, and 60 s concurrent Wi-Fi + BLE + `/dev/serial0` GNSS (`1,328` NMEA, `handshakes=1`, RF-ISR `bad_b0` glitches self-healed via `1000 µs NAK`).
-   - Zero-compile pure Python `mmap("/dev/gpiomem")` fallback: `host/rpi_sync2w/scout_sync2w.py --backend python` — measured **`14.27 KB/s`** half-duplex (`34.0×` `rpi-fw-uart`, `1.73×` `v2`) and **`23.07 KB/s`** pure unidirectional (`19.00 KB/s` application drain) at **`3.35%` CPU**, with `0` application frame errors, `0` dropped lines, and `handshakes=1` across `365` non-RT preemptions + `1,344` concurrent GNSS sentences.
+3. **Dual Backends (`Linux 6.18.39+rpt-rpi-v8` CardputerZero `SYNC-2W v4` Silicon Verification)**:
+   - Single-file C accelerator (**recommended**): `host/rpi_sync2w/sync2w_fast.c` at **`1.25 MHz` (`--half-period-ns 400` default; optional `--half-period-ns 500`, `--rt` / `--cpu N`)** — hardware clock-counted framing is immune to OS scheduler jitter and ESP32-C5 NimBLE (`ble=1`) radio interrupts, achieving **`10,000 / 10,000` full-duplex frames with `0` CRC errors and `0` timeouts** (**`56.66 KB/s`** wire rate at `400 ns` / **`45.49 KB/s`** at `500 ns`) under concurrent dual-band Wi-Fi 6 + passive NimBLE (`ble=1`) + 4-core CPU load.
+   - Zero-compile pure Python `mmap("/dev/gpiomem")` fallback: `host/rpi_sync2w/scout_sync2w.py --backend python` — speaks the identical 4-phase `SYNC-2W v4` protocol (`GPPUD=2` pull-up, `REG_GPLEV0` APB barriers, `57 B` downlink chunks, and `C-01` `BCM23 = INPUT` enforcement) with zero compilation required.
 
 ### Option B — Full-Speed USB-C Data + Top-Header Power/GNSS (~92 KB/s)
 
