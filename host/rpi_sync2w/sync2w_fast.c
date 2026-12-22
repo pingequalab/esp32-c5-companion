@@ -586,6 +586,14 @@ static inline void gpio_wait_ns(const GpioMemCtx* g, uint64_t dt_ns) {
   }
 }
 
+static inline uint64_t gpio_busy_wait_until_ns(const GpioMemCtx* g, uint64_t target_ns) {
+  if (__builtin_expect(g->wait_hook_ns != NULL, 0)) {
+    g->wait_hook_ns(g->hook_ctx, target_ns);
+    return gpio_now_ns(g);
+  }
+  return busy_wait_until_ns(target_ns);
+}
+
 static inline int gpio_read_sdio(const GpioMemCtx* g) {
   return (g->regs[REG_GPLEV0] & g->miso_mask) ? 1 : 0;
 }
@@ -681,20 +689,20 @@ static bool gpio_bitbang_uart_tx(GpioMemCtx* g, const uint8_t* data, size_t len,
   (void)g->regs[REG_GPLEV0];
   const uint64_t bit_ns = (1000000000ULL + baud / 2u) / baud, max_jitter_ns = bit_ns / 2u;
   gpio_set_clk(g, true);
-  busy_wait_until_ns(now_ns() + 2000000ULL);
+  (void)gpio_busy_wait_until_ns(g, gpio_now_ns(g) + 2000000ULL);
   for (size_t i = 0; i < len; ++i) {
     uint8_t byte = data[i];
-    uint64_t t_next = now_ns() + bit_ns;
+    uint64_t t_next = gpio_now_ns(g) + bit_ns;
     gpio_set_clk(g, false);
-    if ((busy_wait_until_ns(t_next) - t_next) > max_jitter_ns) { gpio_set_clk(g, true); return false; }
+    if ((gpio_busy_wait_until_ns(g, t_next) - t_next) > max_jitter_ns) { gpio_set_clk(g, true); return false; }
     for (int b = 0; b < 8; ++b) {
       gpio_set_clk(g, ((byte >> b) & 1u) != 0u);
       t_next += bit_ns;
-      if ((busy_wait_until_ns(t_next) - t_next) > max_jitter_ns) { gpio_set_clk(g, true); return false; }
+      if ((gpio_busy_wait_until_ns(g, t_next) - t_next) > max_jitter_ns) { gpio_set_clk(g, true); return false; }
     }
     gpio_set_clk(g, true);
-    t_next += bit_ns;
-    busy_wait_until_ns(t_next);
+    t_next += 3ULL * bit_ns;
+    (void)gpio_busy_wait_until_ns(g, t_next);
   }
   return true;
 }
@@ -1081,6 +1089,30 @@ static void simv4_wait_ns(void* ctx, uint64_t target_ns) {
   if (target_ns > s->sim_ns) s->sim_ns = target_ns;
 }
 
+typedef struct {
+  uint64_t sim_ns;
+  uint64_t ts[160];
+  uint8_t lvl[160];
+  bool saw_sdio_out;
+  size_t count;
+} SelfTestBitbangCap;
+
+static uint64_t bbcap_now_ns(void* ctx) { return ((SelfTestBitbangCap*)ctx)->sim_ns; }
+static void bbcap_wait_ns(void* ctx, uint64_t target_ns) {
+  SelfTestBitbangCap* c = (SelfTestBitbangCap*)ctx;
+  if (target_ns > c->sim_ns) c->sim_ns = target_ns;
+}
+static void bbcap_clk_hook(void* ctx, bool clk_high, bool sdio_out_en, int sdio_out_val) {
+  (void)sdio_out_val;
+  SelfTestBitbangCap* c = (SelfTestBitbangCap*)ctx;
+  if (sdio_out_en) c->saw_sdio_out = true;
+  if (c->count < 160u) {
+    c->ts[c->count] = c->sim_ns;
+    c->lvl[c->count] = clk_high ? 1u : 0u;
+  }
+  c->count++;
+}
+
 static void simv4_clk_hook(void* ctx, bool clk_high, bool sdio_out_en, int sdio_out_val) {
   SelfTestSimV4* s = (SelfTestSimV4*)ctx;
   if (s->exited || clk_high == s->prev_clk) return;
@@ -1290,6 +1322,30 @@ static int run_self_test(void) {
   engine_send_exit(&veng);
   ST_CHECK(!veng.connected && sim.exited && sim.exit_tokens_seen == 1u,
            "v4 EXIT_TO_UART token did not cleanly exit peer");
+
+  /* Verify gpio_bitbang_uart_tx 3-stop-bit inter-byte idle timing & BCM22=INPUT guard */
+  SelfTestBitbangCap bbcap;
+  memset(&bbcap, 0, sizeof(bbcap));
+  bbcap.sim_ns = 2000000000ULL;
+  fake_regs[REG_GPFSEL0 + 2u] |= (1u << 6u); /* Pre-dirty BCM22 OUTPUT to verify entry release */
+  GpioMemCtx bbctx = vctx;
+  bbctx.now_hook_ns = bbcap_now_ns;
+  bbctx.wait_hook_ns = bbcap_wait_ns;
+  bbctx.clk_hook = bbcap_clk_hook;
+  bbctx.hook_ctx = &bbcap;
+  static const uint8_t kBbMsg[] = "\n#SYNC2W,1*7F\n";
+  const size_t kBbLen = sizeof(kBbMsg) - 1u;
+  const uint64_t kBbBitNs = (1000000000ULL + 115200u / 2u) / 115200u;
+  ST_CHECK(gpio_bitbang_uart_tx(&bbctx, kBbMsg, kBbLen, 115200u) && !bbcap.saw_sdio_out &&
+           get_pin_fsel(fake_regs, 22) == 0u && fake_regs[REG_GPSET0] == (1u << 7u) &&
+           bbcap.count == (1u + 10u * kBbLen),
+           "gpio_bitbang_uart_tx framing or BCM22=INPUT release failed");
+  for (size_t bi = 0; bi < kBbLen; ++bi) {
+    const size_t stop_idx = 1u + bi * 10u + 9u;
+    const uint64_t end_ns = (bi + 1u < kBbLen) ? bbcap.ts[1u + (bi + 1u) * 10u] : bbcap.sim_ns;
+    ST_CHECK(bbcap.lvl[stop_idx] == 1u && (end_ns - bbcap.ts[stop_idx]) >= (3ULL * kBbBitNs),
+             "gpio_bitbang_uart_tx stop-bit idle width < 3*bit_ns");
+  }
 
   printf("sync2w_fast: SELF-TEST PASS\n");
   return 0;

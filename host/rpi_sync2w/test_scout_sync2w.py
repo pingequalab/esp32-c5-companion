@@ -10,7 +10,8 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
+from unittest import mock
 
 import scout_sync2w as sw
 
@@ -342,6 +343,77 @@ class TestSync2wV4CodecAndGuards(unittest.TestCase):
                 gmt.release_pins()
             after_gpfsel2 = struct.unpack_from("<I", gmem.read_bytes(), 2 * 4)[0]
             self.assertEqual((after_gpfsel2 >> 9) & 0b111, 0)
+
+    def test_bitbang_uart_tx_enforces_3stop_interbyte_idle(self) -> None:
+        class _BitbangProbeTransport(sw.GpioTransport):
+            def __init__(self) -> None:
+                self.t_ns = 1_000_000_000
+                self.edges: List[Tuple[int, bool]] = []
+
+            def setup_pins(self) -> None:
+                pass
+
+            def release_pins(self) -> None:
+                pass
+
+            def set_clk(self, high: bool) -> None:
+                self.edges.append((self.t_ns, high))
+
+            def read_miso(self) -> int:
+                return 1
+
+            def set_sdio_mode(self, output: bool, val: int = 0) -> None:
+                pass
+
+            def read_pin_fsel(self, pin: int) -> int:
+                return 0
+
+            def now_ns(self) -> int:
+                self.t_ns += 100
+                return self.t_ns
+
+            def sleep_s(self, seconds: float) -> None:
+                self.t_ns += int(seconds * 1e9)
+
+            def busy_wait_until_ns(self, target_ns: int) -> int:
+                if target_ns > self.t_ns:
+                    self.t_ns = target_ns
+                return self.t_ns
+
+        msg = b"\n" + sw.ENTER_SYNC2W_CMD
+        bit_ns = round(1_000_000_000 / 115200)
+        probe = _BitbangProbeTransport()
+        self.assertTrue(probe.bitbang_uart_tx(msg, baud=115200))
+        # Initial idle HIGH + 10 transitions per byte (start + 8 data + stop)
+        self.assertEqual(len(probe.edges), 1 + 10 * len(msg))
+        for idx in range(len(msg)):
+            stop_t, stop_lvl = probe.edges[1 + idx * 10 + 9]
+            self.assertTrue(stop_lvl)
+            end_t = probe.edges[1 + (idx + 1) * 10][0] if (idx + 1) < len(msg) else probe.t_ns
+            self.assertGreaterEqual(end_t - stop_t, 3 * bit_ns)
+
+        with tempfile.TemporaryDirectory() as td:
+            gmem = Path(td) / "fake_gpiomem_bb"
+            gmem.write_bytes(bytes(sw.GPIOMEM_MAP_BYTES))
+            gmt = sw.GpioMemTransport(7, 22, gpiomem_path=str(gmem))
+            gmt.setup_pins()
+            try:
+                fake_t = [5_000_000_000]
+
+                def _fake_monotonic_ns() -> int:
+                    fake_t[0] += 1_000
+                    return fake_t[0]
+
+                t0 = fake_t[0]
+                with mock.patch.object(sw.time, "monotonic_ns", side_effect=_fake_monotonic_ns):
+                    self.assertTrue(gmt.bitbang_uart_tx(msg, baud=115200))
+                # 2ms lead-in + 12 bit-times per byte (1 start + 8 data + 3 stop bits)
+                self.assertGreaterEqual(fake_t[0] - t0, 2_000_000 + len(msg) * 12 * bit_ns)
+                self.assertEqual(gmt.read_pin_fsel(22), 0)
+                raw_regs = gmem.read_bytes()
+                self.assertEqual(struct.unpack_from("<I", raw_regs, sw.REG_GPSET0 * 4)[0], 1 << 7)
+            finally:
+                gmt.release_pins()
 
 
 class TestSync2wV4HostInterop(unittest.TestCase):

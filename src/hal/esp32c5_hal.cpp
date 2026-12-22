@@ -17,6 +17,7 @@
 #include <esp_private/periph_ctrl.h>
 #include <esp_random.h>
 #include <esp_rom_gpio.h>
+#include <esp_rom_sys.h>
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <esp_wifi.h>
@@ -1351,21 +1352,29 @@ void IRAM_ATTR Esp32C5Hal::armSync2wTxIsr(const uint8_t* frame, size_t wire_len,
   const uint32_t clk_pin = static_cast<uint32_t>(C5C_UART1_RX_PIN);
   esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ONE_INPUT, FSPICS0_IN_IDX, false);
   if (clear_fspiq_ff) {
-    // Disconnected internal 1-bit zero clock clears Mode 1 FSPIQ output flip-flop to 0
-    // without disturbing GPIO7 (which remains GPIO_OUT=0 during self-healing resync).
+    // Disconnected internal 2-bit zero clock with 1us APB settle delays clears Mode 1 FSPIQ
+    // output flip-flop to 0 without disturbing GPIO7 (if already output during resync, matrix
+    // falls back to GPIO_OUT=0; if Hi-Z INPUT on entry, stays Hi-Z until armed at function end).
     gpio_ll_set_level(&GPIO, sdio_pin, 0U);
     gpio_ll_matrix_out_default(&GPIO, sdio_pin);
-    gpio_ll_output_enable(&GPIO, sdio_pin);
     spi_ll_slave_reset(&GPSPI2);
     GPSPI2.data_buf[0].buf = 0U;
     spi_ll_cpu_tx_fifo_reset(&GPSPI2);
     spi_ll_user_start(&GPSPI2);
     esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ZERO_INPUT, FSPICLK_IN_IDX, false);
+    esp_rom_delay_us(1);
     esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ZERO_INPUT, FSPICS0_IN_IDX, false);
-    esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ONE_INPUT, FSPICLK_IN_IDX, false);
-    esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ZERO_INPUT, FSPICLK_IN_IDX, false);
+    esp_rom_delay_us(1);
+    for (int pulse = 0; pulse < 2; ++pulse) {
+      esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ONE_INPUT, FSPICLK_IN_IDX, false);
+      esp_rom_delay_us(1);
+      esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ZERO_INPUT, FSPICLK_IN_IDX, false);
+      esp_rom_delay_us(1);
+    }
     esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ONE_INPUT, FSPICS0_IN_IDX, false);
+    esp_rom_delay_us(1);
     esp_rom_gpio_connect_in_signal(clk_pin, FSPICLK_IN_IDX, false);
+    esp_rom_delay_us(1);
   }
   spi_ll_slave_reset(&GPSPI2);
   spi_ll_set_data_pin_idle_level(&GPSPI2, false);

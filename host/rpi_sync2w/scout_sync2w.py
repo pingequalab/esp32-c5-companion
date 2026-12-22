@@ -363,7 +363,7 @@ class GpioTransport:
                 if (self.busy_wait_until_ns(t_next) - t_next) > max_jit:
                     self.set_clk(True); return False
             self.set_clk(True)
-            t_next += bit_ns
+            t_next += 3 * bit_ns
             self.busy_wait_until_ns(t_next)
         return True
 
@@ -553,7 +553,7 @@ class GpioMemTransport(GpioTransport):
                 if (now - t_next) > bit_ns:
                     regs[REG_GPSET0] = clk; _ = regs[REG_GPLEV0]; return False
             regs[REG_GPSET0] = clk; _ = regs[REG_GPLEV0]
-            t_next += bit_ns
+            t_next += 3 * bit_ns
             while now_ns() < t_next:
                 pass
         return True
