@@ -469,7 +469,14 @@ static void sleep_ms(uint32_t ms) { sleep_us(ms * 1000u); }
 
 #ifdef __linux__
 static void apply_linux_tuning(int cpu_arg, int rt_prio) {
-  if (cpu_arg != -1) {
+  bool got_rt = false;
+  if (rt_prio > 0) {
+    struct sched_param sp = {0};
+    sp.sched_priority = rt_prio;
+    if (sched_setscheduler(0, SCHED_FIFO, &sp) == 0) got_rt = true;
+    else fprintf(stderr, "sync2w_fast: SCHED_FIFO prio=%d unavailable (%s), keeping SCHED_OTHER\n", rt_prio, strerror(errno));
+  }
+  if (cpu_arg >= 0 || (cpu_arg == -2 && got_rt)) {
     int target = cpu_arg;
     if (target < 0) {
       long n = sysconf(_SC_NPROCESSORS_ONLN);
@@ -480,27 +487,10 @@ static void apply_linux_tuning(int cpu_arg, int rt_prio) {
     CPU_ZERO(&set);
     if (target >= 0 && target < CPU_SETSIZE) CPU_SET(target, &set);
     if (target < 0 || target >= CPU_SETSIZE || sched_setaffinity(0, sizeof(set), &set) != 0) {
-      if (cpu_arg >= 0) {
+      if (cpu_arg >= 0)
         fprintf(stderr, "sync2w_fast: warn: sched_setaffinity(cpu=%d) failed (%s), keeping default affinity\n",
                 cpu_arg, strerror(errno));
-      } else if (sched_getaffinity(0, sizeof(set), &set) == 0) {
-        for (int c = CPU_SETSIZE - 1; c >= 0; --c) {
-          if (CPU_ISSET(c, &set)) {
-            cpu_set_t one;
-            CPU_ZERO(&one);
-            CPU_SET(c, &one);
-            (void)sched_setaffinity(0, sizeof(one), &one);
-            break;
-          }
-        }
-      }
     }
-  }
-  if (rt_prio > 0) {
-    struct sched_param sp = {0};
-    sp.sched_priority = rt_prio;
-    if (sched_setscheduler(0, SCHED_FIFO, &sp) != 0)
-      fprintf(stderr, "sync2w_fast: SCHED_FIFO prio=%d unavailable (%s), keeping SCHED_OTHER\n", rt_prio, strerror(errno));
   }
 }
 #else
@@ -792,7 +782,7 @@ static bool engine_clock_byte_checked(Sync2wEngineC* eng, uint8_t* out_b) {
 }
 
 static bool engine_reject_bad_uplink(Sync2wEngineC* eng) {
-  eng->stats.uplink_crc_retries++;
+  if (eng->connected) eng->stats.uplink_crc_retries++;
   engine_note_bad_uplink(eng);
   engine_emit_nak(eng, SYNC2W_NAK_POST_LOW_US);
   return false;
@@ -1440,15 +1430,17 @@ int main(int argc, char** argv) {
 
     if (!active && idle_sleep_us > 0u) {
       idle_streak++;
-      int wait_ms = (int)(idle_sleep_us / 1000u);
-      if (idle_streak >= 6u && wait_ms < 20) wait_ms = 20;
-      else if (idle_streak >= 2u && wait_ms < 6) wait_ms = 6;
-      if (wait_ms > 0) {
+      if (idle_streak == 1u) {
+        sleep_us(idle_sleep_us < 200u ? idle_sleep_us : 200u);
+      } else {
+        int wait_ms = (int)(idle_sleep_us / 1000u);
+        if (idle_streak >= 6u && wait_ms < 20) wait_ms = 20;
+        else if (wait_ms < 6) wait_ms = 6;
         pfd.fd = pty.master_fd;
         pfd.events = POLLIN;
         pfd.revents = 0;
         (void)poll(&pfd, 1, wait_ms);
-      } else sleep_us(idle_sleep_us);
+      }
     }
 
     if (stats_interval_s > 0u) {

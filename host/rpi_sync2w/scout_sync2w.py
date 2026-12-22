@@ -3,23 +3,8 @@
 """SYNC-2W v3 POSIX PTY bridge (/run/ttySCOUT0) for Raspberry Pi / CardputerZero."""
 from __future__ import annotations
 
-import argparse
-import dataclasses
-import errno
-import fcntl
-import logging
-import math
-import mmap
-import os
-import pty
-import select
-import signal
-import struct
-import subprocess
-import sys
-import termios
-import threading
-import time
+import argparse, dataclasses, errno, fcntl, logging, math, mmap, os, pty
+import select, signal, struct, subprocess, sys, termios, threading, time
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple
 
@@ -40,12 +25,12 @@ CLK_MAX_US = 55
 PREEMPT_CLK_WARN_US = 48
 ACK_TARGET_US, ACK_SAFE_MIN_US, ACK_SAFE_MAX_US, ACK_POST_LOW_US = 95, 80, 230, 25
 ACK_DATA_GAP_TARGET_US, ACK_DATA_GAP_SAFE_MIN_US, ACK_DATA_GAP_SAFE_MAX_US = 20, 14, 235
-COMMIT_TARGET_US, COMMIT_SAFE_MIN_US, COMMIT_SAFE_MAX_US, COMMIT_POST_LOW_US = 180, 165, 330, 25
+COMMIT_TARGET_US, COMMIT_SAFE_MIN_US, COMMIT_SAFE_MAX_US, COMMIT_POST_LOW_US = 180, 165, 330, 50
 ENTER_DL_TARGET_US, ENTER_DL_SAFE_MIN_US, ENTER_DL_SAFE_MAX_US, ENTER_DL_POST_LOW_US = 460, 390, 640, 16
 NAK_TARGET_US, NAK_POST_LOW_US = 1000, 28
-DL_BIT0_TARGET_US, DL_BIT0_SAFE_MIN_US, DL_BIT0_SAFE_MAX_US = 6, 3, 20
-DL_BIT1_TARGET_US, DL_BIT1_SAFE_MIN_US, DL_BIT1_SAFE_MAX_US = 34, 28, 110
-DL_BIT_LOW_GAP_US, DL_EXITED_SUSPECT_US, DL_TX_CHUNK_BYTES = 8, 145, 32
+DL_BIT0_TARGET_US, DL_BIT0_SAFE_MIN_US, DL_BIT0_SAFE_MAX_US = 7, 3, 20
+DL_BIT1_TARGET_US, DL_BIT1_SAFE_MIN_US, DL_BIT1_SAFE_MAX_US = 29, 28, 110
+DL_BIT_LOW_GAP_US, DL_EXITED_SUSPECT_US, DL_TX_CHUNK_BYTES = 5, 145, 28
 EXIT_PULSE_COUNT, EXIT_TARGET_US, EXIT_GAP_TARGET_US = 3, 4500, 200
 PREEMPT_RESYNC_US = 2800
 PREEMPT_EXIT_SUSPECT_US = PREEMPT_RESYNC_US
@@ -438,6 +423,22 @@ class GpioMemTransport(GpioTransport):
         self._regs[REG_GPSET0 if high else REG_GPCLR0] = self.clk_mask
         self._note_clk_level(high)
 
+    def emit_pulse_us(self, high_us: int, low_gap_us: int = 15, pre_ctrl_guard: bool = False) -> int:
+        regs, clk, ns = self._regs, self.clk_mask, time.monotonic_ns
+        assert regs is not None
+        if pre_ctrl_guard:
+            if not self._clk_low:
+                regs[REG_GPCLR0] = clk; self._last_fall_ns, self._clk_low = ns(), True
+            t_pre = self._last_fall_ns + PRE_CTRL_LOW_US * 1000
+            while ns() < t_pre: pass
+        t0 = ns(); regs[REG_GPSET0] = clk; t_hi = t0 + high_us * 1000
+        while ns() < t_hi: pass
+        regs[REG_GPCLR0] = clk; t_fall = ns(); self._last_fall_ns, self._clk_low = t_fall, True
+        if low_gap_us > 0:
+            t_lo = t_fall + low_gap_us * 1000
+            while ns() < t_lo: pass
+        return (t_fall - t0) // 1000
+
     def read_miso(self) -> int:
         assert self._regs is not None
         return 1 if (self._regs[REG_GPLEV0] & self.miso_mask) else 0
@@ -501,9 +502,9 @@ class GpioMemTransport(GpioTransport):
                     for _ in range(nops):
                         _ = regs[l_idx]
         t_end = time.monotonic_ns()
-        self._last_fall_ns = t_end
-        self._clk_low = True
-        return v, (t_end - t0) // 1000
+        self._last_fall_ns, self._clk_low = t_end, True
+        dt_us = (t_end - t0) // 1000
+        return v, (0 if dt_us < 80 else dt_us)
 
 
 @dataclasses.dataclass
@@ -679,9 +680,8 @@ class Sync2wHostEngine:
         return b
 
     def _reject_uplink(self, frame_obj: Optional[UplinkFrame] = None) -> Tuple[bytes, bool, Optional[UplinkFrame]]:
-        self.stats.uplink_crc_retries += 1
-        self._note_bad_uplink_frame()
-        self._emit_nak(NAK_POST_LOW_US)
+        if self._connected: self.stats.uplink_crc_retries += 1
+        self._note_bad_uplink_frame(); self._emit_nak(NAK_POST_LOW_US)
         return b"", False, frame_obj
 
     def poll_uplink(self) -> Tuple[bytes, bool, Optional[UplinkFrame]]:
@@ -1065,16 +1065,17 @@ def _find_c_binary() -> Optional[Path]:
 
 
 def _apply_linux_tuning_py(cpu: Optional[int], rt_prio: int, log: logging.Logger) -> None:
-    if hasattr(os, "sched_setaffinity") and cpu != -1:
+    got_rt = False
+    if rt_prio > 0 and hasattr(os, "sched_setscheduler") and hasattr(os, "SCHED_FIFO"):
+        try:
+            os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(rt_prio)); got_rt = True
+        except OSError as exc:
+            log.warning("SCHED_FIFO prio=%d unavailable (%s), keeping SCHED_OTHER", rt_prio, exc)
+    if hasattr(os, "sched_setaffinity") and ((cpu is not None and cpu >= 0) or (cpu is None and got_rt)):
         try:
             os.sched_setaffinity(0, {cpu if (cpu is not None and cpu >= 0) else max(0, (os.cpu_count() or 1) - 1)})
         except OSError:
             pass
-    if rt_prio > 0 and hasattr(os, "sched_setscheduler") and hasattr(os, "SCHED_FIFO"):
-        try:
-            os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(rt_prio))
-        except OSError as exc:
-            log.warning("SCHED_FIFO prio=%d unavailable (%s), keeping SCHED_OTHER", rt_prio, exc)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
