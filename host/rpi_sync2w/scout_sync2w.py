@@ -469,7 +469,8 @@ class GpioTransport:
         """Emit one HIGH pulse on CLK and return actual measured HIGH duration in us."""
         t0 = self.now_ns()
         self.set_clk(True)
-        self.busy_wait_until_ns(t0 + high_us * 1000)
+        t_post_rise = self.now_ns()
+        self.busy_wait_until_ns(t_post_rise + high_us * 1000)
         self.set_clk(False)
         t_fall = self.now_ns()
         actual_us = (t_fall - t0) // 1000

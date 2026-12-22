@@ -812,7 +812,8 @@ static inline void gpio_set_clk(GpioMemCtx* g, bool high) {
 static inline uint32_t gpio_emit_pulse_us(GpioMemCtx* g, uint32_t high_us, uint32_t low_gap_us) {
   uint64_t t0 = gpio_now_ns(g);
   gpio_set_clk(g, true);
-  (void)gpio_wait_until_ns(g, t0 + (uint64_t)high_us * 1000ULL);
+  uint64_t t_post_rise = gpio_now_ns(g);
+  (void)gpio_wait_until_ns(g, t_post_rise + (uint64_t)high_us * 1000ULL);
   gpio_set_clk(g, false);
   uint64_t t_fall = gpio_now_ns(g);
   uint32_t actual_us = (t_fall >= t0) ? (uint32_t)((t_fall - t0) / 1000ULL) : 0u;
@@ -834,7 +835,8 @@ static inline uint8_t gpio_clock_read_byte(GpioMemCtx* g, uint32_t* out_max_high
     for (int b = 0; b < 8; ++b) {
       uint64_t t_rise = gpio_now_ns(g);
       gpio_set_clk(g, true);
-      (void)gpio_wait_until_ns(g, t_rise + half_ns);
+      uint64_t t_post_rise = gpio_now_ns(g);
+      (void)gpio_wait_until_ns(g, t_post_rise + half_ns);
       uint8_t bit = (regs[REG_GPLEV0] & miso_mask) ? 1u : 0u;
       gpio_set_clk(g, false);
       uint64_t t_fall = gpio_now_ns(g);
@@ -854,7 +856,8 @@ static inline uint8_t gpio_clock_read_byte(GpioMemCtx* g, uint32_t* out_max_high
   for (int b = 0; b < 8; ++b) {
     uint64_t t_rise = now_ns();
     regs[REG_GPSET0] = clk_mask;
-    busy_wait_until_ns(t_rise + half_ns);
+    uint64_t t_post_rise = now_ns();
+    busy_wait_until_ns(t_post_rise + half_ns);
     uint8_t bit = (regs[REG_GPLEV0] & miso_mask) ? 1u : 0u;
     regs[REG_GPCLR0] = clk_mask;
     uint64_t t_fall = now_ns();

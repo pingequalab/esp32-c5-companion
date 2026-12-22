@@ -11,12 +11,12 @@ On CardputerZero's 14-pin top header:
 
 `SYNC-2W v2` keeps `Scout Cap v1.0` in standard `115200 8N1 UART1 + QUIET_HIZ` at boot (100% compatible with Cardputer-ADV), then upgrades the link on demand via `#SYNC2W,1*7F` to a synchronous half-duplex transport backed by ESP32-C5's hardware `GPSPI2` non-DMA 64-byte slave engine and a pure-IRAM edge state machine (`ver=2` version-mismatch guard, ISR-only synchronous FIFO loading for zero shift tearing, dual-pulse `ACK_DATA` with `15..250 µs` gap, 3-pulse `EXIT_TO_UART` so single `>= 3 ms` Linux scheduling preemptions trigger lossless `RESYNC` instead of disconnecting, and relaxed `2..22 / 26..115 µs` downlink PWM windows):
 
-| Backend | Build Step | Baseline Measured Payload (`SYNC-2W v1 @ d963774`, Non-RT Desktop CardputerZero; `v2` HIL Re-Bench Pending) | Host CPU | Dependencies |
+| Backend | Build Step | Measured Payload (`SYNC-2W v2`, Non-RT Desktop CardputerZero HIL) | Host CPU | Dependencies |
 | :--- | :--- | :---: | :---: | :--- |
-| **Single-File C (`333 kHz`, recommended)** (`sync2w_fast.c` / `--backend c`) | 1 `cc` command | **`12.90 KB/s`** half-duplex `#HELLO` burst on `v1 @ d963774` (**`30.7×`** `rpi-fw-uart`, `0` bad frames, `0` dropped lines; pure unidirectional uplink `@W/@B` runs higher) | **`3.30%`** (`v1` baseline) | Pure POSIX `libc` only |
-| **Pure Python `mmap`** (`scout_sync2w.py --backend python`) | Zero build | `5.99–7.54 KB/s` burst on `v1 @ d963774` (`>= 14×` `rpi-fw-uart`; `SYNC-2W v2` adds lossless in-session `RESYNC` across `>= 3 ms` non-RT OS preemptions) | Low | Python 3.9+ stdlib only |
+| **Single-File C (`333 kHz`, recommended)** (`sync2w_fast.c` / `--backend c`) | 1 `cc` command | **`13.37 KB/s`** half-duplex `#HELLO` burst (**`31.8×`** `rpi-fw-uart`, `2,616` frames `0` bad frames, `0` timeouts, `0` `crc_retry` across 2,773 burst frames; pure unidirectional uplink `@W/@B` runs higher) | **`3.88%`** | Pure POSIX `libc` only |
+| **Pure Python `mmap`** (`scout_sync2w.py --backend python`) | Zero build | **`8.26 KB/s`** half-duplex `#HELLO` burst (**`19.7×`** `rpi-fw-uart`, `1,620` frames `0` bad frames, `0` timeouts; 60s Wi-Fi+BLE+GNSS+Hub soak `0` drops, `handshakes=1` across `596` OS preemptions) | **`5.86%`** | Python 3.9+ stdlib only |
 
-> **Honest Hardware Notes**: Throughput and soak numbers above were captured on the **`SYNC-2W v1 @ d963774`** baseline on a real **CardputerZero** (`Linux 6.18.39+rpt-rpi-v8 aarch64`, standard **non-RT desktop** kernel) with `Scout Cap v1.0` seated on the top 14-pin header and `/dev/serial0` GNSS active concurrently (60 s soak: `107` `@W`, `137` `@B`, `1,136` valid NMEA sentences, `0` errors); **`SYNC-2W v2`** (`ver=2`, dual-pulse `ACK_DATA`, 3-pulse `EXIT_TO_UART`, lossless `RESYNC`, online `RX_FULL` backpressure pacing) is offline/sanitizer/mutation verified and awaits its live CardputerZero `v2` HIL re-benchmark. `#HELLO` interleaves downlink PWM commands on every round-trip, so pure unidirectional uplink (`@W/@B`) delivers higher throughput. `500 kHz` measured `12.76 KB/s` with higher retries and `666 kHz` hits the GPIO Matrix RC ceiling, making **`333 kHz` (`--half-period-ns 1500`)** the optimal sweet spot.
+> **Honest Hardware Notes**: Numbers above were captured with **`SYNC-2W v2` (`SPI Mode 1`, `ver=2`, dual-pulse `ACK_DATA`, 3-pulse `EXIT_TO_UART`, lossless `RESYNC`, online `RX_FULL` backpressure pacing)** on a real **CardputerZero** (`Linux 6.18.39+rpt-rpi-v8 aarch64`, standard **non-RT desktop** kernel) with `Scout Cap v1.0` seated on the top 14-pin header and `/dev/serial0` GNSS active concurrently (C `333 kHz` 60s soak: `126` `@W` / `22` 2.4G + `24` 5G BSSIDs, `146` `@B` / `36` uniq, `1,312` valid NMEA sentences, `min_free_heap=42,188 B`, 2nd `#START` BLE re-entry `@W=59 / @B=72`, `0` bad frames / `0` dropped lines / `0` checksum errors / `handshakes=1` across `23` preemptions, with only `7` CRC-recovered retries during active RF concurrency; Python `mmap` 60s soak: `84` `@W`, `115` `@B`, `1,328` NMEA, `0` errors / `0` drops, `handshakes=1` across `596` preemptions). Both backends passed 3-pulse `EXIT_TO_UART` clean reconnect with zero power-cycle (`crc_retry=0`). `#HELLO` interleaves downlink PWM commands on every round-trip, so pure unidirectional uplink (`@W/@B`) delivers higher throughput. **`333 kHz` (`--half-period-ns 1500`)** remains the optimal sweet spot.
 
 All 5 coexisting protocols (`Quartermaster v1`, `C5+`, `Evil`, `M5PORKCHOP`, `Marauder-Lite`) pass through `/run/ttySCOUT0` transparently.
 
@@ -62,7 +62,7 @@ sudo python3 /path/to/esp32-c5-companion/host/rpi_sync2w/scout_sync2w.py \
   --backend python --pty /run/ttySCOUT0
 ```
 
-### 3. Single-File C Accelerator Backend (Recommended: `333 kHz`, `12.90 KB/s` / `3.30%` CPU on `v1` Baseline)
+### 3. Single-File C Accelerator Backend (Recommended: `333 kHz`, `13.37 KB/s` / `3.88%` CPU on `SYNC-2W v2`)
 
 ```bash
 cc -O2 -Wall -Wextra -Werror \

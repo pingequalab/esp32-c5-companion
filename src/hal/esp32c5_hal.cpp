@@ -1417,13 +1417,16 @@ bool Esp32C5Hal::enterSync2w() {
     spi_ll_enable_clock(SPI2_HOST, true);
   }
 
-  // Non-DMA 64B (W0..W15) GPSPI2 slave mode 0 (CPOL=0, CPHA=0), MSB-first, 0 heap allocation.
-  // Verified against esp32c5-libs 3.3.12 spi_struct.h:183-196 & spi_ll.h:1068-1087:
+  // Non-DMA 64B (W0..W15) GPSPI2 slave mode 1 (CPOL=0, CPHA=1), MSB-first, 0 heap allocation.
+  // Mode 1 (tsck_i_edge=1, clk_mode_13=1) clocks bit 7 onto FSPIQ_OUT_IDX synchronously on the
+  // first SCLK rising edge (matching both C and Python host sampling at end-of-HIGH half-period),
+  // eliminating the Mode 0 pre-clock async FIFO stale-MSB glitch (0xA5 -> 0x25) on ESP32-C5 silicon.
+  // Verified against esp32c5-libs 3.3.12 spi_struct.h:183-196 & spi_ll.h:594-618,1068-1087:
   // In full-duplex slave mode (doutdin=1), BOTH usr_mosi (DOUT/TX data phase) and usr_miso
   // (DIN/RX data phase) MUST be enabled so hardware shifts data_buf[0..15] onto FSPIQ_OUT_IDX.
   // FSPID_IN_IDX is tied internally to GPIO_MATRIX_CONST_ZERO_INPUT (occupies 0 external pins).
   spi_ll_slave_init(&GPSPI2);
-  spi_ll_slave_set_mode(&GPSPI2, 0, false);
+  spi_ll_slave_set_mode(&GPSPI2, 1, false);
   spi_ll_set_tx_lsbfirst(&GPSPI2, false);
   spi_ll_set_rx_lsbfirst(&GPSPI2, false);
   spi_ll_set_half_duplex(&GPSPI2, false);
