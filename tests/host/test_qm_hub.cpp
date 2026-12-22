@@ -114,7 +114,7 @@ struct Rig {
     assert(command("PAIR", "600").ok); join(n, board); assert(command("ADMIT", id(mac(n))).ok);
   }
   QmHubRx data(unsigned n, uint32_t session, uint32_t frame, const std::vector<std::string>& lines = {},
-               uint8_t flags = 2U, uint8_t last = 0U, uint32_t clock = 2000U, uint32_t written = 1900U) {
+               uint8_t flags = 0U, uint8_t last = 0U, uint32_t clock = 2000U, uint32_t written = 1900U) {
     QmHubRx packet{}; auto address = mac(n); memcpy(packet.source, address.data(), 6U);
     packet.rssi = -50; packet.received_ms = now;
     packet.data[0] = 'Q'; packet.data[1] = 1U; packet.data[2] = 4U;
@@ -366,6 +366,69 @@ void test_admit_send_failure_rolls_back_peer_and_storage() {
   assert(test.hub.peerCount() == 1U);
   assert(test.hal.peers.size() == 1U);
 }
+
+void test_clock_and_observation_provenance_survive_relay_wait() {
+  Rig test; test.start(); test.admit(1U); test.command("START");
+  assert(test.command("TO", id(mac(1U)) + ",CLOCK,0123456789abcdef,1111111111111111").ok);
+  const std::string clock = "@T,1,0123456789abcdef,1111111111111111,87654321,fffffff0";
+  const std::string timed = "@O,1,0123456789abcdef,87654321,ffffff20,ffffff80,W,2,100,02:03:04:05:06:07,-50,36,5180,3,3,3,0,6170";
+  test.hal.block_relay = true;
+  test.receive(test.data(1U, 33U, 1U, {clock, timed}, 0U, 0U, 700U, 100U));
+  assert(test.hub.relayQueued() == 2U);
+  const auto before = test.hal.count('R');
+  test.now += 8000U;
+  // STOP/START cannot refresh an already queued source observation or clock.
+  assert(test.command("STOP").ok); assert(test.command("START").ok);
+  test.hal.block_relay = false; test.hub.tick(test.now);
+  assert(test.hal.count('R') == before + 2U);
+  assert(test.hal.records[test.hal.records.size() - 2U].fields == id(mac(1U)) + "," + clock);
+  assert(test.hal.records.back().fields == id(mac(1U)) + "," + timed);
+  // A repeated packet cannot repeat the record or retime it to this receipt.
+  test.receive(test.data(1U, 33U, 1U, {clock, timed}, 0U, 0U, 9000U, 100U));
+  assert(test.hal.count('R') == before + 2U);
+}
+
+void test_poll_does_not_consume_native_data_sequence() {
+  Rig test; test.start(); test.admit(1U); test.command("START");
+  const std::string clock = "@T,1,0123456789abcdef,1111111111111111,87654321,00000001";
+  const std::string observation = "@W,1,0,AA:BB:CC:DD:EE:FF,-40,6,2437,3,4,4,1,61";
+  assert(test.command("TO", id(mac(1U)) + ",CLOCK,0123456789abcdef,1111111111111111").ok);
+  test.receive(test.data(1U, 41U, 9U, {}, 2U));
+  assert(test.hub.commandsQueued(mac(1U).data()) == 1U);
+  assert(test.hal.sent.back().bytes[11] & 4U);
+  const auto command_id = test.hal.sent.back().bytes[13];
+  test.receive(test.data(1U, 41U, 9U, {}, 3U, command_id));
+  assert(test.hub.commandsQueued(mac(1U).data()) == 0U);
+  test.receive(test.data(1U, 41U, 9U, {clock}));
+  assert(test.hal.count('R') == 1U);
+  test.receive(test.data(1U, 41U, 9U, {clock}));
+  assert(test.hal.count('R') == 1U); // data retries remain deduplicated
+  test.receive(test.data(1U, 41U, 10U, {}, 2U));
+  test.receive(test.data(1U, 41U, 10U, {observation}));
+  assert(test.hal.count('R') == 2U);
+  // An empty poll cannot erase the last accepted data sequence.
+  test.receive(test.data(1U, 41U, 999U, {}, 2U));
+  test.receive(test.data(1U, 41U, 9U, {observation}));
+  assert(test.hal.count('R') == 2U);
+  test.receive(test.data(1U, 41U, 11U, {observation}));
+  assert(test.hal.count('R') == 3U);
+  // Session changes are recorded even if the first contact contains no data.
+  test.receive(test.data(1U, 42U, 0U, {}, 2U));
+  const auto sends = test.hal.sent.size();
+  test.receive(test.data(1U, 41U, 12U, {}, 2U));
+  assert(test.hal.sent.size() == sends);
+  test.receive(test.data(1U, 42U, 0U, {clock}));
+  assert(test.hal.count('R') == 4U);
+  const auto valid_sends = test.hal.sent.size();
+  test.receive(test.data(1U, 42U, 1U, {clock}, 2U));
+  assert(test.hal.sent.size() == valid_sends && test.hal.count('R') == 4U);
+  // A retired session 0 (established via poll-only contact) must remain rejected.
+  test.receive(test.data(1U, 0U, 0U, {}, 2U));
+  test.receive(test.data(1U, 43U, 0U, {}, 2U));
+  const auto before_zero_replay = test.hal.sent.size();
+  test.receive(test.data(1U, 0U, 1U, {clock}));
+  assert(test.hal.sent.size() == before_zero_replay && test.hal.count('R') == 4U);
+}
 }  // namespace
 
 int main() {
@@ -381,6 +444,8 @@ int main() {
   test_report_backpressure_progress_and_age_room();
   test_preempted_future_received_ms_does_not_underflow();
   test_admit_send_failure_rolls_back_peer_and_storage();
+  test_clock_and_observation_provenance_survive_relay_wait();
+  test_poll_does_not_consume_native_data_sequence();
   printf("Quartermaster native hub tests passed (core %zu bytes)\n", sizeof(QmHub));
   return 0;
 }

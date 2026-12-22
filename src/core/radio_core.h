@@ -16,6 +16,14 @@ struct SweepStats {
   bool     had_error;
 };
 
+// Bounds in the same wrapping millisecond clock as ISystemHal::millisNow().
+// A half-range or larger span means unknown, never a zero-duration RF event.
+struct ApObservationInterval {
+  uint32_t earliest_ms;
+  uint32_t span_ms;
+  bool known() const { return span_ms < 0x80000000UL; }
+};
+
 class RadioCore {
  public:
   RadioCore(IRadioHal& radio, ISystemHal& sys);
@@ -86,7 +94,11 @@ class RadioCore {
   // Query AP table
   size_t apCount() const;
   const ApRecord& slot(size_t idx) const { return table_[idx]; }
-  ApRecord& slotMut(size_t idx) { return table_[idx]; }
+  ApRecord& slotMut(size_t idx) {
+    intervals_[idx] = {0U, UINT32_MAX};
+    return table_[idx];
+  }
+  const ApObservationInterval& slotInterval(size_t idx) const { return intervals_[idx]; }
 
   // Count APs on a given channel
   uint16_t countOnChannel(uint8_t ch) const;
@@ -152,7 +164,8 @@ class RadioCore {
   uint32_t allocGeneration();
   bool setRadioPowerInternal(bool enable, bool abort_active_sweep);
   void ingestPhaseObservations(int n,
-                               uint32_t mid_ms,
+                               uint32_t phase_start_ms,
+                               uint32_t phase_end_ms,
                                SweepStats& stats,
                                bool seen_slot[kC5cApTableCapacity]);
   bool launchAsyncPhase(const ChannelBitmap& bm, bool passive, uint32_t now_ms);
@@ -163,6 +176,7 @@ class RadioCore {
   ISystemHal&  sys_;
   CountryRule  country_;
   ApRecord     table_[kC5cApTableCapacity];
+  ApObservationInterval intervals_[kC5cApTableCapacity];
   RawApObservation scratch_buf_[64];
   uint32_t     next_generation_;
   uint32_t     total_sweeps_;

@@ -555,6 +555,17 @@ void test_session_scratch_pool_zeroing_and_crosstalk_isolation() {
   assert(plugin_a.pool_bytes_ == 32768U);
   assert(plugin_a.saw_all_zero_on_enter_);
 
+  // A QM capability probe cannot select QM or take a different session's pool.
+  for (PortId query_port : {kPortUsb, kPortUart1}) {
+    hal.clearOutputs();
+    sendStr(eng, query_port, "#CHANMASK,US\n");
+    assert(eng.activeSessionProtocol() == desc_a.id);
+    assert(plugin_a.enter_count_ == 1 && plugin_a.exit_count_ == 0);
+    assert(plugin_a.pool_ && plugin_a.pool_[0] == 0xA5U);
+    assert(!eng.qm().isSessionActive());
+    assert(hal.uart_lines_.empty() && !hal.uart_tx_attached_);
+  }
+
   // 2. Switch directly to Session B -> A exits, 32KB pool MUST be zeroed before B enters
   sendStr(eng, kPortUsb, "XB+FILL\n");
   assert(eng.activeSessionProtocol() == desc_b.id);

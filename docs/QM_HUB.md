@@ -28,6 +28,12 @@ firmware or its host connector. Companion SYNC-2W and Quartermaster's FLOW2
 38400 transport have different framing, ownership and recovery rules. A new
 hub command implementation does not make those transports interchangeable.
 
+The optional [observation clock extension](QM_OBSERVATION_CLOCK.md) supplies
+source timing evidence for local Wi-Fi and capable native leaves. It preserves
+legacy W/B records when not negotiated, and keeps BLE timing explicitly unknown.
+It requires matching host support and separate hardware acceptance before use
+as a geolocated replacement for an existing installation.
+
 ## Roles and ownership
 
 | Role | Companion radio work | Host commands |
@@ -62,6 +68,12 @@ contains channels outside the selected country is rejected rather than
 silently reduced. The native bit-zero band-disable marker can leave both Wi-Fi
 bands empty while a requested Bluetooth observer continues to operate. An
 empty Wi-Fi assignment does not fall back to a full-band scan.
+
+Hosts can discover the local radio's exact per-country accepted channel masks
+with the optional [CHANMASK query](QM_CHANNEL_MASKS.md) after establishing a
+Quartermaster session. The result also works in hub role, but describes the
+local radio, not its leaves. It neither changes a PLAN nor relaxes country
+restrictions.
 
 ## Host sequence
 
@@ -169,6 +181,14 @@ after a transport interruption must confirm the current role and resend the
 required plan/start sequence; it must not assume the previous session survived.
 
 ## Coordination receipts
+
+An empty native poll exchanges status and pending commands without consuming
+the leaf's data sequence. The following data packet can reuse that number,
+including a clock reply produced by a command in the poll acknowledgment.
+The hub tracks the current session separately from the last accepted data
+sequence. Empty polls do not erase data duplicate history, and a retired
+session does not become current again through a poll. Polls containing data
+records are invalid. This matches the existing native leaf transport.
 
 The local wired scanner accepts an explicitly empty Wi-Fi PLAN (`1,1`) so the
 host can park Wi-Fi while retaining requested Bluetooth observation. It rejects

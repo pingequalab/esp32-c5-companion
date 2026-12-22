@@ -507,7 +507,7 @@ void test_format_helpers_and_generated_board_macros() {
 
   // Target-specific macro invariants
   static_assert(kC5cSessionPoolBytes == 32768U, "Session pool must be 32KB");
-  assert(strcmp(C5C_FW_VERSION, "0.4.0") == 0);
+  assert(strcmp(C5C_FW_VERSION, "0.4.1") == 0);
   assert(C5C_NVS_SCHEMA_VER == 2);
 #if defined(C5C_TARGET_CARDPUTER_ADV_EXT_CAP_SCOUTCAP)
   assert(strcmp(C5C_TARGET_NAME, "cardputer-adv-ext-cap-scoutcap") == 0);

@@ -326,7 +326,7 @@ void test_quartermaster_protocol_v1_full() {
 #else
   assert(std::string(C5C_QM_CAPABILITIES) == "wifi24+wifi5+compat");
 #endif
-  assert(hal.uart_lines_[2].find(",4,0," C5C_QM_BOARD_NAME "," C5C_QM_CAPABILITIES ",01,0,idle*") != std::string::npos);
+  assert(hal.uart_lines_[2].find(",4,0," C5C_QM_BOARD_NAME "," C5C_QM_CAPABILITIES "+obsclock1,01,0,idle*") != std::string::npos);
   assert(countCommas(hal.uart_lines_[2]) == 11);
 
   // Known golden vector from PROTOCOL.md:63 (#PLAN,3,US,0842,1e,30,80,110,0*77)

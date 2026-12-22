@@ -1385,7 +1385,7 @@ void test_qm02_ondemand_nimble_200ms_stagger_and_512_ble_dedup() {
     eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>("#HELLO\n"), 7);
     assert(hal.usb_lines_.size() == 3U);
     assert(hal.usb_lines_[1].rfind("@I,1,44bd8ddb4914,44bd8ddb4914,efuse6*", 0) == 0);
-    assert(hal.usb_lines_[2].find("+ble,") != std::string::npos);
+    assert(hal.usb_lines_[2].find("+ble+obsclock1,") != std::string::npos);
     assert(hal.ble_start_calls_ == 0);
 
     const char* p_off = "#PLAN,1,US,0040,0001,30,80,110,0\n#START\n";
@@ -1417,7 +1417,7 @@ void test_qm02_ondemand_nimble_200ms_stagger_and_512_ble_dedup() {
     // @H MUST strip "+ble" immediately after low-memory degradation
     hal.clearOutputs();
     eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>("#HELLO\n"), 7);
-    assert(hal.usb_lines_[1].find("+ble,") == std::string::npos);
+    assert(hal.usb_lines_[1].find("+ble") == std::string::npos);
   }
 
   {
@@ -1782,7 +1782,7 @@ void test_qm02_ondemand_nimble_200ms_stagger_and_512_ble_dedup() {
     assert(saw_rt_log);
     hal.clearOutputs();
     eng.feedBytes(kPortUsb, reinterpret_cast<const uint8_t*>("#HELLO\n"), 7);
-    assert(hal.usb_lines_[1].find("+ble,") == std::string::npos);
+    assert(hal.usb_lines_[1].find("+ble") == std::string::npos);
 
     // Also verify runtime free-heap floor (< 24 KiB) independently triggers unload
     {

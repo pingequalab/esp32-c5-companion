@@ -79,6 +79,33 @@ Use the MIT-licensed `SYNC-2W v3` host bridge in `host/rpi_sync2w/` directly ove
    - Instead, `ESP32-C5 Companion` automatically enters **Radio-Off** (`esp_wifi_stop()`) `5 s` after the host closes `/dev/ttyACM0` (or after `5 s` of explicit scan idle), cutting Wi-Fi RF current while keeping `/dev/ttyACM0` 100% online and waking transparently on the next command.
 4. **Host Reset Pin Safety (`C-01`)**: Keep `Pi GPIO23` (`EXT #3`) and `Pi GPIO22` (`EXT #5`) configured as `INPUT` at boot so no open-drain reset circuit or bus contention ever occurs.
 
+### Dedicated USB ports and the switched header USB pair
+
+Dedicated host USB adapters are separate from the Scout two-wire connection.
+They must not be confused with CardputerZero's switched top-header USB pair.
+The [CardputerZero hardware reference](https://docs.m5stack.com/en/CardputerZero)
+identifies USB2/USB3 as dedicated host ports and USB4 as the switchable
+`EXT #1/HAT_P0` D+ and `EXT #3/HAT_P1` D- connection.
+
+The manufacturer references describe different EXT #3 arrangements. The
+[older Scout hardware reference](https://www.pingequa.com/blogs/guides-tutorials/scout-cap-cardputer-adv-hardware-architecture-specs)
+maps it through `R_RST_LINK` and `Q_RST` to C5 EN, while the
+[current ecosystem FAQ](https://wiki.pingequa.com/m5stack) describes Scout v1.0
+EXT #3 as unpopulated/high-impedance. The
+[SYNC-2W host guide](../host/rpi_sync2w/README.md) labels it NC / Legacy Reset.
+These descriptions do not identify the circuit fitted to each existing unit
+or stacking adapter. The [current Scout guide](https://wiki.pingequa.com/scout-cap)
+still requires BCM23 as INPUT and `rst=-1` across batches. That software rule
+does not, by itself, establish electrical isolation from switched USB signals.
+
+Simultaneous Scout use and USB data on that switched header pair remain
+unvalidated and must stay blocked by the host guard. Enabling it requires
+manufacturer confirmation of the actual board revision or verified isolation,
+followed by electrical and runtime testing. This is not a claim that every
+Scout revision or stacking adapter is electrically incompatible. A firmware
+update or a channel-capability reply cannot provide that isolation. This change
+does not enable that USB route or change GPS pins, power control or the mux setting.
+
 ---
 
 ## 4. Electrical Protection Best Practices (DIY Checklist)
@@ -104,8 +131,8 @@ After flashing any target from `build/dist/<target>/` at `115200` baud over nati
 
 | Send (`\n`-terminated) | Expected Response Prefix | Protocol |
 | :--- | :--- | :--- |
-| `PING` | `PONG fw=0.4.0` (or `PONG scoutCapFw=0.4.0` on overlay) | Evil V2 UART |
+| `PING` | `PONG fw=0.4.1` (or `PONG scoutCapFw=0.4.1` on overlay) | Evil V2 UART |
 | `C5+HELLO` | `@OK\tC5P\t1.0\tESP32-C5\t2G,5G` | C5+ (CC0) |
 | `pork_caps` | `pork_caps\|proto=1\|file_get=0\|gps=0\|fw=c5-companion` | M5PORKCHOP `JanusHog` |
-| `#HELLO` | `@A,0,HELLO,ok,*HH` followed by `@I,1,<factory12>,<legacy12>,efuse6*HH` and `@H,1,<12-hex-node_id>,0.4.0,...,+ble+espnow+hub,...*HH` (NimBLE stays unallocated until `#PLAN ... ble=1` + `#START` passes `>= 24 KiB` largest-block / `>= 64 KiB` free-heap guard; real ESP32-C5 4 MB no-PSRAM heap: `~78.9 KiB` baseline / `~40.5 KiB` active / `~78.7 KiB` after `#STOP`) | Quartermaster v1 |
+| `#HELLO` | `@A,0,HELLO,ok,*HH` followed by `@I,1,<factory12>,<legacy12>,efuse6*HH` and `@H,1,<12-hex-node_id>,0.4.1,...,+ble+espnow+hub+obsclock1,...*HH` (NimBLE stays unallocated until `#PLAN ... ble=1` + `#START` passes `>= 16 KiB` largest-block / `>= 64 KiB` free-heap guard; real ESP32-C5 4 MB no-PSRAM heap: `~78.9 KiB` baseline / `~40.5 KiB` active / `~78.7 KiB` after `#STOP`) | Quartermaster v1 |
 | `scanall` / `stopscan` | Dual-band scan summary / stop ack | Marauder-Lite |

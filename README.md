@@ -1,10 +1,10 @@
-# ESP32-C5 Companion (`v0.4.0`)
+# ESP32-C5 Companion (`v0.4.1`)
 
 Hardware-agnostic, MIT-licensed, plugin-based multi-protocol dual-band (**2.4 GHz + 5 GHz**) Wi-Fi companion firmware for **ESP32-C5** (4 MB Flash, 384 KB SRAM, no PSRAM).
 
 One firmware image lets any ESP32-C5 companion board speak **five orthogonal serial protocols with zero lexical collisions** while staying electrically silent (`QUIET_HIZ`) on shared expansion buses until addressed.
 
-> **Status (`v0.4.0` · Stage 4 Quartermaster Unification + Native Direct-Node Hub + `SYNC-2W v3`)**: Combines Stage 1 (`v0.1.0` Evil-Cardputer V2.0.0 + Bruce `QUIET_HIZ` + Marauder-Lite), Stage 2 (`v0.2.0` M5PORKCHOP `JanusHog`), Stage 3 (`v0.3.0` Bruce `C5+` CC0 1.0 + 5 GHz WiGLE 1.6 Wardriving), and Stage 4 (`v0.4.0`: `board=scout-c5` alignment, `#LED,none` lock, unconditional `@I` factory-identity frame, 2048 Wi-Fi + 512 BLE dedup in the 32 KB pool, on-demand NimBLE passive `@B` observer with `24 KiB / 64 KiB` pre-start gate and synchronous host-task teardown, native direct-node ESP-NOW hub `#HUB/#PAIR/#ADMIT/#FORGET/#TO/#USB`, reciprocal `valleytech-palpack` target, and wire-free top-port `SYNC-2W v3` PTY bridge with pure-IRAM RV32IMC ELF static audit, `7..64 B` variable-length early-stop framing with trailing CRC16, `12 µs` pre-control low guard, `1 MHz` `--half-period-ns 500` default clock, `32 B` downlink chunks, dual-pulse `ACK_DATA`, online `RX_FULL` backpressure pacing, and 3-pulse `EXIT_TO_UART` / lossless `RESYNC`). On a real CardputerZero (`Linux 6.18.39+rpt-rpi-v8`, standard **non-RT desktop** `SCHED_OTHER`, zero external USB cable) seated with `Scout Cap v1.0`, `SYNC-2W v3` measured **`26.98 KB/s` half-duplex / `54.70 KB/s` unidirectional (`1.54%` CPU, `64.2×` `rpi-fw-uart`)** on the single-file C `1 MHz` backend and **`14.27 KB/s` half-duplex / `23.07 KB/s` unidirectional (`3.35%` CPU, `34.0×` `rpi-fw-uart`)** on the zero-compile pure-Python `mmap` backend, with **`0` application frame errors**, **`0` dropped lines**, and **60 s concurrent 2.4G/5G Wi-Fi + passive BLE + `/dev/serial0` GNSS zero disconnects (`handshakes=1`)**.
+> **Status (`v0.4.1` · Stage 4 Quartermaster Unification + Native Direct-Node Hub + `obsclock1` / `#CHANMASK` + `SYNC-2W v3`)**: Combines Stage 1 (`v0.1.0` Evil-Cardputer V2.0.0 + Bruce `QUIET_HIZ` + Marauder-Lite), Stage 2 (`v0.2.0` M5PORKCHOP `JanusHog`), Stage 3 (`v0.3.0` Bruce `C5+` CC0 1.0 + 5 GHz WiGLE 1.6 Wardriving), and Stage 4 (`v0.4.1`: `board=scout-c5` alignment, `#LED,none` lock, unconditional `@I` factory-identity frame, 2048 Wi-Fi + 512 BLE dedup in the 32 KB pool, on-demand NimBLE passive `@B` observer with `16 KiB / 64 KiB` pre-start gate and synchronous host-task teardown, native direct-node ESP-NOW hub `#HUB/#PAIR/#ADMIT/#FORGET/#TO/#USB` with empty-poll sequence isolation, optional `obsclock1` source observation timing `#CLOCK/@T/@O`, in-session 45-country `#CHANMASK` policy discovery, reciprocal `valleytech-palpack` target, and wire-free top-port `SYNC-2W v3` PTY bridge with pure-IRAM RV32IMC ELF static audit, `7..64 B` variable-length early-stop framing with trailing CRC16, `12 µs` pre-control low guard, `1 MHz` `--half-period-ns 500` default clock, `32 B` downlink chunks, dual-pulse `ACK_DATA`, online `RX_FULL` backpressure pacing, and 3-pulse `EXIT_TO_UART` / lossless `RESYNC`). On a real CardputerZero (`Linux 6.18.39+rpt-rpi-v8`, standard **non-RT desktop** `SCHED_OTHER`, zero external USB cable) seated with `Scout Cap v1.0`, `SYNC-2W v3` measured **`26.98 KB/s` half-duplex / `54.70 KB/s` unidirectional (`1.54%` CPU, `64.2×` `rpi-fw-uart`)** on the single-file C `1 MHz` backend and **`14.27 KB/s` half-duplex / `23.07 KB/s` unidirectional (`3.35%` CPU, `34.0×` `rpi-fw-uart`)** on the zero-compile pure-Python `mmap` backend, with **`0` application frame errors**, **`0` dropped lines**, and **60 s concurrent 2.4G/5G Wi-Fi + passive BLE + `/dev/serial0` GNSS zero disconnects (`handshakes=1`)**.
 
 ---
 
@@ -44,12 +44,12 @@ All targets build with `esp32:esp32:esp32c5` (`PartitionScheme=huge_app`, 3 MB `
 
 | Target (`boards/<name>.json`) | Output Image Prefix | UART1 RX / TX | `QUIET_HIZ` | BOOT / LED | QM Board / Capabilities |
 | :--- | :--- | :--- | :---: | :--- | :--- |
-| `seeed-xiao-esp32c5` | `c5c-seeed-xiao-esp32c5-v0.4.0` | GPIO12 (`D7`) / GPIO11 (`D6`) | OFF | GPIO28 / GPIO27 (active-low) | `c5` / `wifi24+wifi5+compat+ble+espnow+hub` |
-| `valleytech-palpack` | `c5c-valleytech-palpack-v0.4.0` | GPIO12 / GPIO11 | **Forced ON** | GPIO28 / GPIO27 (active-low) | `c5` / `wifi24+wifi5+compat+ble+espnow+hub` |
-| `esp32-c5-devkitc-1` | `c5c-esp32-c5-devkitc-1-v0.4.0` | GPIO4 / GPIO5 | OFF | GPIO28 / WS2812 GPIO27 | `c5` / `wifi24+wifi5+compat+ble+espnow+hub` |
-| `waveshare-c5-wifi6-kit` | `c5c-waveshare-c5-wifi6-kit-v0.4.0` | GPIO4 / GPIO5 (avoids GPIO6) | OFF | GPIO28 / WS2812 GPIO27 | `c5` / `wifi24+wifi5+compat+ble+espnow+hub` |
-| `cardputer-adv-ext-cap` | `c5c-cardputer-adv-ext-cap-v0.4.0` | GPIO6 / GPIO7 | **Forced ON** | GPIO28 / None (`#LED,none`) | `c5` / `wifi24+wifi5+compat+noled+ble+espnow+hub` |
-| `cardputer-adv-ext-cap-scoutcap` *(Overlay)* | `scout-cap-v0.4.0` | GPIO6 / GPIO7 | **Forced ON** | GPIO28 / None (`#LED,none`) | `scout-c5` / `wifi24+wifi5+compat+noled+ble+espnow+hub` |
+| `seeed-xiao-esp32c5` | `c5c-seeed-xiao-esp32c5-v0.4.1` | GPIO12 (`D7`) / GPIO11 (`D6`) | OFF | GPIO28 / GPIO27 (active-low) | `c5` / `wifi24+wifi5+compat+ble+espnow+hub+obsclock1` |
+| `valleytech-palpack` | `c5c-valleytech-palpack-v0.4.1` | GPIO12 / GPIO11 | **Forced ON** | GPIO28 / GPIO27 (active-low) | `c5` / `wifi24+wifi5+compat+ble+espnow+hub+obsclock1` |
+| `esp32-c5-devkitc-1` | `c5c-esp32-c5-devkitc-1-v0.4.1` | GPIO4 / GPIO5 | OFF | GPIO28 / WS2812 GPIO27 | `c5` / `wifi24+wifi5+compat+ble+espnow+hub+obsclock1` |
+| `waveshare-c5-wifi6-kit` | `c5c-waveshare-c5-wifi6-kit-v0.4.1` | GPIO4 / GPIO5 (avoids GPIO6) | OFF | GPIO28 / WS2812 GPIO27 | `c5` / `wifi24+wifi5+compat+ble+espnow+hub+obsclock1` |
+| `cardputer-adv-ext-cap` | `c5c-cardputer-adv-ext-cap-v0.4.1` | GPIO6 / GPIO7 | **Forced ON** | GPIO28 / None (`#LED,none`) | `c5` / `wifi24+wifi5+compat+noled+ble+espnow+hub+obsclock1` |
+| `cardputer-adv-ext-cap-scoutcap` *(Overlay)* | `scout-cap-v0.4.1` | GPIO6 / GPIO7 | **Forced ON** | GPIO28 / None (`#LED,none`) | `scout-c5` / `wifi24+wifi5+compat+noled+ble+espnow+hub+obsclock1` |
 
 ---
 
@@ -59,7 +59,7 @@ No global `toUpperCase()` is performed on serial input. Idle shared UART1 enforc
 
 | Priority | Protocol Adapter | Prefix / Token Rule | Case Rule | Collisions |
 | :---: | :--- | :--- | :--- | :---: |
-| 10 | **Quartermaster v1** (`src/protocols/proto_qm.*`, public protocol implementation) | Wired scanner plus native direct hub: `#HUB`, `#USB`, `#PAIR`, `#ADMIT`, `#FORGET`, `#TO`; `#AIR` is unsupported. See [hub details](docs/QM_HUB.md). | `#` + UPPERCASE | 0 |
+| 10 | **Quartermaster v1** (`src/protocols/proto_qm.*`, public protocol implementation) | Wired scanner (`#CLOCK` `obsclock1`, `#CHANMASK` 45-country masks) plus native direct hub: `#HUB`, `#USB`, `#PAIR`, `#ADMIT`, `#FORGET`, `#TO`; `#AIR` is unsupported. See [hub details](docs/QM_HUB.md), [observation clock](docs/QM_OBSERVATION_CLOCK.md), and [channel masks](docs/QM_CHANNEL_MASKS.md). | `#` + UPPERCASE | 0 |
 | 20 | **C5+ Neutral Protocol** (`src/protocols/proto_c5p.*`, CC0 1.0) | `C5+HELLO`, `C5+SCAN [ALL\|2G\|5G]`, `C5+STOP`, `C5+QUIET`, `C5+JSON [0\|1]` | `C5+` prefix | 0 |
 | 30 | **Evil V2 UART + BG ESP-NOW** (`src/protocols/proto_evil.*`) | `PING`, `IDENT`, `INFO`, `SCAN`, `SCAN ALL`, `BAND ALL\|2G\|5G`, `CHAN ...`, `START`, `STOP`, `QUIET`, `CMD\|<TYPE>\|<SEQ>` | STRICT UPPERCASE | 0 |
 | 40 | **M5PORKCHOP / OnePork `JanusHog`** (`src/protocols/proto_porkchop.*`) | `ping`, `pork_caps` (`gps=0`, `fw=c5-companion`), `scan_networks`, `show_scan_results`, `stop`, `channel_view` | strict lowercase | 0 |
@@ -67,9 +67,9 @@ No global `toUpperCase()` is performed on serial input. Idle shared UART1 enforc
 
 ---
 
-## Flashing Prebuilt Binaries (`v0.4.0`)
+## Flashing Prebuilt Binaries (`v0.4.1`)
 
-Download the matching `<Output-Image-Prefix>.merged.bin` (`4 MB` full-flash image, e.g. `c5c-seeed-xiao-esp32c5-v0.4.0.merged.bin`, `c5c-valleytech-palpack-v0.4.0.merged.bin`, or `scout-cap-v0.4.0.merged.bin` from the table above) from the [Releases](https://github.com/pingequalab/esp32-c5-companion/releases) page, verify its checksum against `SHA256SUMS.txt`, and flash at `0x0`:
+Download the matching `<Output-Image-Prefix>.merged.bin` (`4 MB` full-flash image, e.g. `c5c-seeed-xiao-esp32c5-v0.4.1.merged.bin`, `c5c-valleytech-palpack-v0.4.1.merged.bin`, or `scout-cap-v0.4.1.merged.bin` from the table above) from the [Releases](https://github.com/pingequalab/esp32-c5-companion/releases) page, verify its checksum against `SHA256SUMS.txt`, and flash at `0x0`:
 
 ```bash
 # esptool >= 5.0 (for esptool.py v4.x, replace write-flash with write_flash)

@@ -381,9 +381,209 @@ void test_external_radio_off_syncs_upper_hub_state() {
   assert(contains(hal.usb_lines_, ",HUB,ok,"));
   assert(hal.hub.active && hal.hub.begins == begins_before + 3U);
 }
+
+void test_channel_masks_match_all_country_plans_on_both_ports() {
+  const char* countries[] = {
+      "01", "AT", "AU", "BE", "BG", "BR", "CA", "CH", "CN", "CY", "CZ",
+      "DE", "DK", "EE", "ES", "FI", "FR", "GB", "GR", "HK", "HR", "HU",
+      "IE", "IN", "IS", "IT", "JP", "KR", "LI", "LT", "LU", "LV", "MT",
+      "MX", "NL", "NO", "NZ", "PL", "PT", "RO", "SE", "SI", "SK", "TW", "US"};
+  assert(sizeof(countries) / sizeof(countries[0]) == countryRuleCount());
+  for (PortId port : {kPortUsb, kPortUart1}) {
+    MockHal hal;
+    CompanionEngine engine(hal, hal, hal);
+    engine.begin();
+    feed(engine, "#HELLO\n", port);
+    unsigned version = 1;
+    for (const char* cc : countries) {
+      const CountryRule* rule = findCountryRule(cc);
+      assert(rule);
+      uint16_t expected2 = 0;
+      for (unsigned ch = rule->schan_2g; ch < rule->schan_2g + rule->nchan_2g; ++ch)
+        expected2 |= static_cast<uint16_t>(1U << ch);
+      char query[32], expected[64], plan[100];
+      snprintf(query, sizeof(query), "#CHANMASK,%s\n", cc);
+      snprintf(expected, sizeof(expected), ",CHANMASK,ok,1:%s:%04x:%08lx*", cc,
+               static_cast<unsigned>(expected2), static_cast<unsigned long>(rule->mask_5g));
+      const int old_country_calls = hal.apply_country_calls_;
+      const uint8_t old_slices = engine.qm().sliceCount();
+      const uint32_t old_seq = engine.qm().nextSeq();
+      hal.clearOutputs();
+      feed(engine, query, port);
+      const auto& lines = (port == kPortUsb) ? hal.usb_lines_ : hal.uart_lines_;
+      assert(lines.size() == 1U && contains(lines, expected));
+      assert(lines[0].size() < 80U);
+      assertFrames(lines);
+      assert(engine.qm().nextSeq() == old_seq + 1U);
+      assert(hal.apply_country_calls_ == old_country_calls);
+      assert(engine.qm().sliceCount() == old_slices);
+      assert(hal.recorded_scans_.empty());
+      assert(engine.arbiter().currentOwner() == ProtocolId::None);
+      const size_t detail = lines[0].find(",CHANMASK,ok,");
+      unsigned returned_version = 0, returned2 = 0, returned5 = 0;
+      char returned_cc[3] = {};
+      assert(sscanf(lines[0].c_str() + detail + strlen(",CHANMASK,ok,"),
+                    "%u:%2[^:]:%x:%x", &returned_version, returned_cc,
+                    &returned2, &returned5) == 4);
+      assert(returned_version == 1U && strcmp(returned_cc, cc) == 0);
+      snprintf(plan, sizeof(plan), "#PLAN,%u,%s,%04x,%08lx,30,80,110,0\n", version++, cc,
+               returned2, static_cast<unsigned long>(returned5));
+      hal.clearOutputs();
+      feed(engine, plan, port);
+      assert(contains(lines, ",PLAN,ok,"));
+      hal.clearOutputs();
+      feed(engine, query, port);
+      assert(contains(lines, expected));
+    }
+    // A reported capability does not widen a later explicit PLAN.
+    hal.clearOutputs();
+    feed(engine, "#CHANMASK,US\n#PLAN,999,US,0001,10000000,30,80,110,0\n", port);
+    const auto& lines = (port == kPortUsb) ? hal.usb_lines_ : hal.uart_lines_;
+    assert(contains(lines, ",CHANMASK,ok,1:US:0ffe:03fffffe*"));
+    assert(contains(lines, ",PLAN,err,country*"));
+    assertFrames(lines);
+  }
+}
+
+void test_channel_query_bounds_and_checksums() {
+  for (PortId port : {kPortUsb, kPortUart1}) {
+    MockHal hal;
+    CompanionEngine engine(hal, hal, hal);
+    engine.begin();
+    feed(engine, "#HELLO\n#PLAN,9,US,0040,0001,30,80,110,0\n", port);
+    const int country_calls = hal.apply_country_calls_;
+    const uint8_t slices = engine.qm().sliceCount();
+    for (const char* bad : {"#CHANMASK\n", "#CHANMASK,\n", "#CHANMASK,U\n",
+                            "#CHANMASK,USA\n", "#CHANMASK,US,JP\n", "#CHANMASK, US\n"}) {
+      hal.clearOutputs();
+      feed(engine, bad, port);
+      const auto& lines = (port == kPortUsb) ? hal.usb_lines_ : hal.uart_lines_;
+      assert(lines.size() == 1U && contains(lines, ",CHANMASK,err,args*"));
+      assertFrames(lines);
+    }
+    for (const char* bad : {"#CHANMASK,ZZ\n", "#CHANMASK,us\n", "#CHANMASK,00\n"}) {
+      hal.clearOutputs();
+      feed(engine, bad, port);
+      const auto& lines = (port == kPortUsb) ? hal.usb_lines_ : hal.uart_lines_;
+      assert(lines.size() == 1U && contains(lines, ",CHANMASK,err,country*"));
+      assertFrames(lines);
+    }
+    const char* body = "CHANMASK,JP";
+    uint8_t sum = 0;
+    for (const char* p = body; *p; ++p) sum ^= static_cast<uint8_t>(*p);
+    char command[40];
+    snprintf(command, sizeof(command), "#%s*%02X\n", body, static_cast<unsigned>(sum));
+    hal.clearOutputs();
+    feed(engine, command, port);
+    const auto& lines = (port == kPortUsb) ? hal.usb_lines_ : hal.uart_lines_;
+    assert(contains(lines, ",CHANMASK,ok,1:JP:7ffe:001ffffe*"));
+    snprintf(command, sizeof(command), "#%s*%02X\n", body, static_cast<unsigned>(sum ^ 1U));
+    feed(engine, command, port);
+    assert(contains(lines, ",CHANMASK,err,checksum*"));
+    assertFrames(lines);
+    hal.clearOutputs();
+    const std::string oversized = "#CHANMASK," + std::string(kC5cMaxLineBytes, 'U') + "\n";
+    feed(engine, oversized.c_str(), port);
+    assert(lines.empty());
+    feed(engine, "#CHANMASK,US\n", port);
+    assert(lines.size() == 1U && contains(lines, ",CHANMASK,ok,1:US:0ffe:03fffffe*"));
+    assert(hal.apply_country_calls_ == country_calls);
+    assert(engine.qm().sliceCount() == slices);
+    assert(!engine.qm().isRunning() && hal.recorded_scans_.empty());
+  }
+}
+
+void test_channel_query_preserves_running_scanner_and_hub() {
+  for (PortId port : {kPortUsb, kPortUart1}) {
+    RadioWithHub hal;
+    hal.async_scan_mode_ = true;
+    hal.ble_observer_supported_ = true;
+    CompanionEngine engine(hal, hal, hal);
+    engine.begin();
+    feed(engine, "#PLAN,71,US,0040,0001,30,80,110,1\n#START\n", port);
+    engine.tick();
+    assert(engine.qm().isRunning() && engine.radio().isSweepInProgress());
+    const int starts = hal.async_start_calls_, aborts = hal.async_abort_calls_;
+    const int country_calls = hal.apply_country_calls_;
+    const auto owner = engine.arbiter().currentOwner();
+    const auto priority = engine.arbiter().currentPriority();
+    const auto slices = engine.qm().sliceCount();
+    hal.clearOutputs();
+    feed(engine, "#CHANMASK,JP\n", port);
+    const auto& lines = (port == kPortUsb) ? hal.usb_lines_ : hal.uart_lines_;
+    assert(lines.size() == 1U && contains(lines, ",CHANMASK,ok,1:JP:7ffe:001ffffe*"));
+    assert(engine.qm().isRunning() && engine.radio().isSweepInProgress());
+    assert(engine.arbiter().currentOwner() == owner && engine.arbiter().currentPriority() == priority);
+    assert(hal.async_start_calls_ == starts && hal.async_abort_calls_ == aborts);
+    assert(hal.apply_country_calls_ == country_calls && engine.qm().sliceCount() == slices);
+    assert(hal.ble_observer_active_ && strcmp(engine.radio().currentCountry().cc, "US") == 0);
+
+    feed(engine, kHub, port);
+    assert(hal.hub.active);
+    const auto storage = hal.hub.storage;
+    const unsigned begins = hal.hub.begins, ends = hal.hub.ends;
+    hal.clearOutputs();
+    feed(engine, "#CHANMASK,US\n", port);
+    assert(lines.size() == 1U && contains(lines, ",CHANMASK,ok,1:US:0ffe:03fffffe*"));
+    assert(hal.hub.active && hal.hub.channel == 6);
+    assert(hal.hub.begins == begins && hal.hub.ends == ends && hal.hub.storage == storage);
+    assert(engine.arbiter().currentOwner() == ProtocolId::Quartermaster);
+    assertFrames(lines);
+    feed(engine, "#START\n", port);
+    assert(contains(lines, ",6,0,0,run,"));
+    hal.clearOutputs();
+    feed(engine, "#CHANMASK,JP\n", port);
+    assert(lines.size() == 1U && contains(lines, ",CHANMASK,ok,1:JP:7ffe:001ffffe*"));
+    feed(engine, "#HELLO\n", port);
+    assert(contains(lines, ",US,71,run*"));
+    assert(hal.hub.active && hal.hub.begins == begins && hal.hub.ends == ends);
+    assert(hal.hub.storage == storage && engine.arbiter().currentOwner() == ProtocolId::Quartermaster);
+  }
+}
+
+void test_channel_query_requires_existing_same_port_session() {
+  for (PortId port : {kPortUsb, kPortUart1}) {
+    MockHal hal;
+    CompanionEngine engine(hal, hal, hal);
+    engine.begin();
+    hal.clearOutputs();
+    feed(engine, "#CHANMASK,US\n", port);
+    assert(engine.activeSessionProtocol() == ProtocolId::None);
+    assert(!hal.uart_tx_attached_ && hal.uart_lines_.empty());
+    assert(!contains(hal.usb_lines_, ",CHANMASK,"));
+    feed(engine, "#HELLO\n", port);
+    const uint32_t seq = engine.qm().nextSeq();
+    hal.clearOutputs();
+    const PortId other = (port == kPortUsb) ? kPortUart1 : kPortUsb;
+    feed(engine, "#CHANMASK,US\n", other);
+    assert(engine.qm().nextSeq() == seq);
+    assert(hal.uart_lines_.empty() && !contains(hal.usb_lines_, ",CHANMASK,"));
+    feed(engine, "#CHANMASK,US\n", port);
+    const auto& lines = (port == kPortUsb) ? hal.usb_lines_ : hal.uart_lines_;
+    assert(contains(lines, ",CHANMASK,ok,1:US:0ffe:03fffffe*"));
+  }
+#if C5C_ENABLE_PROTO_PORKCHOP
+  MockHal hal;
+  hal.async_scan_mode_ = true;
+  CompanionEngine engine(hal, hal, hal);
+  engine.begin();
+  feed(engine, "scan_networks\n");
+  assert(engine.arbiter().currentOwner() == ProtocolId::Porkchop);
+  const auto owner = engine.radio().sweepOwner();
+  const int aborts = hal.async_abort_calls_;
+  for (PortId port : {kPortUsb, kPortUart1}) feed(engine, "#CHANMASK,US\n", port);
+  assert(engine.arbiter().currentOwner() == ProtocolId::Porkchop);
+  assert(engine.radio().sweepOwner() == owner && hal.async_abort_calls_ == aborts);
+  assert(!engine.qm().isSessionActive());
+#endif
+}
 }  // namespace
 
 int main() {
+  test_channel_masks_match_all_country_plans_on_both_ports();
+  test_channel_query_bounds_and_checksums();
+  test_channel_query_preserves_running_scanner_and_hub();
+  test_channel_query_requires_existing_same_port_session();
   test_failed_hub_entry_does_not_claim_usb_cleanup_complete();
   test_hub_owns_radio_without_local_scanning();
   test_usb_returns_to_local_scanner_and_session_exit_releases_hub();

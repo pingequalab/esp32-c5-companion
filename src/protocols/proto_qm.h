@@ -61,6 +61,13 @@ struct QmScanSlice {
 class ProtoQuartermaster final : public IProtocolAdapter, private IQmHubOutput {
  public:
   static constexpr uint8_t  kMaxSlices = 5U;
+  // W: kind + 11 commas + maximum decimal/hex field widths + 32-byte SSID.
+  static constexpr size_t kMaxNativeWifiBodyBytes = 1U + 11U + 10U + 10U + 17U + 4U +
+      3U + 5U + 3U + 3U + 3U + 4U + 64U;
+  static constexpr size_t kMaxTimedWifiWireBytes = 5U + 48U + kMaxNativeWifiBodyBytes;
+  static_assert(kMaxTimedWifiWireBytes <= 210U, "Timed Wi-Fi must fit native leaf transport");
+  static_assert(kMaxTimedWifiWireBytes + 16U <= kC5cMaxLineBytes,
+                "Relayed timed Wi-Fi must fit the existing host line limit");
   // Pre-start admission watermark (ESP-IDF 5.5 TLSF post-#STOP split reports 24,564 B = 24 KiB - 12 B header;
   // 16 KiB avoids the TLSF bucket cliff while remaining well above NimBLE's ~5 KiB host stack / ~6.4 KiB ring)
   static constexpr uint32_t kBleMinLargestBlockBytes        = 16384UL;  // 16 KiB
@@ -170,7 +177,10 @@ class ProtoQuartermaster final : public IProtocolAdapter, private IQmHubOutput {
   void emitAck(PortId target, const char* cmd, bool ok, const char* detail);
   void emitLog(PortId target, const char* note);
   void emitStatus(PortId target, uint32_t now_ms);
-  void emitSightingIfDue(PortId target, const ApRecord& ap, uint32_t emit_ms);
+  void emitSightingIfDue(PortId target, const ApRecord& ap,
+                        const ApObservationInterval& interval, uint32_t emit_ms);
+  void handleClock(PortId target, const char* args);
+  void invalidateTiming();
   void processSliceCompletion(const SweepStats& st);
   void launchAsyncSlice(uint32_t now_ms);
   void handlePlan(PortId target, const char* args);
@@ -201,6 +211,9 @@ class ProtoQuartermaster final : public IProtocolAdapter, private IQmHubOutput {
   uint8_t     slice_idx_;
 
   uint32_t seq_;
+  uint32_t timing_boot_;
+  uint32_t timing_started_ms_;
+  char timing_session_[17];
   uint32_t lines_dropped_;
   uint32_t sweeps_completed_;
   uint32_t last_full_sweep_ms_;
