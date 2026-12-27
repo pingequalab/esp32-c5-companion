@@ -36,7 +36,28 @@ See **[docs/WIRING.md](docs/WIRING.md)** for full pinouts, Cardputer-ADV 14-pin 
 
 ### Official Reference Hardware
 
-- **PINGEQUA Scout Cap (v1.0)** (Cardputer-ADV / CardputerZero Dual-Band ESP32-C5 + LNA GNSS Expansion Cap) — plug-and-play reference hardware running the same open-source core (`cardputer-adv-ext-cap-scoutcap` board overlay with factory QC & Web Serial support). See the [Scout Cap v1.0 Hardware Architecture, 14-Pin Rules & Firmware Matrix](https://www.pingequa.com/blogs/guides-tutorials/scout-cap-cardputer-adv-hardware-architecture-specs) and [Browser Web Flasher](https://flash.pingequa.com/devices/scout-cap).
+- **PINGEQUA Scout Cap (v1.0)** (Cardputer-ADV / CardputerZero Dual-Band ESP32-C5 + LNA GNSS Expansion Cap) — plug-and-play reference hardware running the same open-source core (`cardputer-adv-ext-cap-scoutcap` board overlay with factory QC & Web Serial support). See the [Scout Cap v1.0 Wiki & Setup Guide](https://wiki.pingequa.com/scout-cap), [Scout Cap v1.0 Firmware Releases](https://github.com/pingequalab/scout-cap-firmware), and [Browser Web Flasher](https://flash.pingequa.com/devices/scout-cap).
+
+---
+
+## Host Ecosystem Status (Official vs. Community Preview) & Adaptation Plan
+
+Scout Cap v1.0 and the `esp32-c5-companion` multi-protocol core are actively expanding across host firmwares under an **upstream-first** model. Existing boards receive all companion upgrades over USB-C Web Serial or `esptool` with zero hardware changes.
+
+| Host Ecosystem | Current Status | Recommended Host Build | Notes (`v0.4.1` Companion) |
+| :--- | :--- | :--- | :--- |
+| **Quartermaster** (CardputerZero) | **Official Ready** | **Official Upstream** | [PR #47](https://github.com/valleytechsolutions/Quartermaster/pull/47) merged — supports wire-free `SYNC-2W v4` cold-boot auto-join, `921600` USB-C, 17-node Direct Hub, `obsclock1`, `#CHANMASK`, and on-demand BLE 5. |
+| **M5PORKCHOP / OnePork** (Cardputer-ADV) | **Official Ready** | **Official Upstream** | [PR #65](https://github.com/0ct0sec/M5PORKCHOP/pull/65) merged — native `pork_caps (gps=0)` negotiation + EXT14 `G5/G6` pin protection. |
+| **Evil-M5Project** (Cardputer-ADV) | **Preview Ready** (`PR #176` open) | **PINGEQUA Preview** (zero-config) or Official `v2.0.0` | [`evil-v2-preview-20261225`](https://github.com/pingequalab/Evil-M5Project/releases/tag/evil-v2-preview-20261225) ([PR #176](https://github.com/7h30th3r0n3/Evil-M5Project/pull/176)) adds zero-config `RX6/TX5` discovery, NMEA rejection, and `QUIET` teardown (one-click revert to Official on `flash.pingequa.com`). Official `v2.0.0` runs `Wardriving Master` (ESP-NOW) out of the box; wired `ESP32C5 Serial` needs manual `c5_rx=6` / `c5_tx=5`. On `v0.4.1`, 5 GHz logging uses ESP-NOW `Wardriving Master`. |
+| **RaspyJack (`RJAK`)** (CardputerZero) | **Upstream PRs Open** | **Community Preview** (when released) | Five MIT PRs ([#157](https://github.com/7h30th3r0n3/Raspyjack/pull/157)–[#161](https://github.com/7h30th3r0n3/Raspyjack/pull/161)) add `SYNC-2W v4` bridging & `C5+` dual-band recon; preview `.deb` releases publish at [pingequalab/Raspyjack/releases](https://github.com/pingequalab/Raspyjack/releases). |
+| **Bruce Firmware** (Cardputer-ADV) | **Upstream PR Open** | **Official `v1.17` (Safe Coexist)** | `QUIET_HIZ` ensures zero UART contention on `v1.17`; native `C5+` 5 GHz support ([PR #3229](https://github.com/BruceDevices/firmware/pull/3229)) is under upstream review. |
+| **Standalone USB-C Marauder-Lite** | **Official Ready** | **Built into `v0.4.1`** | Strictly receive-only (`0 TX`) dual-band recon & diagnostics. |
+
+### Concise Roadmap
+
+- **Upstream PR Landing & Preview Retirement**: Track `Evil-M5Project#176`, `Raspyjack#157–#161`, and `Bruce#3229` to merge, then retire community preview channels back to unmodified official releases.
+- **Optional Wired UART `WARD|` Mirroring**: Add wired `WARD|...|bssid=...` text output to `proto_evil` in a future companion release so Evil single-radio `Wardriving` and `WiFi Scan` (`c5_uart_ward`) can merge 5 GHz APs over UART alongside ESP-NOW.
+- **`SYNC-2W v4` Host Guards & Ecosystem Extensions**: Finalize CardputerZero bus-occupancy/power guards (`host/rpi_sync2w`) and continue expanding multi-protocol companion coverage without breaking `G4 / BCM23 = INPUT` (`rst = -1`).
 
 ### Community & Off-the-Shelf ESP32-C5 Boards (First-Class Targets)
 
